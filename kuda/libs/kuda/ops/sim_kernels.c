@@ -214,6 +214,59 @@ static void inv_q6k_rowr(const void *packed)
              INT(b, 16), INT(b, 20));
 }
 
+/* q5k_row(W@0, y@8, row@16, K@20) */
+static void inv_q5k_row(const void *packed)
+{
+    const uint8_t *b = (const uint8_t *)packed;
+    q5k_row(PTR(b, 0, const uint8_t *), PTR(b, 8, float *),
+            INT(b, 16), INT(b, 20));
+}
+
+/* scale_f32(x@0, scale@8, n@16) */
+static void inv_scale_f32(const void *packed)
+{
+    const uint8_t *b = (const uint8_t *)packed;
+    scale_f32(PTR(b, 0, float *), PTR(b, 8, const float *), INT(b, 16));
+}
+
+/* rms_add(x@0, gamma@8, r@16, y@24, rows@32, cols@36, eps@40) */
+static void inv_rms_add(const void *packed)
+{
+    const uint8_t *b = (const uint8_t *)packed;
+    rms_add(PTR(b, 0, const float *), PTR(b, 8, const float *),
+            PTR(b, 16, const float *), PTR(b, 24, float *),
+            INT(b, 32), INT(b, 36), rdflt(b + 40));
+}
+
+/* gelu_mul(g@0, u@8, h@16, n@24) */
+static void inv_gelu_mul(const void *packed)
+{
+    const uint8_t *b = (const uint8_t *)packed;
+    gelu_mul(PTR(b, 0, const float *), PTR(b, 8, const float *),
+             PTR(b, 16, float *), INT(b, 24));
+}
+
+/* rms_add_scale(x@0, g@8, r@16, s@24, y@32, rows@40, cols@44, eps@48) */
+static void inv_rms_add_scale(const void *packed)
+{
+    const uint8_t *b = (const uint8_t *)packed;
+    rms_add_scale(PTR(b, 0, const float *), PTR(b, 8, const float *),
+                  PTR(b, 16, const float *), PTR(b, 24, const float *),
+                  PTR(b, 32, float *), INT(b, 40), INT(b, 44), rdflt(b + 48));
+}
+
+/* rms_add_scale_norm(x@0, g@8, r@16, s@24, y@32, g2@40, y2@48,
+                      rows@56, cols@60, eps@64) */
+static void inv_rms_add_scale_norm(const void *packed)
+{
+    const uint8_t *b = (const uint8_t *)packed;
+    rms_add_scale_norm(PTR(b, 0, const float *), PTR(b, 8, const float *),
+                       PTR(b, 16, const float *), PTR(b, 24, const float *),
+                       PTR(b, 32, float *), PTR(b, 40, const float *),
+                       PTR(b, 48, float *), INT(b, 56), INT(b, 60),
+                       rdflt(b + 64));
+}
+
 /* rope_neox(x@0, rows@8, cols@12, heads@16, pos0@20, base@24) */
 static void inv_rope_neox(const void *packed)
 {
@@ -450,6 +503,13 @@ static const struct kuda_sim_kernel sim_kernels[] = {
     { "q4k_rowr", 4, { 8, 8, 4, 4 },    inv_q4k_rowr, 0 },
     { "q6k_row",  4, { 8, 8, 4, 4 },    inv_q6k_row, 0 },
     { "q6k_rowr", 4, { 8, 8, 4, 4 },    inv_q6k_rowr, 0 },
+    { "q5k_row",  4, { 8, 8, 4, 4 },    inv_q5k_row, 0 },
+    { "scale_f32", 3, { 8, 8, 4 },      inv_scale_f32, 0 },
+    { "rms_add",  7, { 8, 8, 8, 8, 4, 4, 4 }, inv_rms_add, 0 },
+    { "gelu_mul", 4, { 8, 8, 8, 4 }, inv_gelu_mul, 0 },
+    { "rms_add_scale", 8, { 8, 8, 8, 8, 8, 4, 4, 4 }, inv_rms_add_scale, 0 },
+    { "rms_add_scale_norm", 10, { 8, 8, 8, 8, 8, 8, 8, 4, 4, 4 },
+      inv_rms_add_scale_norm, 0 },
     { "rope_neox", 6, { 8, 4, 4, 4, 4, 4 }, inv_rope_neox, 0 },
     { "rope_neox_scaled", 7, { 8, 4, 4, 4, 4, 4, 8 }, inv_rope_neox_scaled, 0 },
     { "rope_scaled", 7, { 8, 4, 4, 4, 4, 4, 8 }, inv_rope_scaled, 0 },

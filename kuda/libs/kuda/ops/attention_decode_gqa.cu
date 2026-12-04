@@ -205,6 +205,60 @@ __device__ static void gqa_body(const float *q, const float *K,
         }
         return;
     }
+    if (gridDim.x == (unsigned)heads && plen <= GQA_MAX_PLEN) {
+        /* large-hd path (gemma4 hd 256/512): block per head, lanes split
+         * POSITIONS (each lane dots the full hd serially), then lanes split
+         * hd for the output accumulation.  No hd upper bound. */
+        __shared__ float sc[GQA_MAX_PLEN];
+        __shared__ float red[32];
+        int h = blockIdx.x;
+        int kvh = h * kv_heads / heads;
+        const float *qh = q + (size_t)h * hd;
+        int tid = threadIdx.x;
+        float lmax = -INFINITY;
+        for (int p = tid; p < plen; p += blockDim.x) {
+            const float *kp = K + ((size_t)p * kv_heads + kvh) * hd;
+            float s = 0.0f;
+            int d = 0;
+            for (; d + 8 <= hd; d += 8)
+                s += (((kp[d] * qh[d] + kp[d + 1] * qh[d + 1]) +
+                       (kp[d + 2] * qh[d + 2] + kp[d + 3] * qh[d + 3])) +
+                      ((kp[d + 4] * qh[d + 4] + kp[d + 5] * qh[d + 5]) +
+                       (kp[d + 6] * qh[d + 6] + kp[d + 7] * qh[d + 7])));
+            for (; d < hd; d++)
+                s += kp[d] * qh[d];
+            s = gqa_cap(s * scale, cap);
+            sc[p] = s;
+            lmax = fmaxf(lmax, s);
+        }
+        float m = gqa_block_reduce(lmax, red, 1);
+        float lsum = 0.0f;
+        for (int p = tid; p < plen; p += blockDim.x) {
+            float e = expf(sc[p] - m);
+            sc[p] = e;
+            lsum += e;
+        }
+        float sum = gqa_block_reduce(lsum, red, 0);
+        float inv = 1.0f / sum;
+        __syncthreads();
+        int vs = kv_heads * hd;
+        for (int d = tid; d < hd; d += blockDim.x) {
+            float acc = 0.0f;
+            int vb = kvh * hd + d;
+            int p = 0;
+            for (; p + 4 <= plen; p += 4) {
+                acc += ((sc[p] * V[vb] + sc[p + 1] * V[vb + vs]) +
+                        (sc[p + 2] * V[vb + 2 * vs] + sc[p + 3] * V[vb + 3 * vs]));
+                vb += 4 * vs;
+            }
+            for (; p < plen; p++) {
+                acc += sc[p] * V[vb];
+                vb += vs;
+            }
+            out[(size_t)h * hd + d] = acc * inv;
+        }
+        return;
+    }
     int h = blockIdx.x * blockDim.x + threadIdx.x;
     if (h >= heads)
         return;

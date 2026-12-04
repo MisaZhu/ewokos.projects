@@ -302,6 +302,9 @@ static int weights_bind(void)
     ALLOC(w_q_norm); ALLOC(w_k_norm);
     ALLOC(w_ffn_norm); ALLOC(w_gate); ALLOC(w_up); ALLOC(w_down);
     ALLOC(w_gate_up); ALLOC(w_attn_post_norm); ALLOC(w_ffn_post_norm);
+    /* gemma4-only slots stay unbound (ti NULL) on other architectures, but
+     * weights_upload walks every slot: allocate so the walk stays valid. */
+    ALLOC(w_inp_gate); ALLOC(w_proj); ALLOC(w_ple_post_norm); ALLOC(w_layer_scale);
 #undef ALLOC
     for (int l = 0; l < L; l++) {
 #define BIND(arr, suf, opt) do { \
@@ -1620,6 +1623,73 @@ static void g4_ple_prepare(const int *toks, CUdeviceptr x, int T)
     k_add(g4u, g4ple, g4u, T * LP);
 }
 
+/* g4 decode: fuse two same-type, same-x quantized GEMVs (k+v, gate+up) into
+ * one 3-column launch; the third column is null (N2 == 0 keeps its group
+ * count at 0, so that branch is never taken).  Falls back to two launches
+ * when the types differ, the 3-column kernel is absent, or T > 1. */
+static void w_gemv2_fused(const weight *wa, const weight *wb, CUdeviceptr x,
+                          CUdeviceptr ya, CUdeviceptr yb, int N, int K, int T)
+{
+    if (T == 1 && N > 0 && wa->ti->type == wb->ti->type &&
+        (wa->ti->type == GGML_TYPE_Q4_K || wa->ti->type == GGML_TYPE_Q6_K)) {
+        int q4 = wa->ti->type == GGML_TYPE_Q4_K;
+        int packed = q4 ? q4_packed : q6_packed;
+        CUfunction f = q4 ? f_q4k_gemv3r : f_q6k_gemv3r;
+        if (packed && f) {
+            CUdeviceptr wpa = wa->ptr, wpb = wb->ptr, wnull = 0, ynull = 0;
+            int n0 = N, n1 = N, n2 = 0;
+            void *p[11] = { &wpa, &ya, &n0, &wpb, &yb, &n1,
+                            &wnull, &ynull, &n2, &x, &K };
+            prof_cat = q4 ? P_Q4K : P_Q6K;
+            if (prof_on)
+                prof_bytes[prof_cat] += 2.0 * (double)gguf_tensor_nbytes(wa->ti);
+            int warps = (2 * N + 15) / 16;
+            if (warps > gemv_warp_cap)
+                warps = gemv_warp_cap;
+            launch1d(f, warps * 32, 256, p);
+            return;
+        }
+    }
+    w_gemvN(wa, x, ya, N, K, T);
+    w_gemvN(wb, x, yb, N, K, T);
+}
+
+/* g4 decode: fuse three same-type, same-x quantized GEMVs (q+k+v) into one
+ * 3-column launch.  Falls back to separate launches when the types differ,
+ * the 3-column kernel is absent, or T > 1. */
+static void w_gemv3_fused(const weight *wa, const weight *wb,
+                          const weight *wc, CUdeviceptr x,
+                          CUdeviceptr ya, CUdeviceptr yb, CUdeviceptr yc,
+                          int na, int nb, int K, int T)
+{
+    if (T == 1 && na > 0 && nb > 0 &&
+        wa->ti->type == wb->ti->type && wa->ti->type == wc->ti->type &&
+        (wa->ti->type == GGML_TYPE_Q4_K || wa->ti->type == GGML_TYPE_Q6_K)) {
+        int q4 = wa->ti->type == GGML_TYPE_Q4_K;
+        int packed = q4 ? q4_packed : q6_packed;
+        CUfunction f = q4 ? f_q4k_gemv3r : f_q6k_gemv3r;
+        if (packed && f) {
+            CUdeviceptr wpa = wa->ptr, wpb = wb->ptr, wpc = wc->ptr;
+            int n0 = na, n1 = nb, n2 = nb;
+            void *p[11] = { &wpa, &ya, &n0, &wpb, &yb, &n1,
+                            &wpc, &yc, &n2, &x, &K };
+            prof_cat = q4 ? P_Q4K : P_Q6K;
+            if (prof_on)
+                prof_bytes[prof_cat] += (double)(gguf_tensor_nbytes(wa->ti) +
+                                                 gguf_tensor_nbytes(wb->ti) +
+                                                 gguf_tensor_nbytes(wc->ti));
+            int warps = (na + 15) / 16 + 2 * ((nb + 15) / 16);
+            if (warps > gemv_warp_cap)
+                warps = gemv_warp_cap;
+            launch1d(f, warps * 32, 256, p);
+            return;
+        }
+    }
+    w_gemvN(wa, x, ya, na, K, T);
+    w_gemvN(wb, x, yb, nb, K, T);
+    w_gemvN(wc, x, yc, nb, K, T);
+}
+
 static void g4_forward_device(const int *toks, int T, int pos0, int *out,
                               float *logitsN)
 {
@@ -1638,17 +1708,19 @@ static void g4_forward_device(const int *toks, int T, int pos0, int *out,
     k_rms(xs, w_attn_norm[0].ptr, bxn, T, E_);
     for (int l = 0; l < L; l++) {
         int hd = g4_layers[l].hd, QD = nh * hd, KD = nkv * hd;
-        w_gemvN(&w_q[l], bxn, bq, QD, E_, T);
-        k_rms(bq, w_q_norm[l].ptr, bq, T * nh, hd);
         if (l < g4_producer) {
             CUdeviceptr bk = dK + (g4_kv_offset(l) + (size_t)pos0 * KD) * 4;
             CUdeviceptr bv = dV + (g4_kv_offset(l) + (size_t)pos0 * KD) * 4;
-            w_gemvN(&w_k[l], bxn, bk, KD, E_, T);
-            w_gemvN(&w_v[l], bxn, bv, KD, E_, T);
+            w_gemv3_fused(&w_q[l], &w_k[l], &w_v[l], bxn, bq, bk, bv,
+                          QD, KD, E_, T);
+            k_rms(bq, w_q_norm[l].ptr, bq, T * nh, hd);
             k_rms(bk, w_k_norm[l].ptr, bk, T * nkv, hd);
             k_rms(bv, d_ones4, bv, T * nkv, hd);
             CUdeviceptr ff = g4_layers[l].swa ? 0 : w_rope_freqs.ptr;
             k_rope4(bk, T * nkv, nkv, pos0, hd, g4_layers[l].rope_base, ff);
+        } else {
+            w_gemvN(&w_q[l], bxn, bq, QD, E_, T);
+            k_rms(bq, w_q_norm[l].ptr, bq, T * nh, hd);
         }
         CUdeviceptr ff = g4_layers[l].swa ? 0 : w_rope_freqs.ptr;
         k_rope4(bq, T * nh, nh, pos0, hd, g4_layers[l].rope_base, ff);
@@ -1678,8 +1750,7 @@ static void g4_forward_device(const int *toks, int T, int pos0, int *out,
         w_gemvN(&w_o[l], bao, bx2, E_, QD, T);
         k_rms_add(bx2, w_attn_post_norm[l].ptr, xs, bx2, T, E_);
         k_rms(bx2, w_ffn_norm[l].ptr, bxn2, T, E_);
-        w_gemvN(&w_gate[l], bxn2, bg, FF, E_, T);
-        w_gemvN(&w_up[l], bxn2, bu, FF, E_, T);
+        w_gemv2_fused(&w_gate[l], &w_up[l], bxn2, bg, bu, FF, E_, T);
         k_gelu_mul(bg, bu, bh, T * FF);
         w_gemvN(&w_down[l], bh, bf, E_, FF, T);
         CUdeviceptr xo = xs == bx ? bxm : bx;
@@ -2533,8 +2604,8 @@ static int kuda_setup(const char *cubin_path)
     const char *cap = getenv("KUDA_GEMV_WARPS");
     if (cap && *cap) {
         int v = atoi(cap);
-        if (v < 16 || v > 1024) {
-            printf("llm: KUDA_GEMV_WARPS must be 16..1024\n");
+        if (v < 16 || v > 2048) {
+            printf("llm: KUDA_GEMV_WARPS must be 16..2048\n");
             return 0;
         }
         gemv_warp_cap = v;
@@ -2824,7 +2895,7 @@ static int generate_ids(const int32_t *ids, int n_ids, const llm_params *p,
             pl = 0;
         /* SPM completions start with an escaped leading space */
         char *emit = piece;
-        if (first_piece && tok_is_spm(E.tok) && pl > 0 && piece[0] == ' ') {
+        if (first_piece && E.tok && tok_is_spm(E.tok) && pl > 0 && piece[0] == ' ') {
             emit++;
             pl--;
         }

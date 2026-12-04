@@ -34,6 +34,16 @@ void q4k_row(const uint8_t *W, float *y, int row, int K);
 void q4k_rowr(const uint8_t *W, float *y, int row, int K);
 void q6k_row(const uint8_t *W, float *y, int row, int K);
 void q6k_rowr(const uint8_t *W, float *y, int row, int K);
+void q5k_row(const uint8_t *W, float *y, int row, int K);
+void scale_f32(float *x, const float *scale, int n);
+void rms_add(const float *x, const float *gamma, const float *r, float *y,
+             int rows, int cols, float eps);
+void gelu_mul(const float *g, const float *u, float *h, int n);
+void rms_add_scale(const float *x, const float *gamma, const float *r,
+                   const float *s, float *y, int rows, int cols, float eps);
+void rms_add_scale_norm(const float *x, const float *gamma, const float *r,
+                        const float *s, float *y, const float *g2, float *y2,
+                        int rows, int cols, float eps);
 void rope_neox(float *x, int rows, int cols, int heads, int pos0, float base);
 void rope_neox_scaled(float *x, int rows, int cols, int heads, int pos0,
                       float base, const float *ff);
