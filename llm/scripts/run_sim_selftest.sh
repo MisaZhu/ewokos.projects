@@ -9,7 +9,7 @@ LLM_ROOT=$(pwd)
 PROJS=$(dirname "$LLM_ROOT")
 SYS=$(dirname "$PROJS")/system
 KUDA="$PROJS/kuda"
-ORIN_BSP="$(dirname "$PROJS")/machines/nvidia/orin.nano/system/libs/kuda"
+ORIN_BSP="$(dirname "$PROJS")/hardwares/nvidia/orin.nano/system/libs/kuda"
 if [ ! -f "$KUDA/cubin/ops.cubin" ]; then
     echo "llm selftest: $KUDA/cubin/ops.cubin absent; run kuda/scripts/build_cubins.sh first" >&2
     exit 1
