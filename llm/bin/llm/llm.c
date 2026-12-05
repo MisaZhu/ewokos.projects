@@ -633,6 +633,109 @@ static void run_long_checks(llm_engine *e, const char *label)
     free(li); free(lr);
 }
 
+/* Prompt KV reuse: every request must emit the ids of a fresh prefill
+ * (LLM_KV_REUSE=0) while keeping exactly the expected prefix: the common
+ * prefix with the previous prompt and output, short of the last prompt token
+ * and of positions written by speculative steps. */
+enum { R_A = 20, R_GEN = 12, R_KEEP = 6 };
+
+typedef struct {
+    const int *ids;
+    int n, n_prompt;
+} ref_feed;
+
+/* drafts the reference continuation, so every draft is accepted */
+static int ref_draft(void *user, const int *hist, int n, int *toks, int max_toks)
+{
+    const ref_feed *r = user;
+    (void)hist;
+    int i = n - r->n_prompt, m = 0;
+    while (m < max_toks && i + m < r->n) {
+        toks[m] = r->ids[i + m];
+        m++;
+    }
+    return m;
+}
+
+static int reuse_gen(llm_engine *e, const int *ids, int n, int *out,
+                     llm_stats *st, ref_feed *draft)
+{
+    int n_out = 0;
+    llm_params p = { 0 };
+    p.max_tokens = R_GEN;
+    p.out_ids = out;
+    p.n_out_ids = &n_out;
+    p.out_ids_cap = R_GEN;
+    p.draft = draft ? ref_draft : NULL;
+    p.draft_user = draft;
+    if (llm_generate_ids(e, ids, n, &p, st))
+        return -1;
+    return n_out;
+}
+
+static void reuse_check(const char *what, int n_out, const int *out,
+                        const int *ref, const llm_stats *st, int want)
+{
+    char lbl[96];
+    snprintf(lbl, sizeof(lbl), "reuse %s: ids same as fresh", what);
+    ocheck(lbl, n_out == R_GEN && !memcmp(out, ref, sizeof(int) * R_GEN));
+    snprintf(lbl, sizeof(lbl), "reuse %s: %d cached (want %d)", what,
+             st->prompt_cached, want);
+    ocheck(lbl, st->prompt_cached == want);
+}
+
+static void run_reuse_checks(llm_engine *e, const char *label)
+{
+    int V = llm_config(e)->n_vocab;
+    printf("== %s: prompt KV reuse ==\n", label);
+    /* a: a prompt; c: a changed at position 7; b: an agent's next step, a
+     * with the first R_KEEP ids of its output and R_KEEP new ids; d: b with
+     * the first 4 ids of its output */
+    enum { NB = R_A + 2 * R_KEEP, ND = NB + 4 };
+    int a[R_A], c[R_A], b[NB], d[ND];
+    int ra[R_GEN], rb[R_GEN], rc[R_GEN], rd[R_GEN], o[R_GEN];
+    llm_stats st;
+    for (int i = 0; i < R_A; i++)
+        a[i] = c[i] = (i * 53 + 7) % V;
+    c[7] = (c[7] + 1) % V;
+    setenv("LLM_KV_REUSE", "0", 1);
+    int ok = reuse_gen(e, a, R_A, ra, &st, NULL) == R_GEN;
+    ocheck("reuse off: nothing cached", ok && st.prompt_cached == 0);
+    memcpy(b, a, sizeof(a));
+    memcpy(b + R_A, ra, R_KEEP * sizeof(int));
+    for (int i = 0; i < R_KEEP; i++)
+        b[R_A + R_KEEP + i] = (i * 29 + 3) % V;
+    /* the new turn must break the match right after the kept output */
+    b[R_A + R_KEEP] = (ra[R_KEEP] + 1) % V;
+    ok &= reuse_gen(e, b, NB, rb, &st, NULL) == R_GEN;
+    memcpy(d, b, sizeof(b));
+    memcpy(d + NB, rb, 4 * sizeof(int));
+    ok &= reuse_gen(e, d, ND, rd, &st, NULL) == R_GEN;
+    ok &= reuse_gen(e, c, R_A, rc, &st, NULL) == R_GEN;
+    ocheck("reuse off: fresh references", ok);
+    unsetenv("LLM_KV_REUSE");
+
+    int n = reuse_gen(e, a, R_A, o, &st, NULL);
+    reuse_check("diverging prompt", n, o, ra, &st, 7);
+    n = reuse_gen(e, a, R_A, o, &st, NULL);
+    reuse_check("same prompt", n, o, ra, &st, R_A - 1);
+    n = reuse_gen(e, b, NB, o, &st, NULL);
+    reuse_check("prompt+output+turn", n, o, rb, &st, R_A + R_KEEP);
+    llm_step(e, b[0], 0, NULL);
+    n = reuse_gen(e, b, NB, o, &st, NULL);
+    reuse_check("after llm_step", n, o, rb, &st, 0);
+    /* with drafts of b's own output every multi-token step is accepted;
+     * none of its positions may be kept (a machine without the multi-column
+     * kernels decodes plainly, and then the whole output is kept) */
+    ref_feed f = { rb, R_GEN, NB };
+    n = reuse_gen(e, b, NB, o, &st, &f);
+    reuse_check("speculative", n, o, rb, &st, NB - 1);
+    int spec = st.spec_drafts > 0;
+    printf("  (speculative decode %s)\n", spec ? "ran" : "unavailable");
+    n = reuse_gen(e, d, ND, o, &st, NULL);
+    reuse_check("after speculative", n, o, rd, &st, spec ? NB : ND - 1);
+}
+
 static void resolve_cubin(const char *arg, char *path, size_t cap)
 {
     size_t alen = strlen(arg);
@@ -702,6 +805,7 @@ static int selftest(const char *cubin_arg)
             return 1;
         }
         run_long_checks(e, q ? "llama quantized" : "llama F32");
+        run_reuse_checks(e, q ? "llama quantized" : "llama F32");
         llm_free(e);
         remove(path);
     }
@@ -734,9 +838,13 @@ static void print_stats(const llm_stats *st)
 {
     const char *fin = st->finish == LLM_FINISH_STOP ? "stop" :
                       st->finish == LLM_FINISH_ABORT ? "abort" : "length";
-    printf("\n[%d prompt tok, %d gen tok, prefill %.0f ms, decode %.0f ms"
+    char cached[32] = "";
+    if (st->prompt_cached)
+        snprintf(cached, sizeof(cached), " (%d cached)", st->prompt_cached);
+    printf("\n[%d prompt tok%s, %d gen tok, prefill %.0f ms, decode %.0f ms"
            " (%.2f tok/s), finish=%s]\n",
-           st->prompt_tokens, st->gen_tokens, st->prefill_ms, st->decode_ms,
+           st->prompt_tokens, cached, st->gen_tokens, st->prefill_ms,
+           st->decode_ms,
            st->decode_ms > 0 ? st->decode_steps * 1000.0 / st->decode_ms : 0.0,
            fin);
     if (st->spec_drafts)
@@ -761,8 +869,9 @@ static int dlg_capture(const char *piece, int32_t id, void *user)
     return 0;
 }
 
-/* --dialog "turn1||turn2||...": a growing conversation, each turn re-prefills
- * the whole history (long context).  Two passes - spec off then on - must
+/* --dialog "turn1||turn2||...": a growing conversation, each turn's prompt is
+ * the whole history (long context); prefill resumes after the KV prefix kept
+ * from the turn before unless LLM_KV_REUSE=0.  Two passes - spec off then on - must
  * produce identical assistant text; the on pass reports the per-turn draft
  * hit rate.  LLM_SPEC_K selects 1 (two-token) or 2 (three-token) verification. */
 static int run_dialog(llm_engine *e, const char *turns, const char *system,
@@ -843,10 +952,11 @@ static int run_dialog(llm_engine *e, const char *turns, const char *system,
             double rate = st.spec_drafts ?
                           100.0 * st.spec_accepted / st.spec_drafts : 0.0;
             printf("dialog pass %d turn %d ctx %d decode %.0f ms %.2f tok/s "
-                   "draft %d accepted %d (%.1f%%)\n", pass, t,
-                   st.prompt_tokens, st.decode_ms,
+                   "draft %d accepted %d (%.1f%%) prefill %.0f ms cached %d\n",
+                   pass, t, st.prompt_tokens, st.decode_ms,
                    st.decode_ms > 0 ? st.decode_steps * 1000.0 / st.decode_ms : 0.0,
-                   st.spec_drafts, st.spec_accepted, rate);
+                   st.spec_drafts, st.spec_accepted, rate, st.prefill_ms,
+                   st.prompt_cached);
             if (pass) {
                 pd += st.spec_drafts;
                 pa += st.spec_accepted;
