@@ -479,6 +479,187 @@ static int syn4_write(const char *path, int quantized)
     return 1;
 }
 
+/* Synthetic Qwen3.5: 8 layers, gated delta net except the full attention
+ * layers 3 and 7; 2 key heads / 4 value heads (value heads tile the key
+ * heads), 2/1 query/KV heads of 128 dims with 32 rotary dims.  The quantized
+ * file mixes Q4_K, Q6_K, Q5_K and Q8_0 (the last two go to F32 on upload).
+ * mtp 1 adds the MTP block (blk.8); mtp 2 also a trimmed draft head of 64
+ * rows copied from token_embd, as Tandem's make_draft_head.py builds it. */
+static uint8_t rbyte(void)
+{
+    lcg = lcg * 1664525u + 1013904223u;
+    return (uint8_t)(lcg >> 24);
+}
+
+static int syn35_write(const char *path, int quantized, int ctx, int mtp)
+{
+    enum { L = 8, E = 256, FF = 512, NH = 2, NKV = 1, HD = 128, ROT = 32,
+           HK = 2, HV = 4, S = 64, CK = 4, V = 256, ND = 64,
+           C = (2 * HK + HV) * S, VD = HV * S, QD = NH * HD, KD = NKV * HD,
+           MAXT = 2 + (L + 1) * 14 + 8 };
+    tsyn ts[MAXT];
+    int nt = 0;
+    static char names[L + 1][20][48];
+#define ADD(nm, t, ndims, a, b) do { ts[nt].name = nm; ts[nt].type = t; \
+    ts[nt].nd = ndims; ts[nt].d0 = a; ts[nt].d1 = b; nt++; } while (0)
+    uint32_t q4 = quantized ? GGML_TYPE_Q4_K : GGML_TYPE_F32;
+    uint32_t q6 = quantized ? GGML_TYPE_Q6_K : GGML_TYPE_F32;
+    uint32_t q5 = quantized ? GGML_TYPE_Q5_K : GGML_TYPE_F32;
+    uint32_t q8 = quantized ? GGML_TYPE_Q8_0 : GGML_TYPE_F32;
+    ADD("token_embd.weight", q6, 2, E, V);
+    ADD("output_norm.weight", GGML_TYPE_F32, 1, E, 0);
+    for (int l = 0; l < L + (mtp ? 1 : 0); l++) {
+        int k = 0;
+#define NM(suf) (snprintf(names[l][k], sizeof(names[l][k]), \
+                          "blk.%d.%s", l, suf), names[l][k])
+        ADD(NM("attn_norm.weight"), GGML_TYPE_F32, 1, E, 0); k++;
+        if (l % 4 != 3 && l < L) {
+            ADD(NM("attn_qkv.weight"), q6, 2, E, C); k++;
+            ADD(NM("attn_gate.weight"), q4, 2, E, VD); k++;
+            ADD(NM("ssm_conv1d.weight"), GGML_TYPE_F32, 2, CK, C); k++;
+            ADD(NM("ssm_dt.bias"), GGML_TYPE_F32, 1, HV, 0); k++;
+            ADD(NM("ssm_a"), GGML_TYPE_F32, 1, HV, 0); k++;
+            ADD(NM("ssm_alpha.weight"), GGML_TYPE_F32, 2, E, HV); k++;
+            ADD(NM("ssm_beta.weight"), GGML_TYPE_F32, 2, E, HV); k++;
+            ADD(NM("ssm_norm.weight"), GGML_TYPE_F32, 1, S, 0); k++;
+            ADD(NM("ssm_out.weight"), q5, 2, VD, E); k++;
+        } else {
+            ADD(NM("attn_q.weight"), q4, 2, E, 2 * QD); k++;
+            ADD(NM("attn_k.weight"), q4, 2, E, KD); k++;
+            ADD(NM("attn_v.weight"), q6, 2, E, KD); k++;
+            ADD(NM("attn_output.weight"), q4, 2, QD, E); k++;
+            ADD(NM("attn_q_norm.weight"), GGML_TYPE_F32, 1, HD, 0); k++;
+            ADD(NM("attn_k_norm.weight"), GGML_TYPE_F32, 1, HD, 0); k++;
+        }
+        ADD(NM("post_attention_norm.weight"), GGML_TYPE_F32, 1, E, 0); k++;
+        ADD(NM("ffn_gate.weight"), l == 1 ? q8 : q4, 2, E, FF); k++;
+        ADD(NM("ffn_up.weight"), q4, 2, E, FF); k++;
+        ADD(NM("ffn_down.weight"), q6, 2, FF, E); k++;
+        if (l == L) {   /* the MTP block */
+            ADD(NM("nextn.eh_proj.weight"), q8, 2, 2 * E, E); k++;
+            ADD(NM("nextn.enorm.weight"), GGML_TYPE_F32, 1, E, 0); k++;
+            ADD(NM("nextn.hnorm.weight"), GGML_TYPE_F32, 1, E, 0); k++;
+            ADD(NM("nextn.shared_head_norm.weight"), GGML_TYPE_F32, 1, E, 0); k++;
+            if (mtp == 2) {
+                ADD(NM("nextn.draft_head.weight"), q6, 2, E, ND); k++;
+                ADD(NM("nextn.draft_ids.weight"), GGML_TYPE_I32, 1, ND, 0); k++;
+            }
+        }
+#undef NM
+    }
+#undef ADD
+    FILE *f = fopen(path, "wb");
+    if (!f)
+        return 0;
+    wr_u32(f, GGUF_MAGIC); wr_u32(f, 3);
+    wr_u64(f, (uint64_t)nt); wr_u64(f, 21);
+    k4_s(f, "general.architecture", "qwen35");
+    k4_s(f, "general.name", "synthetic qwen35");
+    k4_u(f, "qwen35.block_count", L + (mtp ? 1 : 0));
+    k4_u(f, "qwen35.nextn_predict_layers", mtp ? 1 : 0);
+    k4_u(f, "qwen35.context_length", (uint32_t)ctx);
+    k4_u(f, "qwen35.embedding_length", E);
+    k4_u(f, "qwen35.feed_forward_length", FF);
+    k4_u(f, "qwen35.attention.head_count", NH);
+    k4_u(f, "qwen35.attention.head_count_kv", NKV);
+    k4_u(f, "qwen35.attention.key_length", HD);
+    k4_u(f, "qwen35.attention.value_length", HD);
+    k4_f(f, "qwen35.attention.layer_norm_rms_epsilon", 1e-6f);
+    k4_f(f, "qwen35.rope.freq_base", 10000000.0f);
+    k4_u(f, "qwen35.rope.dimension_count", ROT);
+    wr_str(f, "qwen35.rope.dimension_sections"); wr_u32(f, GGUF_TYPE_ARRAY);
+    wr_u32(f, GGUF_TYPE_INT32); wr_u64(f, 4);
+    const int32_t sections[4] = { 11, 11, 10, 0 };
+    fwrite(sections, 4, 4, f);
+    k4_u(f, "qwen35.ssm.conv_kernel", CK);
+    k4_u(f, "qwen35.ssm.state_size", S);
+    k4_u(f, "qwen35.ssm.group_count", HK);
+    k4_u(f, "qwen35.ssm.time_step_rank", HV);
+    k4_u(f, "qwen35.ssm.inner_size", VD);
+    k4_u(f, "qwen35.full_attention_interval", 4);
+    uint64_t off = 0, offs[MAXT];
+    for (int i = 0; i < nt; i++) {
+        offs[i] = off;
+        uint64_t ne = ts[i].d0 * (ts[i].nd > 1 ? ts[i].d1 : 1);
+        uint64_t nb = ne / ggml_block_size(ts[i].type) * ggml_type_size(ts[i].type);
+        off += (nb + 31) & ~(uint64_t)31;
+    }
+    for (int i = 0; i < nt; i++) {
+        wr_str(f, ts[i].name); wr_u32(f, (uint32_t)ts[i].nd);
+        wr_u64(f, ts[i].d0);
+        if (ts[i].nd > 1) wr_u64(f, ts[i].d1);
+        wr_u32(f, ts[i].type); wr_u64(f, offs[i]);
+    }
+    long pos = ftell(f);
+    while (pos % 32) { fputc(0, f); pos++; }
+    uint8_t *emb = NULL;   /* token_embd bytes, for the draft head rows */
+    size_t emb_row = (size_t)E / ggml_block_size(q6) * ggml_type_size(q6);
+    for (int i = 0; i < nt; i++) {
+        uint64_t ne = ts[i].d0 * (ts[i].nd > 1 ? ts[i].d1 : 1);
+        uint32_t bs = ggml_block_size(ts[i].type), tsz = ggml_type_size(ts[i].type);
+        uint64_t nb = ne / bs * tsz;
+        uint8_t *buf = calloc(1, (size_t)nb);
+        if (!buf) { fclose(f); free(emb); return 0; }
+        const char *nm = ts[i].name;
+        size_t nl = strlen(nm);
+        int is_a = nl > 6 && strcmp(nm + nl - 6, ".ssm_a") == 0;
+        if (strstr(nm, "nextn.draft_ids")) {
+            int32_t *ids = (int32_t *)buf;
+            for (int j = 0; j < ND; j++)
+                ids[j] = (j * 5 + 3) % V;
+        } else if (strstr(nm, "nextn.draft_head")) {
+            for (int j = 0; j < ND; j++)
+                memcpy(buf + (size_t)j * emb_row,
+                       emb + (size_t)((j * 5 + 3) % V) * emb_row, emb_row);
+        } else if (ts[i].type == GGML_TYPE_F32) {
+            float *fp = (float *)buf;
+            for (uint64_t j = 0; j < ne; j++) {
+                if (strstr(nm, "norm.weight"))
+                    fp[j] = 1.0f + frand() * 0.2f;
+                else if (is_a)
+                    fp[j] = -(0.5f + frand() + 0.5f);   /* -exp(A_log) < 0 */
+                else if (strstr(nm, "ssm_dt"))
+                    fp[j] = frand() * 0.5f;
+                else if (strstr(nm, "ssm_conv1d"))
+                    fp[j] = frand() * 0.6f;
+                else
+                    fp[j] = frand() * 0.1f;
+            }
+        } else {
+            for (uint64_t b = 0; b < ne / bs; b++) {
+                uint8_t *blk = buf + b * tsz;
+                for (uint32_t j = 0; j < tsz; j++)
+                    blk[j] = rbyte();
+                if (ts[i].type == GGML_TYPE_Q6_K) {
+                    for (int j = 0; j < 16; j++)
+                        blk[192 + j] = (uint8_t)(int8_t)(rbyte() % 15 - 7);
+                    uint16_t d = f2h(0.001f + (frand() + 0.5f) * 0.004f);
+                    memcpy(blk + 208, &d, 2);
+                } else if (ts[i].type == GGML_TYPE_Q8_0) {
+                    uint16_t d = f2h(0.0005f + (frand() + 0.5f) * 0.001f);
+                    memcpy(blk, &d, 2);
+                } else {   /* Q4_K / Q5_K: d, dmin, then scales and quants */
+                    uint16_t d = f2h(0.002f + (frand() + 0.5f) * 0.006f);
+                    uint16_t dm = f2h(0.001f + (frand() + 0.5f) * 0.003f);
+                    memcpy(blk, &d, 2); memcpy(blk + 2, &dm, 2);
+                }
+            }
+        }
+        if (i == 0) {
+            emb = malloc((size_t)nb);
+            if (!emb) { fclose(f); free(buf); return 0; }
+            memcpy(emb, buf, (size_t)nb);
+        }
+        fwrite(buf, 1, (size_t)nb, f);
+        free(buf);
+        uint64_t pad = ((nb + 31) & ~(uint64_t)31) - nb;
+        for (uint64_t j = 0; j < pad; j++) fputc(0, f);
+    }
+    free(emb);
+    fclose(f);
+    return 1;
+}
+
 /* ---------------- check driver ---------------- */
 
 static int argmaxf(const float *x, int n)
@@ -499,6 +680,14 @@ static double max_diff(const float *a, const double *b, int n)
             m = d;
     }
     return m;
+}
+
+/* steps positions 0..p-1 again, leaving a stateful model's recurrent state
+ * where a step at p expects it */
+static void replay_prefix(llm_engine *e, const int *tokens, int p)
+{
+    for (int i = 0; i < p; i++)
+        llm_step(e, tokens[i], i, NULL);
 }
 
 static int run_checks(llm_engine *e, const char *label)
@@ -552,8 +741,18 @@ static int run_checks(llm_engine *e, const char *label)
     }
     /* the two-token speculative step must match two incremental steps */
     float *lp = malloc((size_t)2 * c->n_vocab * 4);
+    /* a stateful model (qwen35) continues from the recurrent state the steps
+     * before left, so positions 0..p-1 are replayed ahead of a step at p */
+    int stateful = strcmp(llm_arch(e), "qwen35") == 0;
+    int multi = 1;
     for (int p = 0; p + 1 < T; p++) {
-        llm_pair(e, tokens[p], tokens[p + 1], p, lp);
+        if (stateful)
+            replay_prefix(e, tokens, p);
+        if (llm_pair(e, tokens[p], tokens[p + 1], p, lp) != 0) {
+            printf("  (multi-token steps unsupported: pair/triple skipped)\n");
+            multi = 0;
+            break;
+        }
         char lbl[64];
         double m = 0;
         for (int col = 0; col < 2; col++) {
@@ -569,10 +768,14 @@ static int run_checks(llm_engine *e, const char *label)
         }
     }
     free(lp);
-    /* the three-token speculative step must match three incremental steps */
-    if (getenv("LLM_SPEC_K") && atoi(getenv("LLM_SPEC_K")) >= 2) {
+    /* the three-token speculative step must match three incremental steps
+     * (always checked on stateful models: their rollback builds on it) */
+    if (multi && (stateful ||
+                  (getenv("LLM_SPEC_K") && atoi(getenv("LLM_SPEC_K")) >= 2))) {
         float *lt = malloc((size_t)3 * c->n_vocab * 4);
         for (int p = 0; p + 2 < T; p++) {
+            if (stateful)
+                replay_prefix(e, tokens, p);
             llm_triple(e, tokens[p], tokens[p + 1], tokens[p + 2], p, lt);
             for (int col = 0; col < 3; col++) {
                 char lbl[64];
@@ -586,6 +789,30 @@ static int run_checks(llm_engine *e, const char *label)
                 report(lbl, m, 1e-5);
             }
         }
+        free(lt);
+    }
+    /* rollback: after a three-token step at p, keep its first n tokens and
+     * step on; the step at p+n must see the state of n tokens, not three */
+    if (multi && stateful) {
+        float *lt = malloc((size_t)3 * c->n_vocab * 4);
+        for (int p = 0; p + 2 < T; p++)
+            for (int n = 1; n <= 3 && p + n < T; n++) {
+                replay_prefix(e, tokens, p);
+                llm_triple(e, tokens[p], tokens[p + 1], tokens[p + 2], p, lt);
+                int rc = llm_keep(e, n);
+                llm_step(e, tokens[p + n], p + n, lb);
+                char lbl[64];
+                snprintf(lbl, sizeof(lbl), "keep %d of 3 at pos %d, step on", n, p);
+                double m = rc == 0 ? 0 : 1e9;
+                for (int i = 0; i < c->n_vocab; i++) {
+                    double d = fabs((double)lb[i] -
+                                    li[(size_t)(p + n) * c->n_vocab + i]);
+                    if (d > m) m = d;
+                }
+                report(lbl, m, 1e-5);
+            }
+        ocheck("keep refused without a multi-token step",
+               llm_keep(e, 1) == -1);
         free(lt);
     }
     int want = argmaxf(li + (size_t)(T_PROMPT - 1) * c->n_vocab, c->n_vocab);
@@ -631,6 +858,335 @@ static void run_long_checks(llm_engine *e, const char *label)
         k++;
     }
     free(li); free(lr);
+}
+
+/* Prompt KV reuse: every request must emit the ids of a fresh prefill
+ * (LLM_KV_REUSE=0) while keeping exactly the expected prefix: the common
+ * prefix with the previous prompt and output, short of the last prompt token
+ * and of positions written by speculative steps. */
+enum { R_A = 20, R_GEN = 12, R_KEEP = 6 };
+
+typedef struct {
+    const int *ids;
+    int n, n_prompt;
+    int bad;     /* > 0: the second draft of every bad-th proposal is wrong */
+    int calls;
+} ref_feed;
+
+/* drafts the reference continuation, so every draft is accepted (unless
+ * bad makes some of them wrong) */
+static int ref_draft(void *user, const int *hist, int n, int *toks, int max_toks)
+{
+    ref_feed *r = user;
+    (void)hist;
+    int i = n - r->n_prompt, m = 0;
+    int wrong = r->bad > 0 && r->calls++ % r->bad == 0;
+    while (m < max_toks && i + m < r->n) {
+        toks[m] = r->ids[i + m];
+        if (wrong && m == (max_toks > 1 ? 1 : 0))
+            toks[m] ^= 1;
+        m++;
+    }
+    return m;
+}
+
+static int reuse_gen(llm_engine *e, const int *ids, int n, int *out,
+                     llm_stats *st, ref_feed *draft)
+{
+    int n_out = 0;
+    llm_params p = { 0 };
+    p.max_tokens = R_GEN;
+    p.out_ids = out;
+    p.n_out_ids = &n_out;
+    p.out_ids_cap = R_GEN;
+    p.draft = draft ? ref_draft : NULL;
+    p.draft_user = draft;
+    if (llm_generate_ids(e, ids, n, &p, st))
+        return -1;
+    return n_out;
+}
+
+static void reuse_check(const char *what, int n_out, const int *out,
+                        const int *ref, const llm_stats *st, int want)
+{
+    char lbl[96];
+    snprintf(lbl, sizeof(lbl), "reuse %s: ids same as fresh", what);
+    ocheck(lbl, n_out == R_GEN && !memcmp(out, ref, sizeof(int) * R_GEN));
+    snprintf(lbl, sizeof(lbl), "reuse %s: %d cached (want %d)", what,
+             st->prompt_cached, want);
+    ocheck(lbl, st->prompt_cached == want);
+}
+
+static void run_reuse_checks(llm_engine *e, const char *label)
+{
+    int V = llm_config(e)->n_vocab;
+    printf("== %s: prompt KV reuse ==\n", label);
+    /* a: a prompt; c: a changed at position 7; b: an agent's next step, a
+     * with the first R_KEEP ids of its output and R_KEEP new ids; d: b with
+     * the first 4 ids of its output */
+    enum { NB = R_A + 2 * R_KEEP, ND = NB + 4 };
+    int a[R_A], c[R_A], b[NB], d[ND];
+    int ra[R_GEN], rb[R_GEN], rc[R_GEN], rd[R_GEN], o[R_GEN];
+    llm_stats st;
+    for (int i = 0; i < R_A; i++)
+        a[i] = c[i] = (i * 53 + 7) % V;
+    c[7] = (c[7] + 1) % V;
+    setenv("LLM_KV_REUSE", "0", 1);
+    int ok = reuse_gen(e, a, R_A, ra, &st, NULL) == R_GEN;
+    ocheck("reuse off: nothing cached", ok && st.prompt_cached == 0);
+    memcpy(b, a, sizeof(a));
+    memcpy(b + R_A, ra, R_KEEP * sizeof(int));
+    for (int i = 0; i < R_KEEP; i++)
+        b[R_A + R_KEEP + i] = (i * 29 + 3) % V;
+    /* the new turn must break the match right after the kept output */
+    b[R_A + R_KEEP] = (ra[R_KEEP] + 1) % V;
+    ok &= reuse_gen(e, b, NB, rb, &st, NULL) == R_GEN;
+    memcpy(d, b, sizeof(b));
+    memcpy(d + NB, rb, 4 * sizeof(int));
+    ok &= reuse_gen(e, d, ND, rd, &st, NULL) == R_GEN;
+    ok &= reuse_gen(e, c, R_A, rc, &st, NULL) == R_GEN;
+    ocheck("reuse off: fresh references", ok);
+    unsetenv("LLM_KV_REUSE");
+
+    int n = reuse_gen(e, a, R_A, o, &st, NULL);
+    reuse_check("diverging prompt", n, o, ra, &st, 7);
+    n = reuse_gen(e, a, R_A, o, &st, NULL);
+    reuse_check("same prompt", n, o, ra, &st, R_A - 1);
+    n = reuse_gen(e, b, NB, o, &st, NULL);
+    reuse_check("prompt+output+turn", n, o, rb, &st, R_A + R_KEEP);
+    llm_step(e, b[0], 0, NULL);
+    n = reuse_gen(e, b, NB, o, &st, NULL);
+    reuse_check("after llm_step", n, o, rb, &st, 0);
+    /* with drafts of b's own output every multi-token step is accepted;
+     * none of its positions may be kept (a machine without the multi-column
+     * kernels decodes plainly, and then the whole output is kept) */
+    ref_feed f = { rb, R_GEN, NB, 0, 0 };
+    setenv("LLM_SPEC_FORCE", "1", 1);   /* also without multi-column kernels */
+    n = reuse_gen(e, b, NB, o, &st, &f);
+    unsetenv("LLM_SPEC_FORCE");
+    reuse_check("speculative", n, o, rb, &st, NB - 1);
+    int spec = st.spec_drafts > 0;
+    printf("  (speculative decode %s)\n", spec ? "ran" : "unavailable");
+    n = reuse_gen(e, d, ND, o, &st, NULL);
+    reuse_check("after speculative", n, o, rd, &st, spec ? NB : ND - 1);
+}
+
+/* MTP block (qwen35): its logits at each position must match the double
+ * reference, the trunk having run through pos-1 with catch-up on */
+static void run_mtp_checks(llm_engine *e, const char *label)
+{
+    const llm_cfg *c = llm_config(e);
+    printf("== %s: MTP block ==\n", label);
+    int tokens[T_SEQ];
+    for (int p = 0; p < T_SEQ; p++)
+        tokens[p] = (p * 37 + 11) % c->n_vocab;
+    float *lm = malloc((size_t)c->n_vocab * 4);
+    double *lr = malloc((size_t)c->n_vocab * 8);
+    ocheck("MTP block loaded", llm_has_mtp(e) > 0 && llm_mtp(e, 1) == 0);
+    for (int p = 0; p < T_SEQ; p++) {
+        replay_prefix(e, tokens, p);
+        int rc = llm_mtp_logits(e, tokens[p], p, lm);
+        llm_ref_mtp(e, tokens, p + 1, lr);
+        char lbl[64];
+        snprintf(lbl, sizeof(lbl), "mtp logits pos %d vs double ref", p);
+        report(lbl, rc == 0 ? max_diff(lm, lr, c->n_vocab) : 1e9, 2e-3);
+    }
+    /* position 0 again, the hidden row of a whole sequence still held:
+     * nothing precedes position 0, so the block must read zeros */
+    {
+        int rc = llm_mtp_logits(e, tokens[0], 0, lm);
+        llm_ref_mtp(e, tokens, 1, lr);
+        report("mtp logits pos 0 after a sequence",
+               rc == 0 ? max_diff(lm, lr, c->n_vocab) : 1e9, 2e-3);
+    }
+    /* after a three-token step that keeps n tokens, the block must read the
+     * hidden row of the last kept one, its KV covering just the kept ones */
+    float *lt = malloc((size_t)3 * c->n_vocab * 4);
+    for (int p = 0; p + 2 < T_SEQ; p++)
+        for (int n = 1; n <= 3 && p + n < T_SEQ; n++) {
+            replay_prefix(e, tokens, p);
+            llm_triple(e, tokens[p], tokens[p + 1], tokens[p + 2], p, lt);
+            int rc = llm_keep(e, n);
+            rc |= llm_mtp_logits(e, tokens[p + n], p + n, lm);
+            llm_ref_mtp(e, tokens, p + n + 1, lr);
+            char lbl[64];
+            snprintf(lbl, sizeof(lbl), "mtp after keep %d of 3 at pos %d", n, p);
+            report(lbl, rc == 0 ? max_diff(lm, lr, c->n_vocab) : 1e9, 2e-3);
+        }
+    free(lt);
+    llm_mtp(e, 0);
+    free(lm); free(lr);
+}
+
+static int mtp_gen(llm_engine *e, const int *ids, int n, int *out, int cap,
+                   int (*draft)(void *, const int *, int, int *, int),
+                   llm_stats *st)
+{
+    int n_out = 0;
+    llm_params p = { 0 };
+    p.max_tokens = cap;
+    p.out_ids = out;
+    p.n_out_ids = &n_out;
+    p.out_ids_cap = cap;
+    p.draft = draft;
+    return llm_generate_ids(e, ids, n, &p, st) ? -1 : n_out;
+}
+
+/* drafting by the MTP block (with rollback of rejected drafts) must leave
+ * the greedy output as it is; LLM_SPEC_FORCE runs the verify path without
+ * the multi-column kernels the host sim lacks */
+static void run_mtp_gen_checks(llm_engine *e, const char *label)
+{
+    printf("== %s: MTP drafting ==\n", label);
+    int V = llm_config(e)->n_vocab;
+    enum { NP = 10, NG = 24 };
+    int prompt[NP], ref[NG], o[NG];
+    for (int i = 0; i < NP; i++)
+        prompt[i] = (i * 41 + 7) % V;
+    llm_stats st;
+    int nref = mtp_gen(e, prompt, NP, ref, NG, NULL, &st);
+    setenv("LLM_SPEC_FORCE", "1", 1);
+    for (int k = 1; k <= 2; k++) {
+        setenv("LLM_SPEC_K", k == 1 ? "1" : "2", 1);
+        int n = mtp_gen(e, prompt, NP, o, NG, llm_draft_mtp, &st);
+        char lbl[96];
+        snprintf(lbl, sizeof(lbl), "mtp drafts k=%d: ids same as plain greedy", k);
+        ocheck(lbl, nref == NG && n == nref &&
+               !memcmp(o, ref, sizeof(int) * (size_t)NG));
+        snprintf(lbl, sizeof(lbl), "mtp drafts k=%d: verified (%d drafted, "
+                 "%d accepted)", k, st.spec_drafts, st.spec_accepted);
+        ocheck(lbl, st.spec_drafts > 0);
+    }
+    /* the synthetic MTP head guesses at random, so its drafts fail; drafts
+     * replaying the reference (every third proposal partly wrong) take the
+     * accept paths, with the MTP catch-up running alongside */
+    llm_mtp(e, 1);
+    for (int k = 1; k <= 2; k++) {
+        setenv("LLM_SPEC_K", k == 1 ? "1" : "2", 1);
+        ref_feed f = { ref, NG, NP, 3, 0 };
+        int n_out = 0;
+        llm_params p = { 0 };
+        p.max_tokens = NG;
+        p.out_ids = o;
+        p.n_out_ids = &n_out;
+        p.out_ids_cap = NG;
+        p.draft = ref_draft;
+        p.draft_user = &f;
+        int rc = llm_generate_ids(e, prompt, NP, &p, &st);
+        char lbl[96];
+        snprintf(lbl, sizeof(lbl), "replayed drafts k=%d, catch-up on: ids "
+                 "same (%d/%d accepted)", k, st.spec_accepted, st.spec_drafts);
+        ocheck(lbl, rc == 0 && n_out == NG && st.spec_accepted > 0 &&
+               st.spec_accepted < st.spec_drafts &&
+               !memcmp(o, ref, sizeof(int) * (size_t)NG));
+    }
+    llm_mtp(e, 0);
+    unsetenv("LLM_SPEC_K");
+    unsetenv("LLM_SPEC_FORCE");
+}
+
+/* qwen35 prompt reuse (Tandem's agent checkpoints).  Agent step k resends
+ * the whole prompt: the rules S, the actions A1..A(k-1), then this step's
+ * observation O_k.  Every request must emit the ids of a fresh prefill and
+ * resume where the policy says: one action behind the divergence point, at
+ * the checkpoint before the last token of a re-sent prompt, at the live
+ * state for a full continuation; never at a checkpoint left past a
+ * divergence; with MTP drafting only where the MTP block's KV is covered. */
+enum { CK_S = 20, CK_A = 4, CK_O = 8, CK_GEN = 8, CK_MAX = 64 };
+
+typedef struct {
+    int ids[CK_MAX];
+    int n;
+    int ref[CK_GEN];   /* the ids of a fresh prefill */
+} ck_prompt;
+
+static void ck_agent(ck_prompt *p, int k, int V)
+{
+    p->n = 0;
+    for (int i = 0; i < CK_S; i++)
+        p->ids[p->n++] = (i * 7 + 3) % V;
+    for (int a = 1; a < k; a++)
+        for (int j = 0; j < CK_A; j++)
+            p->ids[p->n++] = (a * 31 + j * 11 + 5) % V;
+    for (int j = 0; j < CK_O; j++)
+        p->ids[p->n++] = (k * 17 + j * 13 + 101) % V;
+}
+
+static void ck_step(llm_engine *e, const char *what, const ck_prompt *p,
+                    int want, int mtp)
+{
+    int o[CK_GEN];
+    llm_stats st;
+    int n = mtp_gen(e, p->ids, p->n, o, CK_GEN, mtp ? llm_draft_mtp : NULL, &st);
+    char lbl[96];
+    snprintf(lbl, sizeof(lbl), "ckpt %s: ids same as fresh", what);
+    ocheck(lbl, n == CK_GEN && !memcmp(o, p->ref, sizeof(o)));
+    snprintf(lbl, sizeof(lbl), "ckpt %s: %d cached (want %d)", what,
+             st.prompt_cached, want);
+    ocheck(lbl, st.prompt_cached == want);
+}
+
+static void run_ckpt_checks(llm_engine *e, const char *label)
+{
+    int V = llm_config(e)->n_vocab;
+    printf("== %s: prompt reuse by checkpoints ==\n", label);
+    ck_prompt ag[5], c, x, y, z;
+    for (int k = 1; k <= 4; k++)
+        ck_agent(&ag[k], k, V);
+    /* x, then y diverging from it at 30, then z sharing 36 tokens with y */
+    x.n = 34;
+    for (int i = 0; i < x.n; i++)
+        x.ids[i] = (i * 13 + 7) % V;
+    y.n = 40;
+    memcpy(y.ids, x.ids, 30 * sizeof(int));
+    for (int i = 30; i < y.n; i++)
+        y.ids[i] = (i * 19 + 200) % V;
+    z.n = 40;
+    memcpy(z.ids, y.ids, 36 * sizeof(int));
+    for (int i = 36; i < z.n; i++)
+        z.ids[i] = (i * 23 + 50) % V;
+    /* fresh references; c continues ag[4] with all it ran (its output but
+     * the last token) and three more tokens */
+    llm_stats st;
+    setenv("LLM_KV_REUSE", "0", 1);
+    for (int k = 1; k <= 4; k++)
+        mtp_gen(e, ag[k].ids, ag[k].n, ag[k].ref, CK_GEN, NULL, &st);
+    c = ag[4];
+    for (int i = 0; i < CK_GEN - 1; i++)
+        c.ids[c.n++] = ag[4].ref[i];
+    for (int i = 0; i < 3; i++)
+        c.ids[c.n++] = (i * 29 + 77) % V;
+    ck_prompt *fresh[] = { &c, &x, &y, &z };
+    for (int i = 0; i < 4; i++)
+        mtp_gen(e, fresh[i]->ids, fresh[i]->n, fresh[i]->ref, CK_GEN, NULL, &st);
+    unsetenv("LLM_KV_REUSE");
+    setenv("LLM_CKPT_MIN", "4", 1);
+
+    llm_step(e, 0, 0, NULL);   /* start without anything kept */
+    ck_step(e, "agent step 1", &ag[1], 0, 0);
+    ck_step(e, "agent step 2", &ag[2], 0, 0);
+    ck_step(e, "agent step 3", &ag[3], CK_S, 0);
+    ck_step(e, "agent step 4", &ag[4], CK_S + CK_A, 0);
+    ck_step(e, "step 4 re-sent", &ag[4], ag[4].n - 1, 0);
+    ck_step(e, "full continuation", &c, ag[4].n + CK_GEN - 1, 0);
+    llm_step(e, 0, 0, NULL);
+    ck_step(e, "after llm_step", &ag[4], 0, 0);
+
+    llm_step(e, 0, 0, NULL);
+    ck_step(e, "x", &x, 0, 0);
+    ck_step(e, "y diverging at 30", &y, 0, 0);
+    ck_step(e, "z, x's checkpoint at 33 stale", &z, 30, 0);
+
+    /* MTP drafting resumes only where its block's KV is covered */
+    setenv("LLM_SPEC_FORCE", "1", 1);
+    llm_step(e, 0, 0, NULL);
+    ck_step(e, "plain step 1", &ag[1], 0, 0);
+    ck_step(e, "plain step 2", &ag[2], 0, 0);
+    ck_step(e, "mtp step 3, no MTP KV kept", &ag[3], 0, 1);
+    ck_step(e, "mtp step 4", &ag[4], CK_S + CK_A, 1);
+    ck_step(e, "plain step 4 re-sent", &ag[4], ag[4].n - 1, 0);
+    unsetenv("LLM_SPEC_FORCE");
+    unsetenv("LLM_CKPT_MIN");
 }
 
 static void resolve_cubin(const char *arg, char *path, size_t cap)
@@ -687,6 +1243,25 @@ static int selftest(const char *cubin_arg)
         llm_free(e);
         remove(path);
     }
+    for (int q = 0; q < 2; q++) {
+        const char *path = "llm_selftest_qwen35.gguf";
+        lcg = 777;
+        if (!syn35_write(path, q, T_SEQ, 1)) {
+            printf("cannot write %s\n", path);
+            return 1;
+        }
+        llm_engine *e = llm_load(path, cubin, T_SEQ);
+        if (!e) {
+            printf("load failed: %s\n", path);
+            return 1;
+        }
+        const char *lbl = q ? "qwen35 quantized (Q4_K/Q5_K/Q6_K/Q8_0/F32)" :
+                              "qwen35 F32";
+        run_checks(e, lbl);
+        run_mtp_checks(e, lbl);
+        llm_free(e);
+        remove(path);
+    }
     T_H = 4 * T_KV;
     T_CTX = T_LONG;
     for (int q = 0; q < 2; q++) {
@@ -702,6 +1277,27 @@ static int selftest(const char *cubin_arg)
             return 1;
         }
         run_long_checks(e, q ? "llama quantized" : "llama F32");
+        run_reuse_checks(e, q ? "llama quantized" : "llama F32");
+        llm_free(e);
+        remove(path);
+    }
+    /* the recurrent state over a long sequence */
+    for (int q = 0; q < 2; q++) {
+        const char *path = "llm_selftest_qwen35_long.gguf";
+        lcg = 777;
+        /* the quantized model also carries a trimmed draft head */
+        if (!syn35_write(path, q, T_LONG, q ? 2 : 1)) {
+            printf("cannot write %s\n", path);
+            return 1;
+        }
+        llm_engine *e = llm_load(path, cubin, T_LONG);
+        if (!e) {
+            printf("load failed: %s\n", path);
+            return 1;
+        }
+        run_long_checks(e, q ? "qwen35 quantized" : "qwen35 F32");
+        run_mtp_gen_checks(e, q ? "qwen35 quantized, draft head" : "qwen35 F32");
+        run_ckpt_checks(e, q ? "qwen35 quantized" : "qwen35 F32");
         llm_free(e);
         remove(path);
     }
@@ -734,9 +1330,13 @@ static void print_stats(const llm_stats *st)
 {
     const char *fin = st->finish == LLM_FINISH_STOP ? "stop" :
                       st->finish == LLM_FINISH_ABORT ? "abort" : "length";
-    printf("\n[%d prompt tok, %d gen tok, prefill %.0f ms, decode %.0f ms"
+    char cached[32] = "";
+    if (st->prompt_cached)
+        snprintf(cached, sizeof(cached), " (%d cached)", st->prompt_cached);
+    printf("\n[%d prompt tok%s, %d gen tok, prefill %.0f ms, decode %.0f ms"
            " (%.2f tok/s), finish=%s]\n",
-           st->prompt_tokens, st->gen_tokens, st->prefill_ms, st->decode_ms,
+           st->prompt_tokens, cached, st->gen_tokens, st->prefill_ms,
+           st->decode_ms,
            st->decode_ms > 0 ? st->decode_steps * 1000.0 / st->decode_ms : 0.0,
            fin);
     if (st->spec_drafts)
@@ -761,8 +1361,9 @@ static int dlg_capture(const char *piece, int32_t id, void *user)
     return 0;
 }
 
-/* --dialog "turn1||turn2||...": a growing conversation, each turn re-prefills
- * the whole history (long context).  Two passes - spec off then on - must
+/* --dialog "turn1||turn2||...": a growing conversation, each turn's prompt is
+ * the whole history (long context); prefill resumes after the KV prefix kept
+ * from the turn before unless LLM_KV_REUSE=0.  Two passes - spec off then on - must
  * produce identical assistant text; the on pass reports the per-turn draft
  * hit rate.  LLM_SPEC_K selects 1 (two-token) or 2 (three-token) verification. */
 static int run_dialog(llm_engine *e, const char *turns, const char *system,
@@ -843,10 +1444,11 @@ static int run_dialog(llm_engine *e, const char *turns, const char *system,
             double rate = st.spec_drafts ?
                           100.0 * st.spec_accepted / st.spec_drafts : 0.0;
             printf("dialog pass %d turn %d ctx %d decode %.0f ms %.2f tok/s "
-                   "draft %d accepted %d (%.1f%%)\n", pass, t,
-                   st.prompt_tokens, st.decode_ms,
+                   "draft %d accepted %d (%.1f%%) prefill %.0f ms cached %d\n",
+                   pass, t, st.prompt_tokens, st.decode_ms,
                    st.decode_ms > 0 ? st.decode_steps * 1000.0 / st.decode_ms : 0.0,
-                   st.spec_drafts, st.spec_accepted, rate);
+                   st.spec_drafts, st.spec_accepted, rate, st.prefill_ms,
+                   st.prompt_cached);
             if (pass) {
                 pd += st.spec_drafts;
                 pa += st.spec_accepted;
@@ -1167,7 +1769,8 @@ int main(int argc, char **argv)
     p.max_tokens = tokens;
     p.stop = stops;
     p.n_stop = n_stop;
-    /* LLM_SPEC=1: greedy decode drafts by prompt lookup */
+    /* LLM_SPEC=1: greedy decode drafts by prompt lookup; LLM_SPEC=mtp: by
+     * the model's MTP block (qwen35) */
     llm_lookup look;
     memset(&look, 0, sizeof(look));
     const char *spec = getenv("LLM_SPEC");
@@ -1178,6 +1781,12 @@ int main(int argc, char **argv)
     llm_engine *e = llm_load(model, cubin_path, ctx);
     if (!e)
         return 1;
+    if (spec && !strcmp(spec, "mtp")) {
+        if (llm_has_mtp(e))
+            p.draft = llm_draft_mtp;
+        else
+            printf("llm: LLM_SPEC=mtp: the model has no MTP block\n");
+    }
     llm_stats st;
     if (mode && !strcmp(mode, "raw")) {
         if (llm_complete(e, prompt, 1, &p, print_cb, NULL, &st))

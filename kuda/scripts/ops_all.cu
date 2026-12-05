@@ -28,6 +28,10 @@
 #include "../libs/kuda/ops/silu_mul.cu"
 #include "../libs/kuda/ops/rope_qk.cu"
 #include "../libs/kuda/ops/argmax_f32.cu"
+#include "../libs/kuda/ops/ssm_conv.cu"
+#include "../libs/kuda/ops/gated_delta.cu"
+#include "../libs/kuda/ops/rope_neox_part.cu"
+#include "../libs/kuda/ops/sigmoid_mul.cu"
 /* GPU-only performance kernels (shared memory / WMMA): nvcc compiles these,
  * the sim builds sequential C twins from ops/sim_perf.c instead. */
 #include "../libs/kuda/ops/gpu/tiled_gemm.cu"
