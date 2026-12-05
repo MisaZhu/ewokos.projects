@@ -1085,6 +1085,110 @@ static void run_mtp_gen_checks(llm_engine *e, const char *label)
     unsetenv("LLM_SPEC_FORCE");
 }
 
+/* qwen35 prompt reuse (Tandem's agent checkpoints).  Agent step k resends
+ * the whole prompt: the rules S, the actions A1..A(k-1), then this step's
+ * observation O_k.  Every request must emit the ids of a fresh prefill and
+ * resume where the policy says: one action behind the divergence point, at
+ * the checkpoint before the last token of a re-sent prompt, at the live
+ * state for a full continuation; never at a checkpoint left past a
+ * divergence; with MTP drafting only where the MTP block's KV is covered. */
+enum { CK_S = 20, CK_A = 4, CK_O = 8, CK_GEN = 8, CK_MAX = 64 };
+
+typedef struct {
+    int ids[CK_MAX];
+    int n;
+    int ref[CK_GEN];   /* the ids of a fresh prefill */
+} ck_prompt;
+
+static void ck_agent(ck_prompt *p, int k, int V)
+{
+    p->n = 0;
+    for (int i = 0; i < CK_S; i++)
+        p->ids[p->n++] = (i * 7 + 3) % V;
+    for (int a = 1; a < k; a++)
+        for (int j = 0; j < CK_A; j++)
+            p->ids[p->n++] = (a * 31 + j * 11 + 5) % V;
+    for (int j = 0; j < CK_O; j++)
+        p->ids[p->n++] = (k * 17 + j * 13 + 101) % V;
+}
+
+static void ck_step(llm_engine *e, const char *what, const ck_prompt *p,
+                    int want, int mtp)
+{
+    int o[CK_GEN];
+    llm_stats st;
+    int n = mtp_gen(e, p->ids, p->n, o, CK_GEN, mtp ? llm_draft_mtp : NULL, &st);
+    char lbl[96];
+    snprintf(lbl, sizeof(lbl), "ckpt %s: ids same as fresh", what);
+    ocheck(lbl, n == CK_GEN && !memcmp(o, p->ref, sizeof(o)));
+    snprintf(lbl, sizeof(lbl), "ckpt %s: %d cached (want %d)", what,
+             st.prompt_cached, want);
+    ocheck(lbl, st.prompt_cached == want);
+}
+
+static void run_ckpt_checks(llm_engine *e, const char *label)
+{
+    int V = llm_config(e)->n_vocab;
+    printf("== %s: prompt reuse by checkpoints ==\n", label);
+    ck_prompt ag[5], c, x, y, z;
+    for (int k = 1; k <= 4; k++)
+        ck_agent(&ag[k], k, V);
+    /* x, then y diverging from it at 30, then z sharing 36 tokens with y */
+    x.n = 34;
+    for (int i = 0; i < x.n; i++)
+        x.ids[i] = (i * 13 + 7) % V;
+    y.n = 40;
+    memcpy(y.ids, x.ids, 30 * sizeof(int));
+    for (int i = 30; i < y.n; i++)
+        y.ids[i] = (i * 19 + 200) % V;
+    z.n = 40;
+    memcpy(z.ids, y.ids, 36 * sizeof(int));
+    for (int i = 36; i < z.n; i++)
+        z.ids[i] = (i * 23 + 50) % V;
+    /* fresh references; c continues ag[4] with all it ran (its output but
+     * the last token) and three more tokens */
+    llm_stats st;
+    setenv("LLM_KV_REUSE", "0", 1);
+    for (int k = 1; k <= 4; k++)
+        mtp_gen(e, ag[k].ids, ag[k].n, ag[k].ref, CK_GEN, NULL, &st);
+    c = ag[4];
+    for (int i = 0; i < CK_GEN - 1; i++)
+        c.ids[c.n++] = ag[4].ref[i];
+    for (int i = 0; i < 3; i++)
+        c.ids[c.n++] = (i * 29 + 77) % V;
+    ck_prompt *fresh[] = { &c, &x, &y, &z };
+    for (int i = 0; i < 4; i++)
+        mtp_gen(e, fresh[i]->ids, fresh[i]->n, fresh[i]->ref, CK_GEN, NULL, &st);
+    unsetenv("LLM_KV_REUSE");
+    setenv("LLM_CKPT_MIN", "4", 1);
+
+    llm_step(e, 0, 0, NULL);   /* start without anything kept */
+    ck_step(e, "agent step 1", &ag[1], 0, 0);
+    ck_step(e, "agent step 2", &ag[2], 0, 0);
+    ck_step(e, "agent step 3", &ag[3], CK_S, 0);
+    ck_step(e, "agent step 4", &ag[4], CK_S + CK_A, 0);
+    ck_step(e, "step 4 re-sent", &ag[4], ag[4].n - 1, 0);
+    ck_step(e, "full continuation", &c, ag[4].n + CK_GEN - 1, 0);
+    llm_step(e, 0, 0, NULL);
+    ck_step(e, "after llm_step", &ag[4], 0, 0);
+
+    llm_step(e, 0, 0, NULL);
+    ck_step(e, "x", &x, 0, 0);
+    ck_step(e, "y diverging at 30", &y, 0, 0);
+    ck_step(e, "z, x's checkpoint at 33 stale", &z, 30, 0);
+
+    /* MTP drafting resumes only where its block's KV is covered */
+    setenv("LLM_SPEC_FORCE", "1", 1);
+    llm_step(e, 0, 0, NULL);
+    ck_step(e, "plain step 1", &ag[1], 0, 0);
+    ck_step(e, "plain step 2", &ag[2], 0, 0);
+    ck_step(e, "mtp step 3, no MTP KV kept", &ag[3], 0, 1);
+    ck_step(e, "mtp step 4", &ag[4], CK_S + CK_A, 1);
+    ck_step(e, "plain step 4 re-sent", &ag[4], ag[4].n - 1, 0);
+    unsetenv("LLM_SPEC_FORCE");
+    unsetenv("LLM_CKPT_MIN");
+}
+
 static void resolve_cubin(const char *arg, char *path, size_t cap)
 {
     size_t alen = strlen(arg);
@@ -1193,6 +1297,7 @@ static int selftest(const char *cubin_arg)
         }
         run_long_checks(e, q ? "qwen35 quantized" : "qwen35 F32");
         run_mtp_gen_checks(e, q ? "qwen35 quantized, draft head" : "qwen35 F32");
+        run_ckpt_checks(e, q ? "qwen35 quantized" : "qwen35 F32");
         llm_free(e);
         remove(path);
     }

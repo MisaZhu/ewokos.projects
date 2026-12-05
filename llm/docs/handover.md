@@ -180,7 +180,7 @@ chat 与 agent 客户端是无状态的：每个请求重发整段对话，新 p
 - delta 层只有一份状态（在序列末尾）。位置 0 的 step 清零；低层钩子必须按位置顺序调用（`llm.h` 已注明）。
 - 验证步（`stepT`，T ≤ `Q35_VERIFY_T` = 4）让两个核为前 T−1 个 token 各存一份状态快照，布局与主状态相同。接受 n < T 个时 `q35_keep(n)` 把快照 n−1 拷回主状态（2B 模型每个 delta 层约 1 MB，共 18 层）。KV 照旧：过期位置由下一步覆盖。
 - 公开钩子 `llm_keep(e, n)` 配合 `llm_pair` / `llm_triple`；`generate_ids` 接受草稿后自动调用，qwen35 的投机解码因此可用。
-- §5a 的 prompt KV 复用对 qwen35 关闭：状态只存在于上一请求末尾，没有逐位置的快照。Tandem 的分叉点 checkpoint 是后续工作。
+- §5a 的公共前缀复用对 qwen35 不够用：状态只存在于上一请求末尾，没有逐位置的快照。qwen35 改用 Tandem 的分叉点 checkpoint（§5c）。
 
 ### MTP 草稿
 
@@ -220,6 +220,34 @@ chat 与 agent 客户端是无状态的：每个请求重发整段对话，新 p
 - tokenizer：qwen35 的预分词正则比 qwen2 多了 `\p{M}`（组合附加符号）。`libs/tok` 按 qwen2 规则切分，含组合符号的文本（如印地语元音符号、分解形式的重音字母）可能与官方切法不同；中英文不受影响。
 - 只支持 1 个 MTP 块（Qwen3.5 都是 1 个），不支持 `nextn.embed_tokens`。
 
+## 5c. qwen35 的 prompt 复用：Tandem 分叉点 checkpoint
+
+delta 层的循环状态只存在于一个位置（上一请求的末尾），§5a 的"保留公共前缀"对它不够：新 prompt 只要在上一请求末尾之前分叉，就得从头 prefill。agent 客户端正是这样：每一步重发"规则 + 历史 + 新的屏幕/观察"，上一步的观察被换掉。Tandem 的做法（`--agent-checkpoints` / `LLAMA_CKPT_DIVERGE`）：每个请求算出与上一个 prompt 的最长公共前缀（分叉点），在那里拆开 prefill、存一份循环状态；下一个 agent 步通常至少共享这段前缀，就从这里续算。稳态下分叉点每步只后移几个 token，不再新增拷贝。
+
+### 机制（`libs/engine/src/llm.c`：`q35_resume`、`q35_ckpt_save`、`q35_ckpt_restore`）
+
+- checkpoint：所有 delta 层的卷积状态和 delta rule 状态在前 pos 个 token 之后的拷贝；有 MTP 时另存 h_{pos−1} 和 MTP 块 KV 的覆盖范围。2B 模型每份约 20 MB，默认 4 份（`LLM_CKPT`；0 表示只用实时状态）。
+- 每个请求先算 lcp：新 prompt 与 `kv_ids`（上一请求的 prompt + 输出中逐位精确的部分）的公共前缀。续算点取下面两者中较大的一个，且不超过 lcp 和 n−1：
+  - 实时状态（上一请求结束时的状态）：只在它的 decode 全是单 token 步、新 prompt 又包含它跑过的全部 token 时可用，即完整续写；不用拷贝。
+  - lcp 之内最新的 checkpoint：拷回实时状态。
+- lcp 之后的 checkpoint 作废：那些位置的 token 被新 prompt 改写了，以后的前缀不会再与它们匹配，留着反而会被误用。
+- 这次 prefill 存两个 checkpoint，各需离前一个至少 `LLM_CKPT_MIN`（默认 32，同 Tandem）：分叉点 lcp（给下一个 agent 步），最后一个 prompt token 之前（给原样重发的 prompt）。EwokOS 的 prefill 本来就逐 token，拆开不多花一次前向，只多一次状态拷贝；Tandem 关掉的"最后 4 个 token 单独一遍"（`LLAMA_CKPT_TAIL`）在这里不存在。
+- 满了淘汰最旧的；同一位置已有的 checkpoint（状态必然相同）只刷新，必要时补上 MTP 部分。
+- MTP 起草时只从 MTP 块 KV 覆盖到续算点的状态续算：追赶计算关着时存下的 checkpoint 不用于 MTP 起草。
+- 逐位一致：checkpoint 只在 prefill 中取，存的就是全新 prefill 在该位置的状态（同样逐 token、同样的核）；实时状态只在全是单 token 步时使用。所以输出与关闭复用时逐 token 一致，与 §5a 的约定相同。
+- `LLM_KV_REUSE=0` 关闭；低层钩子（`llm_step`、`llm_pair`、`llm_triple`、`llm_batch`、`llm_mtp_logits`）清空全部 checkpoint 和实时状态。`llm_stats.prompt_cached` 与服务端的 `cached_tokens` 照常报告续算长度。
+
+效果（Tandem 的分析）：第 k 步与第 k−1 步在"上一步的观察开始处"分叉，可用的续算点是上一请求存下的分叉点，即落后一个动作，每步重算"上一个动作 + 新动作 + 新观察"而不是整个 prompt。Tandem 论文的数据：KV 缓存的理想情况每步 428 个新 token，llama.cpp 默认 539，分叉点 checkpoint 460。
+
+### 验证（host，已测 2026-12-05）
+
+- 合成 qwen35（长序列 F32/量化，带 MTP）上的 `run_ckpt_checks`，`LLM_CKPT_MIN=4`，每步都核对输出与全新 prefill 一致、续算长度等于预期，共 60 项：
+  - agent 第 1–4 步续算 0、0、20、24（落后一个动作）；第 4 步原样重发 39（n−1）；完整续写 47（实时状态）；`llm_step` 之后 0。
+  - x → y（在 30 处分叉）→ z：z 续算 30，不会用到 x 留在 33 的过期 checkpoint。
+  - MTP 覆盖：普通、普通、MTP 第 3 步 0（已有的 checkpoint 没有 MTP KV）、MTP 第 4 步 24、普通重发 39。
+- 定向变异 4 个全部被抓到：过期 checkpoint 不作废、不拷回状态、忽略 MTP 覆盖、checkpoint 晚一个 token。
+- 真模型（Qwen3.5-2B-MTP Q4_K_M，host sim，`LLM_CKPT_MIN=8`）四步 agent 循环：每步重发"规则 + 历史 + 新屏幕"（55/61/72/77 token），关闭与开启复用各跑一遍，四步输出逐字相同。开启时第 3、4 步从 37 续算（第 2 步与第 1 步在"规则 + History:"之后分叉，checkpoint 存在 37；第 3 步的分叉点只后移 6 个 token，不足 8，没有新 checkpoint，第 4 步仍从 37 续算，即 Tandem 的稳态行为）。第 3、4 步 prefill 从 126 s、137 s 降到 70 s、74 s（host sim 逐 token 计时，比例才有意义）。
+
 ## 6. 测试结果（全部已测，host；板端见 §4a）
 
 | 项 | 结果 |
@@ -239,6 +267,7 @@ chat 与 agent 客户端是无状态的：每个请求重发整段对话，新 p
 | prompt KV 复用自检（§5a，2026-12-05，Linux x86_64 gcc 13.3 + ASan） | 新增 28/28；全量 597 通过 / 25 失败，失败全部是 gemma4，与改动前基线（569/25）相同；ASan 无报告 |
 | qwen35 + MTP 自检（§5b，2026-12-05，同上环境，ASan 与 -O2 各一遍） | 新增 228/228（合成 qwen35 F32/量化：主干、pair/triple、keep 回滚、MTP logits、MTP 草稿生成）；全量 825 通过 / 25 失败，失败仍全部是 gemma4；ASan 无报告；16 个定向变异全部被抓到。§5a 的投机用例改用 `LLM_SPEC_FORCE` 后在 host 上真的跑了投机，仍通过 |
 | qwen35 对 llama.cpp（Tandem，CPU）与真模型（§5b） | 全 F32 合成模型：主干/MTP 逐位置差 ≤ 0.003（相对约 3e-5）；Qwen3.5-2B-MTP Q4_K_M：分词一致（英、中），主干 15/15、MTP 14/14 top-1 一致，差异经双精度参考确认来自 llama.cpp 的激活量化；贪心续写正确；MTP 草稿输出不变，接受率 77.8%（k=1）/ 79.2%（k=2） |
+| qwen35 分叉点 checkpoint（§5c，2026-12-05，ASan 与 -O2 各一遍） | 新增 60/60；全量 885 通过 / 25 失败（仍全是 gemma4）；4 个定向变异全部被抓到；真模型四步 agent 循环输出与关闭复用逐字相同，第 3、4 步 prefill 少约 45% |
 
 SDK 测试注意：本机 `NO_PROXY` 含 `[::1]` 会使 httpx 报 InvalidURL，需 `http_client=httpx.Client(trust_env=False)`（环境问题，非服务端）。
 
@@ -279,5 +308,5 @@ curl http://HOST:8080/v1/chat/completions -d '{"messages":[{"role":"user","conte
 - 板上 `batch==incr` 自检容差（1e-5 绝对值）对量化模型在真 GPU 上过严，待定是否放宽。
 - gemma/gemma2/phi3/mistral/qwen2 仅合成自检，未用真模型验证（本机无对应 GGUF）。
 - host 自检脚本与 kuda 核心/BSP 拆分后的源码树不再匹配（2026-12-05 发现，脚本未改）：`run_sim_selftest.sh`/`build_host_server.sh` 仍编译 `libs/kuda/src/*.c`，其中拆分前的 Orin 后端（`backend_ga10b.c`、`backend_orin.c`、`ga10b.c`）已编不过，kuda 自己的 Makefile 已排除它们；漏了 `libs/gguf/src/quant.c`；glibc 下 `-std=c99` 需 `-D_GNU_SOURCE`；拆分后 core-only 链接没有 cubin 镜像解析器（`kuda_sim_module_load_image` 弱回退返回 NOT_SUPPORTED），`ops.cubin` 无法加载。§6 的复用自检是把引擎的 `kuModuleLoad` 换成加载 sim 描述符 `kuda_sim_module_ops`（C 孪生核）跑的，该路径上 gemma4 两组共 25 项失败（改动前即如此）。
-- qwen35（§5b）待办：四个新算子的 GPU 产物（Orin `ops.cubin` 需 nvcc；8gen3 需对应 `.comp` 着色器并重建 `ops.q8b`）和板测；Q5_K GEMV（现上传时转 F32）；qwen35 预分词的 `\p{M}`；qwen35 的 prompt 复用（Tandem 分叉点 checkpoint）。host 上的真模型与 llama.cpp 对拍已做（§5b）。
+- qwen35（§5b）待办：四个新算子的 GPU 产物（Orin `ops.cubin` 需 nvcc；8gen3 需对应 `.comp` 着色器并重建 `ops.q8b`）和板测；Q5_K GEMV（现上传时转 F32）；qwen35 预分词的 `\p{M}`。host 上的真模型与 llama.cpp 对拍（§5b）、qwen35 的 prompt 复用（§5c）已做。
 - 已修复（2026-12-05，host 自检时发现）：两处被 EwokOS 可读 0 页掩盖的空指针解引用。非 gemma4 架构未分配 gemma4 专用的逐层数组，`weights_upload` 却遍历它们；无 tokenizer 元数据时 `generate_ids` 先调 `tok_is_spm(NULL)` 再判断 `pl > 0`。板上读 0 页不崩，host 上段错误。

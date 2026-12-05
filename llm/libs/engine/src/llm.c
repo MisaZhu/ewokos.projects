@@ -171,6 +171,24 @@ static int q35_n_draft;
 static CUdeviceptr q35_hrows;    /* trunk final hidden rows of the last step */
 static CUdeviceptr q35_hprev;    /* hidden row of the last kept position */
 static CUdeviceptr q35_hin, q35_cat;   /* MTP input rows: h and [e; h] */
+static int q35_mtp_cov;          /* MTP KV holds positions [0, cov) */
+static int q35_last_pos0;        /* first position of the last snapshotting step */
+/* Prompt reuse (Tandem's agent checkpoints): the delta layers' state exists
+ * for one position only, so resuming a prompt needs a copy of it taken
+ * where the next prompt will diverge.  A checkpoint holds the state of every
+ * delta layer after pos tokens and, with MTP, the hidden row of pos-1. */
+typedef struct {
+    int pos;         /* tokens the state covers; 0: unused */
+    int mtp_cov;     /* MTP KV (and the hidden row) good for [0, mtp_cov) */
+    unsigned seq;    /* creation order, for eviction */
+    CUdeviceptr conv, ssm, h;
+} q35_ckpt;
+#define Q35_CKPT_MAX 16
+static q35_ckpt q35_ck[Q35_CKPT_MAX];
+static int q35_n_ck;             /* LLM_CKPT (default 4) */
+static unsigned q35_ck_seq;
+static int q35_live;             /* the live state is exact at this position; -1 no */
+static int q35_ck_div, q35_ck_end;   /* checkpoints this prefill takes; -1 none */
 
 /* ---------------- config ---------------- */
 
@@ -2153,6 +2171,8 @@ static int q35_keep(int n)
     if (n < 1 || n > T)
         return -1;
     q35_last_T = 0;
+    if (q35_mtp_cov > q35_last_pos0 + n)
+        q35_mtp_cov = q35_last_pos0 + n;
     if (n == T)
         return 0;
     /* the MTP block's next input is the hidden row of the last kept token */
@@ -2170,6 +2190,66 @@ static int q35_keep(int n)
                            q35_ssm_snap + ss * 4, sf * 4));
     }
     return 0;
+}
+
+/* forget every checkpoint and the live state: a low-level hook has run */
+static void q35_ckpt_clear(void)
+{
+    for (int i = 0; i < q35_n_ck; i++)
+        q35_ck[i].pos = 0;
+    q35_live = -1;
+}
+
+/* Checkpoint the state now held, that after pos tokens.  A checkpoint at pos
+ * that survived q35_resume shares the current prefix, so it already holds
+ * this state; it is kept (its MTP part brought up to date) rather than
+ * copied again.  When all are in use the oldest goes. */
+static void q35_ckpt_save(int pos)
+{
+    size_t cf = (size_t)q35_n_rec * q35_conv_floats();
+    size_t sf = (size_t)q35_n_rec * q35_ssm_floats();
+    size_t hb = (size_t)cfg->n_embd * 4;
+    int cov = q35_mtp_cov < pos ? q35_mtp_cov : pos;
+    q35_ckpt *c = NULL;
+    for (int i = 0; i < q35_n_ck; i++)
+        if (q35_ck[i].pos == pos) {
+            c = &q35_ck[i];
+            if (q35_mtp && cov > c->mtp_cov) {
+                CHECK(kuMemcpyDtoD(c->h, q35_hprev, hb));
+                c->mtp_cov = cov;
+            }
+            c->seq = ++q35_ck_seq;
+            return;
+        }
+    for (int i = 0; i < q35_n_ck && !c; i++)
+        if (!q35_ck[i].pos)
+            c = &q35_ck[i];
+    for (int i = 0; i < q35_n_ck; i++)
+        if (!c || (c->pos && q35_ck[i].seq < c->seq))
+            c = &q35_ck[i];
+    if (!c)
+        return;
+    CHECK(kuMemcpyDtoD(c->conv, q35_conv, cf * 4));
+    CHECK(kuMemcpyDtoD(c->ssm, q35_ssm, sf * 4));
+    c->mtp_cov = 0;
+    if (q35_mtp) {
+        CHECK(kuMemcpyDtoD(c->h, q35_hprev, hb));
+        c->mtp_cov = cov;
+    }
+    c->pos = pos;
+    c->seq = ++q35_ck_seq;
+}
+
+static void q35_ckpt_restore(const q35_ckpt *c)
+{
+    size_t cf = (size_t)q35_n_rec * q35_conv_floats();
+    size_t sf = (size_t)q35_n_rec * q35_ssm_floats();
+    CHECK(kuMemcpyDtoD(q35_conv, c->conv, cf * 4));
+    CHECK(kuMemcpyDtoD(q35_ssm, c->ssm, sf * 4));
+    if (q35_mtp)
+        CHECK(kuMemcpyDtoD(q35_hprev, c->h, (size_t)cfg->n_embd * 4));
+    q35_mtp_cov = c->mtp_cov;
+    q35_last_T = 0;
 }
 
 static int argmax(const float *x, int n);
@@ -2297,6 +2377,7 @@ static void q35_forward(const int *toks, int T, int pos0, int *out,
         q35_reset();
         if (q35_mtp)   /* nothing precedes position 0: a zero hidden row */
             CHECK(kuMemsetD32(q35_hprev, 0, (size_t)E_));
+        q35_mtp_cov = 0;
     }
     snap = snap && T > 1;
     if (snap && T > Q35_VERIFY_T) {
@@ -2304,10 +2385,14 @@ static void q35_forward(const int *toks, int T, int pos0, int *out,
         exit(1);
     }
     q35_last_T = snap ? T : 0;
+    q35_last_pos0 = pos0;
     for (int t = 0; t < T; t++)
         emb_row(toks[t], bx + (size_t)t * E_ * 4);
     for (int l = 0; l < cfg->n_layers; l++)
         q35_layer(l, T, pos0, snap);
+    /* without catch-up the MTP block's KV stops where this step starts */
+    if (!mtp && q35_mtp_cov > pos0)
+        q35_mtp_cov = pos0;
     if (!out && !logitsN && !mtp)
         return;
     k_rms(bx, w_out_norm.ptr, bxn, T, E_);
@@ -2338,6 +2423,8 @@ static void q35_forward(const int *toks, int T, int pos0, int *out,
         CHECK(kuMemcpyDtoD(q35_hprev, q35_hrows + (size_t)(T - 1) * E_ * 4,
                            (size_t)E_ * 4));
         q35_mtp_block(toks, q35_hin, T, pos0);
+        if (q35_mtp_cov == pos0)
+            q35_mtp_cov = pos0 + T;
     }
 }
 
@@ -3385,6 +3472,22 @@ static int kv_alloc(int with_batch, int T)
             q35_cat = allocf((size_t)T * 2 * E_);
             CHECK(kuMemsetD32(q35_hprev, 0, (size_t)E_));
         }
+        /* prompt-reuse checkpoints: LLM_CKPT of them (0 keeps only the
+         * live state) */
+        const char *cn = getenv("LLM_CKPT");
+        q35_n_ck = cn ? atoi(cn) : 4;
+        if (q35_n_ck < 0)
+            q35_n_ck = 0;
+        if (q35_n_ck > Q35_CKPT_MAX)
+            q35_n_ck = Q35_CKPT_MAX;
+        for (int i = 0; i < q35_n_ck; i++) {
+            q35_ck[i].pos = 0;
+            q35_ck[i].conv = allocf((size_t)q35_n_rec * q35_conv_floats() + 1);
+            q35_ck[i].ssm = allocf((size_t)q35_n_rec * q35_ssm_floats() + 1);
+            q35_ck[i].h = q35_mtp ? allocf((size_t)E_) : 0;
+        }
+        q35_live = -1;
+        q35_mtp_cov = 0;
     }
     return 1;
 }
@@ -3420,6 +3523,15 @@ static void dev_free(int with_batch)
                 CHECK(kuMemFree(ms[i]));
             q35_hrows = q35_hprev = q35_hin = q35_cat = 0;
         }
+        for (int i = 0; i < q35_n_ck; i++) {
+            CHECK(kuMemFree(q35_ck[i].conv));
+            CHECK(kuMemFree(q35_ck[i].ssm));
+            if (q35_ck[i].h)
+                CHECK(kuMemFree(q35_ck[i].h));
+        }
+        memset(q35_ck, 0, sizeof(q35_ck));
+        q35_n_ck = 0;
+        q35_live = -1;
     }
     if (with_batch) {
         CUdeviceptr bs[] = { bx, bxn, bq, bqkv, bao, bx2, bxn2, bg, bu,
@@ -3667,9 +3779,7 @@ static int kv_n;      /* positions [0, kv_n) are kept */
 static int kv_reuse_len(const int32_t *ids, int n_ids)
 {
     const char *s = getenv("LLM_KV_REUSE");
-    /* qwen35's delta layers hold one recurrent state, at the end of the
-     * previous request, not one per position: nothing to resume from */
-    if (!kv_ids || (s && atoi(s) == 0) || is_q35())
+    if (!kv_ids || (s && atoi(s) == 0))
         return 0;
     /* the last prompt token always runs: its step yields the logits */
     int lim = kv_n < n_ids - 1 ? kv_n : n_ids - 1;
@@ -3681,6 +3791,14 @@ static int kv_reuse_len(const int32_t *ids, int n_ids)
     return n;
 }
 
+/* a low-level hook writes the caches itself: nothing kept is reusable */
+static void caches_taken(void)
+{
+    kv_n = 0;
+    if (is_q35())
+        q35_ckpt_clear();
+}
+
 static void kv_keep(const int *toks, int n)
 {
     if (!kv_ids || n <= 0) {
@@ -3689,6 +3807,61 @@ static void kv_keep(const int *toks, int n)
     }
     memcpy(kv_ids, toks, (size_t)n * sizeof(int));
     kv_n = n;
+}
+
+/* Where a qwen35 prompt resumes, after Tandem's agent checkpoints.  lcp, the
+ * common prefix with the tokens of the previous request (kv_ids), is where
+ * consecutive agent prompts diverge.  The prompt resumes at the live state
+ * (the previous request's last position, when its decode was exact and the
+ * prompt contains everything it ran) or at the latest checkpoint within
+ * lcp, short of the last prompt token; checkpoints past lcp no longer match
+ * any prefix to come and are dropped.  This prefill then checkpoints lcp
+ * (for the next agent step) and the state before its last token (for a
+ * re-sent prompt), each when at least LLM_CKPT_MIN (default 32) tokens past
+ * the one before.  Drafting by MTP also needs the MTP block's KV up to the
+ * resume point.  The states are those a fresh prefill computes, so the
+ * output is the same with or without the reuse. */
+static int q35_resume(const int32_t *ids, int n_ids)
+{
+    const char *s = getenv("LLM_KV_REUSE"), *cm = getenv("LLM_CKPT_MIN");
+    int on = kv_ids && !(s && atoi(s) == 0);
+    int ck_min = cm && atoi(cm) > 0 ? atoi(cm) : 32;
+    int lcp = 0;
+    while (on && lcp < kv_n && lcp < n_ids && kv_ids[lcp] == ids[lcp])
+        lcp++;
+    int lim = lcp < n_ids - 1 ? lcp : n_ids - 1;
+    int need_mtp = q35_mtp && q35_mtp_on;
+    int best = 0;
+    const q35_ckpt *from = NULL;
+    if (on && q35_live > 0 && q35_live <= lim &&
+        (!need_mtp || q35_mtp_cov >= q35_live))
+        best = q35_live;
+    for (int i = 0; i < q35_n_ck; i++) {
+        q35_ckpt *c = &q35_ck[i];
+        if (!c->pos)
+            continue;
+        if (!on || c->pos > lcp) {
+            c->pos = 0;
+            continue;
+        }
+        if (c->pos <= lim && c->pos > best &&
+            (!need_mtp || c->mtp_cov >= c->pos)) {
+            best = c->pos;
+            from = c;
+        }
+    }
+    if (from)
+        q35_ckpt_restore(from);
+    q35_live = -1;
+    q35_ck_div = q35_ck_end = -1;
+    if (on && q35_n_ck > 0) {
+        if (lcp < n_ids - 1 && lcp >= best + ck_min)
+            q35_ck_div = lcp;
+        int base = q35_ck_div > best ? q35_ck_div : best;
+        if (n_ids - 1 >= base + ck_min)
+            q35_ck_end = n_ids - 1;
+    }
+    return best;
 }
 
 static int generate_ids(const int32_t *ids, int n_ids, const llm_params *p,
@@ -3708,9 +3881,6 @@ static int generate_ids(const int32_t *ids, int n_ids, const llm_params *p,
     if (!logits)
         return -1;
     int pos = 0;
-    int reuse = kv_reuse_len(ids, n_ids);
-    kv_n = 0;   /* the positions past the kept prefix are about to change */
-    st->prompt_cached = reuse;
     /* speculative decode: a drafted next token is verified in the same weight
      * read as the token being emitted.  Greedy only - sampling needs the
      * logits.  Without the multi-column kernels the verify step costs as
@@ -3724,6 +3894,9 @@ static int generate_ids(const int32_t *ids, int n_ids, const llm_params *p,
      * runs, the prompt included */
     q35_mtp_on = q35_mtp_user || (spec_on && p->draft == llm_draft_mtp &&
                                   is_q35() && q35_mtp);
+    int reuse = is_q35() ? q35_resume(ids, n_ids) : kv_reuse_len(ids, n_ids);
+    kv_n = 0;   /* the positions past the kept prefix are about to change */
+    st->prompt_cached = reuse;
     double t0 = now_ms();
     if (is_g4()) {
         /* every prompt token except the last rides a multi-token step;
@@ -3738,8 +3911,12 @@ static int generate_ids(const int32_t *ids, int n_ids, const llm_params *p,
         pos = n_ids;
     } else {
         pos = reuse;
-        for (int i = reuse; i < n_ids; i++)
+        for (int i = reuse; i < n_ids; i++) {
+            /* qwen35: keep the state of the first i tokens where planned */
+            if (is_q35() && (i == q35_ck_div || i == q35_ck_end))
+                q35_ckpt_save(i);
             step(ids[i], pos++, i + 1 < n_ids ? NULL : logits);
+        }
     }
     st->prefill_ms = now_ms() - t0;
     /* positions [0, exact) hold the KV a fresh prefill writes */
@@ -3910,6 +4087,11 @@ static int generate_ids(const int32_t *ids, int n_ids, const llm_params *p,
         int keep = exact < pos ? exact : pos;
         kv_keep(hist, keep < nh ? keep : nh);
     }
+    /* qwen35: the state the generation leaves is that of the first pos
+     * tokens, as a fresh prefill computes it only when every step was a
+     * single-token one */
+    if (is_q35())
+        q35_live = hist && exact == pos && pos <= nh ? pos : -1;
     free(hist);
     if (st->finish != LLM_FINISH_ABORT && cb && out_len > sent)
         cb(out + sent, -1, user);
@@ -4170,7 +4352,7 @@ int llm_step(llm_engine *e, int tok, int pos, float *logits)
     (void)e;
     if (pos < 0 || pos >= ctx_max)
         return -1;
-    kv_n = 0;   /* the caller now owns the cache contents */
+    caches_taken();   /* the caller now owns the cache contents */
     step(tok, pos, logits);
     return 0;
 }
@@ -4187,7 +4369,7 @@ int llm_pair(llm_engine *e, int tokA, int tokB, int pos0, float *logits2)
     (void)e;
     if (pos0 < 0 || pos0 + 1 >= ctx_max)
         return -1;
-    kv_n = 0;
+    caches_taken();
     step2(tokA, tokB, pos0, NULL, logits2);
     return 0;
 }
@@ -4199,7 +4381,7 @@ int llm_triple(llm_engine *e, int tokA, int tokB, int tokC, int pos0,
     if (pos0 < 0 || pos0 + 2 >= ctx_max)
         return -1;
     int toks[3] = { tokA, tokB, tokC };
-    kv_n = 0;
+    caches_taken();
     stepT(toks, 3, pos0, NULL, logits3);
     return 0;
 }
@@ -4234,6 +4416,7 @@ int llm_mtp_logits(llm_engine *e, int tok, int pos, float *logits)
         pos < 0 || pos >= ctx_max)
         return -1;
     int E_ = cfg->n_embd;
+    caches_taken();   /* writes the MTP block's KV at pos */
     q35_mtp_input(pos);
     q35_mtp_block(&tok, q35_hin, 1, pos);
     const weight *head = w_mtp_head.ti ? &w_mtp_head :
@@ -4248,7 +4431,7 @@ int llm_batch(llm_engine *e, const int *toks, int T, float *logits)
     (void)e;
     if (T <= 0 || T > 8)   /* batch scratch sized for 8 positions */
         return -1;
-    kv_n = 0;
+    caches_taken();
     forward_batch(toks, T, logits);
     return 0;
 }
