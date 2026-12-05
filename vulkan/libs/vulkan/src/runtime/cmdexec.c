@@ -243,6 +243,7 @@ typedef struct {
     int   first_draw;         /* the next draw is the pass's first            */
     int   color_clear;        /* colour attachment[0] loadOp was CLEAR        */
     float clear_color[4];     /* RGBA float clear value                       */
+    int   has_depth;          /* the pass has a depth attachment at all       */
     int   depth_clear;        /* the depth attachment loadOp was CLEAR        */
     float clear_depth;        /* depth clear value                            */
 } gfx_clear_state;
@@ -254,10 +255,12 @@ static void gfx_clear_from_render_pass(const vk_cmd *c, gfx_clear_state *cs)
 
     cs->first_draw = 1;
     cs->color_clear = 0;
+    cs->has_depth = 0;
     cs->depth_clear = 0;
     cs->clear_depth = 1.0f;
     if (!rp)
         return;
+    cs->has_depth = rp->has_depth;
     if (rp->num_color_refs > 0) {
         idx = rp->color_refs[0].attachment;
         if (idx < rp->num_attachments && idx < c->u.begin_rp.num_clears &&
@@ -284,8 +287,10 @@ static void gfx_clear_from_rendering(const vk_cmd *c, gfx_clear_state *cs)
 {
     cs->first_draw = 1;
     cs->color_clear = 0;
+    cs->has_depth = 0;
     cs->depth_clear = 0;
     cs->clear_depth = 1.0f;
+    cs->has_depth = c->u.begin_rendering.depth ? 1 : 0;
     if (c->u.begin_rendering.num_color > 0 &&
         c->u.begin_rendering.color_layout[0] == VK_LAYOUT_CLEAR_EWOK) {
         const VkClearValue *cv = &c->u.begin_rendering.color_clear[0];
@@ -304,7 +309,16 @@ static void gfx_clear_from_rendering(const vk_cmd *c, gfx_clear_state *cs)
 
 static int gfx_can_defer_clear(const gfx_clear_state *cs)
 {
-    return cs->color_clear && cs->depth_clear && cs->clear_depth >= 1.0f;
+    if (!cs->color_clear)
+        return 0;
+    /* A colour-only pass (no depth attachment) defers too: the GPU back-end's
+     * first_frame fill reproduces the colour clear on both the fullscreen and
+     * the depth-off geom route, and vk_clear_deferred replays it on the CPU
+     * fallback.  With a depth attachment the fill must reproduce BOTH clears,
+     * so depth must have been CLEARed to 1.0 (the private z canvas fill). */
+    if (!cs->has_depth)
+        return 1;
+    return cs->depth_clear && cs->clear_depth >= 1.0f;
 }
 
 /* Deferring the clear into the first draw is a GPU-backend optimisation only;
@@ -323,14 +337,19 @@ static int gfx_device_is_gpu(const vk_command_buffer *cb)
 void vk_clear_deferred(vk_draw_ctx *dc)
 {
     VkClearValue cv;
-    if (!dc->gfx_first_draw || dc->gfx_color_clear == 0 ||
-        dc->gfx_depth_clear == 0 || dc->gfx_clear_depth < 1.0f)
+    if (!dc->gfx_first_draw || dc->gfx_color_clear == 0)
+        return;
+    /* mirrors gfx_can_defer_clear: a depth attachment is only ever deferred
+     * when its CLEAR to >= 1.0 is reproducible; a colour-only pass has none. */
+    if (dc->depth && (dc->gfx_depth_clear == 0 || dc->gfx_clear_depth < 1.0f))
         return;
     memcpy(cv.color.float32, dc->gfx_clear_color, sizeof(cv.color.float32));
     clear_view(dc->color[0], &cv, 0);
-    memset(&cv, 0, sizeof(cv));
-    cv.depthStencil.depth = dc->gfx_clear_depth;
-    clear_view(dc->depth, &cv, 1);
+    if (dc->depth) {
+        memset(&cv, 0, sizeof(cv));
+        cv.depthStencil.depth = dc->gfx_clear_depth;
+        clear_view(dc->depth, &cv, 1);
+    }
 }
 
 /* ---- memory transfer ops ------------------------------------------------- */
