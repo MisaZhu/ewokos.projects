@@ -302,7 +302,16 @@ static int weights_bind(void)
     ALLOC(w_q_norm); ALLOC(w_k_norm);
     ALLOC(w_ffn_norm); ALLOC(w_gate); ALLOC(w_up); ALLOC(w_down);
     ALLOC(w_gate_up); ALLOC(w_attn_post_norm); ALLOC(w_ffn_post_norm);
+    /* Gemma 4 only, left unbound here; weights_upload and the host-copy
+     * release still walk every per-layer array */
+    ALLOC(w_inp_gate); ALLOC(w_proj); ALLOC(w_ple_post_norm); ALLOC(w_layer_scale);
 #undef ALLOC
+    if (!w_attn_norm || !w_q || !w_k || !w_v || !w_o || !w_qkv ||
+        !w_qb || !w_kb || !w_vb || !w_q_norm || !w_k_norm ||
+        !w_ffn_norm || !w_gate || !w_up || !w_down || !w_gate_up ||
+        !w_attn_post_norm || !w_ffn_post_norm || !w_inp_gate || !w_proj ||
+        !w_ple_post_norm || !w_layer_scale)
+        return 0;
     for (int l = 0; l < L; l++) {
 #define BIND(arr, suf, opt) do { \
         snprintf(name, sizeof(name), "blk.%d.%s", l, suf); \
@@ -2824,7 +2833,7 @@ static int generate_ids(const int32_t *ids, int n_ids, const llm_params *p,
             pl = 0;
         /* SPM completions start with an escaped leading space */
         char *emit = piece;
-        if (first_piece && tok_is_spm(E.tok) && pl > 0 && piece[0] == ' ') {
+        if (first_piece && pl > 0 && tok_is_spm(E.tok) && piece[0] == ' ') {
             emit++;
             pl--;
         }
