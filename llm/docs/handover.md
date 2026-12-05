@@ -201,10 +201,22 @@ chat 与 agent 客户端是无状态的：每个请求重发整段对话，新 p
 - 定向变异 16 个，全部被测试抓到：V head 映射、卷积状态、衰减、β、部分 rope、Q/gate 重排、输出门控、门控 norm、位置 0 重置、两种回滚错误、MTP 追赶错位、keep 不回退 h、hnorm、shared_head_norm、位置 0 读旧 h。
 - 合成模型的 MTP 是随机权重，草稿接受率为 0，说明不了真模型的接受率。
 
+### 与 llama.cpp 对拍、真模型（host，已测 2026-12-05）
+
+独立对照用 Tandem 的 llama.cpp（CPU 编译，WSL）：逐 token `llama_decode` 取每个位置的 logits；MTP 按 Tandem draft-mtp 的方式另开 `LLAMA_CONTEXT_TYPE_MTP` 上下文，用 (h_{p−1}, x_p) 逐位置推进。
+
+- **全 F32 合成 qwen35**（同上结构加 MTP 块，用 gguf-py 生成，两边加载同一文件；F32 权重下 llama.cpp 不量化激活）：主干 24 个位置、MTP 23 个位置，最大差 0.001–0.003（logit 范围约 60–70，相对约 3e-5，与 llama.cpp 默认 F16 KV 缓存的精度相当），top-1/top-5 全部一致。说明语义与 llama.cpp 一致到浮点精度。
+- **真模型 Qwen3.5-2B-MTP Q4_K_M**（unsloth，1.33 GB），提示 "The quick brown fox jumps over the lazy dog. The capital of France is"：
+  - 分词：两边 15 个 id 完全相同；中文提示（"中国的首都是北京。Qwen3.5 的 MTP 层可以一次预测多个 token。"）22 个 id 也相同。
+  - 主干 15 个位置、MTP 14 个位置的 top-1 全部一致，KL 4e-4～3.5e-2；最大差 0.5～1.6（logit 范围 22～33）。在差最大的位置跑双精度参考：引擎对参考 1e-4，llama.cpp 对参考 1.6 / rms 0.31，即差异来自 llama.cpp CPU 把激活量化成 Q8_K，不在引擎。
+  - 贪心续写："… The capital of France is Paris. The capital of the United States is Washington, D.C. The capital of the United Kingdom is London. The capital of Canada is Ottawa. The capital"。
+  - MTP 草稿（`LLM_SPEC=mtp`，host 上 `LLM_SPEC_FORCE=1`）：32 个 token 与普通贪心逐字相同；接受率 k=1 为 14/18（77.8%），k=2 为 19/24（79.2%）。host sim 没有多列核，验证步不省权重读取，速度数字没有意义；板上收益要等 GPU 算子。
+  - host sim 上每 token 约 3 秒（2B，单线程 C 孪生）。
+
 ### 未验证与局限
 
-- 没在真模型上跑过，也没和 llama.cpp 的输出对拍。双精度参考和引擎出自同一人、同一份理解，独立对照需要在 host 编一个 llama.cpp CPU 版。
-- 新算子没有 GPU 产物（见上），板上目前跑不了 qwen35。
+- 新算子没有 GPU 产物（见上），板上目前跑不了 qwen35；板上速度和 MTP 的净收益都未测。
+- 裁剪草稿头只在合成模型上测过；真模型的裁剪头需要先用 Tandem 的 `make_draft_head.py` 生成。
 - tokenizer：qwen35 的预分词正则比 qwen2 多了 `\p{M}`（组合附加符号）。`libs/tok` 按 qwen2 规则切分，含组合符号的文本（如印地语元音符号、分解形式的重音字母）可能与官方切法不同；中英文不受影响。
 - 只支持 1 个 MTP 块（Qwen3.5 都是 1 个），不支持 `nextn.embed_tokens`。
 
@@ -226,6 +238,7 @@ chat 与 agent 客户端是无状态的：每个请求重发整段对话，新 p
 | OpenAI Python SDK 2.41.1 | models.list / chat 非流式+流式 / completions / 中文 全通 |
 | prompt KV 复用自检（§5a，2026-12-05，Linux x86_64 gcc 13.3 + ASan） | 新增 28/28；全量 597 通过 / 25 失败，失败全部是 gemma4，与改动前基线（569/25）相同；ASan 无报告 |
 | qwen35 + MTP 自检（§5b，2026-12-05，同上环境，ASan 与 -O2 各一遍） | 新增 228/228（合成 qwen35 F32/量化：主干、pair/triple、keep 回滚、MTP logits、MTP 草稿生成）；全量 825 通过 / 25 失败，失败仍全部是 gemma4；ASan 无报告；16 个定向变异全部被抓到。§5a 的投机用例改用 `LLM_SPEC_FORCE` 后在 host 上真的跑了投机，仍通过 |
+| qwen35 对 llama.cpp（Tandem，CPU）与真模型（§5b） | 全 F32 合成模型：主干/MTP 逐位置差 ≤ 0.003（相对约 3e-5）；Qwen3.5-2B-MTP Q4_K_M：分词一致（英、中），主干 15/15、MTP 14/14 top-1 一致，差异经双精度参考确认来自 llama.cpp 的激活量化；贪心续写正确；MTP 草稿输出不变，接受率 77.8%（k=1）/ 79.2%（k=2） |
 
 SDK 测试注意：本机 `NO_PROXY` 含 `[::1]` 会使 httpx 报 InvalidURL，需 `http_client=httpx.Client(trust_env=False)`（环境问题，非服务端）。
 
@@ -266,5 +279,5 @@ curl http://HOST:8080/v1/chat/completions -d '{"messages":[{"role":"user","conte
 - 板上 `batch==incr` 自检容差（1e-5 绝对值）对量化模型在真 GPU 上过严，待定是否放宽。
 - gemma/gemma2/phi3/mistral/qwen2 仅合成自检，未用真模型验证（本机无对应 GGUF）。
 - host 自检脚本与 kuda 核心/BSP 拆分后的源码树不再匹配（2026-12-05 发现，脚本未改）：`run_sim_selftest.sh`/`build_host_server.sh` 仍编译 `libs/kuda/src/*.c`，其中拆分前的 Orin 后端（`backend_ga10b.c`、`backend_orin.c`、`ga10b.c`）已编不过，kuda 自己的 Makefile 已排除它们；漏了 `libs/gguf/src/quant.c`；glibc 下 `-std=c99` 需 `-D_GNU_SOURCE`；拆分后 core-only 链接没有 cubin 镜像解析器（`kuda_sim_module_load_image` 弱回退返回 NOT_SUPPORTED），`ops.cubin` 无法加载。§6 的复用自检是把引擎的 `kuModuleLoad` 换成加载 sim 描述符 `kuda_sim_module_ops`（C 孪生核）跑的，该路径上 gemma4 两组共 25 项失败（改动前即如此）。
-- qwen35（§5b）待办：四个新算子的 GPU 产物（Orin `ops.cubin` 需 nvcc；8gen3 需对应 `.comp` 着色器并重建 `ops.q8b`）和板测；Q5_K GEMV（现上传时转 F32）；真模型（Qwen3.5-2B-MTP Q4_K_M）端到端与 llama.cpp 对拍；qwen35 预分词的 `\p{M}`；qwen35 的 prompt 复用（Tandem 分叉点 checkpoint）。
+- qwen35（§5b）待办：四个新算子的 GPU 产物（Orin `ops.cubin` 需 nvcc；8gen3 需对应 `.comp` 着色器并重建 `ops.q8b`）和板测；Q5_K GEMV（现上传时转 F32）；qwen35 预分词的 `\p{M}`；qwen35 的 prompt 复用（Tandem 分叉点 checkpoint）。host 上的真模型与 llama.cpp 对拍已做（§5b）。
 - 已修复（2026-12-05，host 自检时发现）：两处被 EwokOS 可读 0 页掩盖的空指针解引用。非 gemma4 架构未分配 gemma4 专用的逐层数组，`weights_upload` 却遍历它们；无 tokenizer 元数据时 `generate_ids` 先调 `tok_is_spm(NULL)` 再判断 `pl > 0`。板上读 0 页不崩，host 上段错误。
