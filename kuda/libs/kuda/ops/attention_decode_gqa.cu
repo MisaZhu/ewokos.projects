@@ -109,6 +109,24 @@ __device__ static void gqa_body(const float *q, const float *K,
     }
     gqa_head_scalar(q, K, V, out, h, heads, kv_heads, hd, plen, scale, cap);
 }
+__device__ static void gqa_rows_body(const float *q, const float *K,
+                                     const float *V, float *out, int heads,
+                                     int kv_heads, int hd, int plen,
+                                     float scale, float cap)
+{
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    /* the engine launches T*heads*64 threads in blocks of 64, so the grid is
+     * T*heads blocks and one row per block */
+    int rows = gridDim.x / heads;
+    if (rows < 1)
+        rows = 1;
+    if (idx >= rows * heads)
+        return;
+    int row = idx / heads, h = idx % heads;
+    gqa_head_scalar(q + (size_t)row * heads * hd, K, V,
+                    out + (size_t)row * heads * hd, h, heads, kv_heads, hd,
+                    plen + row, scale, cap);
+}
 #else
 __device__ __forceinline__ float gqa_warp_reduce(float v, int is_max)
 {
@@ -264,6 +282,68 @@ __device__ static void gqa_body(const float *q, const float *K,
         return;
     gqa_head_scalar(q, K, V, out, h, heads, kv_heads, hd, plen, scale, cap);
 }
+
+/* T rows in one launch: blockIdx.x is (row * heads + head).  Same shape as the
+ * large-hd path (lanes split positions, then hd), with a per-row causal
+ * length plen + row. */
+__device__ static void gqa_rows_body(const float *q, const float *K,
+                                     const float *V, float *out, int heads,
+                                     int kv_heads, int hd, int plen,
+                                     float scale, float cap)
+{
+    __shared__ float sc[GQA_MAX_PLEN];
+    __shared__ float red[32];
+    int row = blockIdx.x / heads, h = blockIdx.x % heads;
+    int pr = plen + row;
+    if (pr > GQA_MAX_PLEN)
+        return;
+    int kvh = h * kv_heads / heads;
+    const float *qh = q + (size_t)row * heads * hd + (size_t)h * hd;
+    float *op = out + (size_t)row * heads * hd + (size_t)h * hd;
+    int tid = threadIdx.x;
+    float lmax = -INFINITY;
+    for (int p = tid; p < pr; p += blockDim.x) {
+        const float *kp = K + ((size_t)p * kv_heads + kvh) * hd;
+        float s = 0.0f;
+        int d = 0;
+        for (; d + 8 <= hd; d += 8)
+            s += (((kp[d] * qh[d] + kp[d + 1] * qh[d + 1]) +
+                   (kp[d + 2] * qh[d + 2] + kp[d + 3] * qh[d + 3])) +
+                  ((kp[d + 4] * qh[d + 4] + kp[d + 5] * qh[d + 5]) +
+                   (kp[d + 6] * qh[d + 6] + kp[d + 7] * qh[d + 7])));
+        for (; d < hd; d++)
+            s += kp[d] * qh[d];
+        s = gqa_cap(s * scale, cap);
+        sc[p] = s;
+        lmax = fmaxf(lmax, s);
+    }
+    float m = gqa_block_reduce(lmax, red, 1);
+    float lsum = 0.0f;
+    for (int p = tid; p < pr; p += blockDim.x) {
+        float e = expf(sc[p] - m);
+        sc[p] = e;
+        lsum += e;
+    }
+    float sum = gqa_block_reduce(lsum, red, 0);
+    float inv = 1.0f / sum;
+    __syncthreads();
+    int vs = kv_heads * hd;
+    for (int d = tid; d < hd; d += blockDim.x) {
+        float acc = 0.0f;
+        int vb = kvh * hd + d;
+        int p = 0;
+        for (; p + 4 <= pr; p += 4) {
+            acc += ((sc[p] * V[vb] + sc[p + 1] * V[vb + vs]) +
+                    (sc[p + 2] * V[vb + 2 * vs] + sc[p + 3] * V[vb + 3 * vs]));
+            vb += 4 * vs;
+        }
+        for (; p < pr; p++) {
+            acc += sc[p] * V[vb];
+            vb += vs;
+        }
+        op[d] = acc * inv;
+    }
+}
 #endif
 
 __global__ void attention_decode_gqa(const float *q, const float *K,
@@ -273,6 +353,17 @@ __global__ void attention_decode_gqa(const float *q, const float *K,
 {
     (void)maxpos;
     gqa_body(q, K, V, out, heads, kv_heads, hd, plen, scale, 0.0f);
+}
+
+/* T rows, one launch: gridDim.x == T * heads.  plen is the causal length of
+ * row 0; row r attends to plen + r positions. */
+__global__ void attention_decode_gqa_rows(const float *q, const float *K,
+                                          const float *V, float *out, int heads,
+                                          int kv_heads, int hd, int plen,
+                                          int maxpos, float scale)
+{
+    (void)maxpos;
+    gqa_rows_body(q, K, V, out, heads, kv_heads, hd, plen, scale, 0.0f);
 }
 
 /* Block-per-head online softmax: warps split the positions, one pass over
