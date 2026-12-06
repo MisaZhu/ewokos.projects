@@ -412,6 +412,44 @@ static void inv_silu_mul(const void *packed)
              PTR(b, 16, float *), INT(b, 24));
 }
 
+/* ssm_conv_silu(x@0, state@8, w@16, y@24, snap@32, T@40, C@44, K@48) */
+static void inv_ssm_conv_silu(const void *packed)
+{
+    const uint8_t *b = (const uint8_t *)packed;
+    ssm_conv_silu(PTR(b, 0, const float *), PTR(b, 8, float *),
+                  PTR(b, 16, const float *), PTR(b, 24, float *),
+                  PTR(b, 32, float *), INT(b, 40), INT(b, 44), INT(b, 48));
+}
+
+/* gdn_step(qkv@0, alpha@8, beta@16, dt@24, a@32, state@40, out@48, snap@56,
+ *          T@64, Hk@68, Hv@72, S@76, eps@80) */
+static void inv_gdn_step(const void *packed)
+{
+    const uint8_t *b = (const uint8_t *)packed;
+    gdn_step(PTR(b, 0, const float *), PTR(b, 8, const float *),
+             PTR(b, 16, const float *), PTR(b, 24, const float *),
+             PTR(b, 32, const float *), PTR(b, 40, float *),
+             PTR(b, 48, float *), PTR(b, 56, float *), INT(b, 64),
+             INT(b, 68), INT(b, 72), INT(b, 76), rdflt(b + 80));
+}
+
+/* rope_neox_part(x@0, rows@8, cols@12, heads@16, pos0@20, base@24,
+ *                n_rot@28) */
+static void inv_rope_neox_part(const void *packed)
+{
+    const uint8_t *b = (const uint8_t *)packed;
+    rope_neox_part(PTR(b, 0, float *), INT(b, 8), INT(b, 12), INT(b, 16),
+                   INT(b, 20), rdflt(b + 24), INT(b, 28));
+}
+
+/* sigmoid_mul(x@0, g@8, y@16, n@24) */
+static void inv_sigmoid_mul(const void *packed)
+{
+    const uint8_t *b = (const uint8_t *)packed;
+    sigmoid_mul(PTR(b, 0, const float *), PTR(b, 8, const float *),
+                PTR(b, 16, float *), INT(b, 24));
+}
+
 /* rope_qk(xq@0, rows_q@8, heads_q@12, xk@16, rows_k@24, heads_k@28, cols@32,
  *         pos0@36, base@40, ff@48, neox@56) */
 static void inv_rope_qk(const void *packed)
@@ -472,6 +510,11 @@ static const struct kuda_sim_kernel sim_kernels[] = {
       inv_q4q6k_gemv3r_rope, KUDA_SIM_KERNEL_WHOLE_LAUNCH },
     { "add_rmsnorm", 7, { 8, 8, 8, 8, 8, 4, 4 }, inv_add_rmsnorm, 0 },
     { "silu_mul", 4, { 8, 8, 8, 4 }, inv_silu_mul, 0 },
+    { "ssm_conv_silu", 8, { 8, 8, 8, 8, 8, 4, 4, 4 }, inv_ssm_conv_silu, 0 },
+    { "gdn_step", 13, { 8, 8, 8, 8, 8, 8, 8, 8, 4, 4, 4, 4, 4 },
+      inv_gdn_step, 0 },
+    { "rope_neox_part", 7, { 8, 4, 4, 4, 4, 4, 4 }, inv_rope_neox_part, 0 },
+    { "sigmoid_mul", 4, { 8, 8, 8, 4 }, inv_sigmoid_mul, 0 },
     { "q4k_gemv3r_rope_an", 17,
       { 8, 8, 4, 8, 8, 4, 8, 8, 4, 8, 8, 8, 8, 4, 4, 8, 4 },
       inv_q4k_gemv3r_rope_an, KUDA_SIM_KERNEL_WHOLE_LAUNCH },
