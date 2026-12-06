@@ -561,6 +561,42 @@ static int setup_rt(vk_draw_ctx *dc, rt_state *rt)
     return 0;
 }
 
+/* ---- single-vertex screen position (GPU fullscreen coverage check) ------- */
+
+/* Evaluate the pipeline's vertex stage for one vertex and report where the CPU
+ * rasterizer would place it in framebuffer space.  Mirrors cpu_draw's per-vertex
+ * path exactly - same stage lookup, same shade_vertex, same transform_vertex - so
+ * the GPU back-end can use it to prove a draw covers the whole render target
+ * before swapping the rasterizer for a pixel-parallel kernel. */
+int cpu_vertex_screen(vk_pipeline *p, vk_draw_ctx *dc, const VkViewport *vp,
+                      uint32_t vindex, uint32_t instance,
+                      float *sx, float *sy)
+{
+    const spirv_module *vmod = NULL;
+    const spirv_entry *ve = NULL;
+    vtx_out o;
+    uint32_t i;
+
+    for (i = 0; i < p->num_stages; i++) {
+        if (p->stages[i].stage != VK_SHADER_STAGE_VERTEX_BIT)
+            continue;
+        if (p->stages[i].module && p->stages[i].module->module) {
+            vmod = p->stages[i].module->module;
+            ve = spirv_find_entry(vmod,
+                    p->stages[i].entry[0] ? p->stages[i].entry : NULL,
+                    SPIRV_EXEC_VERTEX);
+        }
+    }
+    if (!vmod || !ve)
+        return -1;
+    if (shade_vertex(p, dc, vmod, ve, vindex, instance, &o) != 0)
+        return -1;
+    transform_vertex(vp, &o);
+    *sx = o.sx;
+    *sy = o.sy;
+    return 0;
+}
+
 /* ---- main draw entry ----------------------------------------------------- */
 VkResult cpu_draw(vk_command_buffer *cb, vk_draw_ctx *dc,
                   uint32_t vertexCount, uint32_t firstVertex,
