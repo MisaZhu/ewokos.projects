@@ -1245,9 +1245,6 @@ static void on_event(xwin_t *xwin, xevent_t *ev)
         mouse_y = pos.y;
         if (button == MOUSE_BUTTON_LEFT) {
             mouse_buttons[0] = down;
-            /* steering only when the press is not consumed by the HUD */
-            if (down && !io.WantCaptureMouse)
-                latch_mouse(pos.x, pos.y);
             /* a clean tap (CLICK, not a drag) outside the HUD toggles the
              * overlay; when hidden, WantCaptureMouse is false everywhere so
              * the next tap brings it back */
@@ -1258,6 +1255,16 @@ static void on_event(xwin_t *xwin, xevent_t *ev)
             mouse_buttons[1] = down;
         else if (button == MOUSE_BUTTON_MID)
             mouse_buttons[2] = down;
+
+        /* steering follows the LATCHED left-held state, not the per-event
+         * button: USB MOVE/DRAG events carry button NONE (only the DOWN/UP
+         * edges carry the identity), so gating on button == LEFT froze
+         * iMouse at the press point for the whole USB drag. The touch path
+         * worked because xserverd's synthesized DRAG carries LEFT. */
+        if (mouse_buttons[0] && !io.WantCaptureMouse &&
+            (state == MOUSE_STATE_DOWN || state == MOUSE_STATE_MOVE ||
+             state == MOUSE_STATE_DRAG))
+            latch_mouse(pos.x, pos.y);
     }
 }
 
