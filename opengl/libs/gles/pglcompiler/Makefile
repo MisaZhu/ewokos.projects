@@ -212,7 +212,64 @@ SRCS_CXX = $(UTIL_CXX) $(GLSL_CXX) $(ENTRY_CXX)
 # Objects mirror the source tree under $(OBJDIR)/.
 OBJS = $(SRCS_C:%.c=$(OBJDIR)/%.o) $(SRCS_CXX:%.cpp=$(OBJDIR)/%.o)
 
-all: $(LIB)
+# Client contract headers installed into the SDK (see the install rule below).
+# Defined BEFORE `all:` so the prerequisite list expands non-empty.
+INSTALLED_HDRS = $(BUILD_DIR)/include/pglcompiler.h \
+        $(BUILD_DIR)/include/geom_raster_cs.h
+
+all: $(LIB) $(INSTALLED_HDRS)
+
+# === pre-generated parser/lexer guard =======================================
+# mesa's bison/flex outputs ship in-tree (glcpp-parse.c/.h, glcpp-lex.c,
+# glsl_parser.cpp/.h, glsl_lexer.cpp). macOS /usr/bin/yacc is an xcrun shim
+# that fails without full Xcode ("tool 'bison' requires Xcode"), and checkout
+# mtimes can leave a .y newer than its shipped .c, firing make's built-in
+# yacc rule. Prefer a real bison/flex (Homebrew keg paths first) when one
+# works; otherwise keep the shipped files and settle their timestamps so the
+# build neither fails nor retries regeneration on every invocation. These
+# explicit rules also override the built-in %.h: %.y rule that -MMD deps hit.
+# NOTE: kept AFTER `all:` - the first target in the file becomes make's
+# default goal, and a guard rule placed earlier would steal it.
+BISON_BIN := $(firstword $(shell for b in /opt/homebrew/opt/bison/bin/bison /usr/local/opt/bison/bin/bison; do test -x $$b && echo $$b && break; done; yacc --version >/dev/null 2>&1 && echo yacc))
+FLEX_BIN := $(firstword $(shell for f in /opt/homebrew/opt/flex/bin/flex /usr/local/opt/flex/bin/flex; do test -x $$f && echo $$f && break; done; flex --version >/dev/null 2>&1 && echo flex))
+
+define regen_parser
+	@if [ -n "$(BISON_BIN)" ]; then \
+		$(BISON_BIN) -p $(4) -d -o $(1) $(2); \
+	elif [ -f $(1) ]; then \
+		echo "note: keeping pre-generated $(1) (no working bison)"; \
+		touch $(1) $(3); \
+	else \
+		echo "error: $(1) missing and no working bison (brew install bison)"; exit 1; \
+	fi
+endef
+
+define regen_lexer
+	@if [ -n "$(FLEX_BIN)" ]; then \
+		$(FLEX_BIN) -o $(1) $(2); \
+	elif [ -f $(1) ]; then \
+		echo "note: keeping pre-generated $(1) (no working flex)"; \
+		touch $(1); \
+	else \
+		echo "error: $(1) missing and no working flex (brew install flex)"; exit 1; \
+	fi
+endef
+
+# The -p prefixes are part of the contract: glcpp.c declares
+# glcpp_parser_debug and the glsl parser maps yydebug to _mesa_glsl_debug,
+# so regenerating WITHOUT them silently renames the debug symbols.
+$(S)/compiler/glsl/glcpp/glcpp-parse.c: $(S)/compiler/glsl/glcpp/glcpp-parse.y
+	$(call regen_parser,$@,$<,$(@:.c=.h),glcpp_parser)
+$(S)/compiler/glsl/glcpp/glcpp-parse.h: $(S)/compiler/glsl/glcpp/glcpp-parse.y
+	$(call regen_parser,$(@:.h=.c),$<,$@,glcpp_parser)
+$(S)/compiler/glsl/glcpp/glcpp-lex.c: $(S)/compiler/glsl/glcpp/glcpp-lex.l
+	$(call regen_lexer,$@,$<)
+$(S)/compiler/glsl/glsl_parser.cpp: $(S)/compiler/glsl/glsl_parser.yy
+	$(call regen_parser,$@,$<,$(S)/compiler/glsl/glsl_parser.h,_mesa_glsl_)
+$(S)/compiler/glsl/glsl_parser.h: $(S)/compiler/glsl/glsl_parser.yy
+	$(call regen_parser,$(S)/compiler/glsl/glsl_parser.cpp,$<,$@,_mesa_glsl_)
+$(S)/compiler/glsl/glsl_lexer.cpp: $(S)/compiler/glsl/glsl_lexer.ll
+	$(call regen_lexer,$@,$<)
 
 $(OBJDIR)/%.o: %.c
 	@mkdir -p $(dir $@)
@@ -224,12 +281,17 @@ $(OBJDIR)/%.o: %.cpp
 
 # Only the client contract header and the GLSL kernel text are installed; the
 # frontend-internal header stays private to the backend build (which reaches
-# it through PGLC_FE_DIR).
+# it through PGLC_FE_DIR). The install is a REAL target, not a side effect of
+# the archive rule: when $(LIB) is already up to date the recipe never runs,
+# so a missing/stale SDK header (fresh SDK staging, header-only change) would
+# never be reinstalled and downstream portablegl fails on <pglcompiler.h>.
 $(LIB): $(OBJS)
 	@mkdir -p $(dir $(LIB))
 	$(AR) rcs $(LIB) $(OBJS)
-	@mkdir -p $(BUILD_DIR)/include
-	cp include/pglcompiler.h include/geom_raster_cs.h $(BUILD_DIR)/include/
+
+$(BUILD_DIR)/include/%.h: include/%.h
+	@mkdir -p $(dir $@)
+	cp $< $@
 
 clean:
 	rm -rf $(ALL_ARCH_DIRS)
