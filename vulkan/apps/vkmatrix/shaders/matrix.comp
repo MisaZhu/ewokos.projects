@@ -36,7 +36,14 @@
  *     inside the verified V3D precision zone, for any run duration.
  *
  * params p[]: [0]=time [1]=W [2]=H [3..5]=ro [6..14]=M (column-major)
+ *             [15]=row stride in pixels (grid.x * 64, see below)
  * out px[]:   W*H packed pixels, row-major from the TOP row.
+ *
+ * The grid is 2-D (local stays 64x1x1): a6xx caps each grid dimension at
+ * 65535 workgroups (turnip maxComputeWorkGroupCount), so a flat 1-D dispatch
+ * of W*H/64 groups silently truncates past 65536*64 pixels (only the top half
+ * of a 3840x2160 frame rendered).  The app splits the groups over x/y and
+ * passes the x-span in p[15]; the linear pixel id is reconstructed here.
  */
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 layout(set = 0, binding = 0) buffer Params { float p[]; };
@@ -44,7 +51,8 @@ layout(set = 0, binding = 1) buffer OutBuf { uint px[]; };
 
 void main()
 {
-    uint id = gl_GlobalInvocationID.x;
+    uint id = gl_GlobalInvocationID.x +
+              gl_GlobalInvocationID.y * uint(p[15]);
     uint W = uint(p[1]);
     uint H = uint(p[2]);
     if (id >= W * H) return;

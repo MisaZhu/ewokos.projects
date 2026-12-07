@@ -109,7 +109,7 @@ typedef struct {
     VkPipeline            cs_pipeline;
     VkDescriptorPool      cs_dpool;
     VkDescriptorSet       cs_dset;
-    hbuf_t                cs_params;   /* float[15]: time,W,H,ro,M */
+    hbuf_t                cs_params;   /* float[16]: time,W,H,ro,M,stride */
     hbuf_t                cs_out;      /* W*H packed pixels          */
     uint32_t              cs_out_w, cs_out_h;
     int32_t               cs_shm;      /* out buffer's shm key */
@@ -544,7 +544,8 @@ static int create_compute(void)
         printf("vkmatrix: CS descriptor set failed\n"); return -1;
     }
 
-    /* float[15] used, padded to 64 bytes for the backend's size checks */
+    /* float[16]: 15 camera/frame values + p[15] grid row stride, 64 bytes
+     * exactly for the backend's size checks */
     if (hbuf_create(T.device, T.phys, &T.cs_params, 16 * sizeof(float),
                     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) != 0) {
         printf("vkmatrix: CS params buffer failed\n"); return -1;
@@ -580,6 +581,7 @@ static void probe_compute(void)
     f.width = PW; f.height = PH; f.time = 4.2f; f.iterations = 40;
     memset(params, 0, sizeof(params));
     matrix_gpu_params(&f, params);
+    params[15] = (float)(((PW * PH + 63) / 64) * 64);   /* grid row stride */
     memcpy(T.cs_params.map, params, sizeof(params));
     memset(out.map, 0, PW * PH * 4);
 
@@ -1115,6 +1117,16 @@ static void render_frame(uint32_t idx, float dt)
         f.mouse[1] = mouse_gl[1] * (float)T.height / (float)(eff_h > 0 ? eff_h : 1);
         memset(params, 0, sizeof(params));
         matrix_gpu_params(&f, params);
+        /* a6xx runs at most 65535 workgroups per grid dimension (turnip
+         * maxComputeWorkGroupCount): a flat 1-D grid of W*H/64 groups wraps
+         * the X counter at 65536 and only renders the top half of a 4K frame.
+         * Split the groups over a 2-D grid (local stays 64x1x1 for the GPU
+         * gate) and hand the shader the x-span so it can rebuild the linear
+         * pixel id: id = gid.x + gid.y * (gx*64). */
+        uint32_t groups = (T.width * T.height + 63u) / 64u;
+        uint32_t gy = (groups + 65534u) / 65535u;
+        uint32_t gx = (groups + gy - 1u) / gy;
+        params[15] = (float)(gx * 64u);
         memcpy(T.cs_params.map, params, sizeof(params));
 
         memset(&bi, 0, sizeof(bi));
@@ -1123,7 +1135,7 @@ static void render_frame(uint32_t idx, float dt)
         vkCmdBindPipeline(T.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, T.cs_pipeline);
         vkCmdBindDescriptorSets(T.cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
                                 T.cs_pl, 0, 1, &T.cs_dset, 0, NULL);
-        vkCmdDispatch(T.cmd, (T.width * T.height + 63u) / 64u, 1, 1);
+        vkCmdDispatch(T.cmd, gx, gy, 1);
         if (vkEndCommandBuffer(T.cmd) != VK_SUCCESS) return;
         vkResetFences(T.device, 1, &T.fence);
         memset(&si, 0, sizeof(si));
