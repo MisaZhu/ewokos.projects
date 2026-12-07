@@ -2760,11 +2760,37 @@ static int argmax(const float *x, int n)
     return best;
 }
 
-static const float *sort_logits;
-static int idx_cmp(const void *a, const void *b)
+static int logit_index_worse(const float *logits, int a, int b)
 {
-    float x = sort_logits[*(const int *)a], y = sort_logits[*(const int *)b];
-    return x > y ? -1 : x < y ? 1 : 0;
+    return logits[a] < logits[b] || (logits[a] == logits[b] && a > b);
+}
+
+static void logit_sift_down(int *idx, int root, int n, const float *logits)
+{
+    while (root < n / 2) {
+        int child = root * 2 + 1;
+        if (child + 1 < n && logit_index_worse(logits, idx[child + 1], idx[child]))
+            child++;
+        if (!logit_index_worse(logits, idx[child], idx[root]))
+            break;
+        int tmp = idx[root];
+        idx[root] = idx[child];
+        idx[child] = tmp;
+        root = child;
+    }
+}
+
+/* Target libc sorting is quadratic; token-ID ties preserve reproducible sampling. */
+static void sort_logit_indices(int *idx, int n, const float *logits)
+{
+    for (int root = n / 2; root > 0; root--)
+        logit_sift_down(idx, root - 1, n, logits);
+    for (int end = n - 1; end > 0; end--) {
+        int tmp = idx[0];
+        idx[0] = idx[end];
+        idx[end] = tmp;
+        logit_sift_down(idx, 0, end, logits);
+    }
 }
 
 static int sample_token(float *logits, int n, const llm_params *p)
@@ -2782,8 +2808,7 @@ static int sample_token(float *logits, int n, const llm_params *p)
         idx = malloc((size_t)n * sizeof(int));
         for (int i = 0; i < n; i++)
             idx[i] = i;
-        sort_logits = logits;
-        qsort(idx, (size_t)n, sizeof(int), idx_cmp);
+        sort_logit_indices(idx, n, logits);
         if (p->top_k > 0 && p->top_k < m)
             m = p->top_k;
         if (p->top_p > 0 && p->top_p < 1.0f) {
@@ -2880,11 +2905,13 @@ static int generate_ids(const int32_t *ids, int n_ids, const llm_params *p,
         step4(ids[i], i, logits);
         pos = n_ids;
     } else {
-        /* LLM_PB>1 rides every prompt token but the last on a multi-token
-         * step so a whole chunk shares one weight read.  LLM_PB=1 (default)
-         * keeps the single-token loop, whose graph fuses q/k/v and rope. */
         const char *pb = getenv("LLM_PB");
-        int cap = pb ? atoi(pb) : 8;
+        int cap = 8;
+        /* Unsupported eight-column kernels fall back to rereading each weight. */
+        if (f_q4k_gemvc3 && f_q6k_gemvc3 &&
+            !(f_q4k_gemvc8r && f_q6k_gemvc8r))
+            cap = 3;
+        if (pb) cap = atoi(pb);
         if (cap < 1) cap = 1;
         if (cap > 8) cap = 8;
         if (cap == 1) {
