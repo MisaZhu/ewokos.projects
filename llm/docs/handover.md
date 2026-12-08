@@ -139,6 +139,18 @@
 - **tinyjson 规避（未改系统库）**：系统 tinyjson 序列化器字符串转义未实现、解析器对畸形输入会死循环且不识别负数。llm_server 本地实现：① 自写 sb_t + 全转义 JSON 字符串输出；② 请求体 `\uXXXX`（含代理对）预处理为 UTF-8；③ 严格递归下降解析器（深度≤64）构建 tinyjson var 树，下游仍用 tinyjson getter。
 - host 兼容：`LLM_HOST` 分支处理 `sin_addr.s_addr`、SO_REUSEADDR、SIGPIPE 忽略。**EwokOS 无 SO_REUSEADDR 定义**，板端重启服务是否受 TIME_WAIT 影响属推断项，板测确认。
 
+## 5a. 跨请求 prompt KV 复用
+
+chat 与 agent 客户端是无状态的：每个请求重发整段对话，新 prompt 通常以上一请求的 prompt + 输出开头。此前 `generate_ids` 每次从位置 0 逐 token 重新 prefill（非 gemma4 每 token 一次 `step()`），多轮对话和 agent 循环的 prefill 随历史线性增长。思路来自 Tandem（arXiv 2610.26660）面向 GUI agent 的服务策略：以 agent 步为单位，在相邻 prompt 的分叉点续算。Tandem 针对的是线性注意力的递归状态，需要存 checkpoint；这里的模型全是普通 KV 注意力，缓存里的 KV 按绝对位置存放，不需要快照，直接保留公共前缀即可。
+
+- **机制**（`libs/engine/src/llm.c`，`kv_ids`/`kv_n`/`kv_reuse_len`/`kv_keep`）：引擎记下 KV 缓存每个位置对应的 token；新请求取与之最长公共前缀，prefill 从前缀末尾开始。最后一个 prompt token 总是重跑（它的 step 产出 logits）。
+- **逐位一致**：只保留"全新 prefill 也会写出同样比特"的位置，即 prompt prefill 本身和单 token decode `step()` 写入的位置。投机解码的多列 `stepT` 舍入不同，其写入位置截断可复用前缀；gemma4 的 prefill 以 3 token 分块，只保留最后一个完整块之前的位置，续算也从块边界开始。所以请求的输出与之前跑过什么无关，与 `LLM_KV_REUSE=0` 逐 token 一致。
+- **开关与失效**：`LLM_KV_REUSE=0` 关闭。`llm_step`/`llm_pair`/`llm_triple`/`llm_batch` 直接写缓存，调用即清空已保留前缀；`llm_load`/`llm_free` 重置。
+- **观测**：`llm_stats.prompt_cached`；服务端 usage 增加 OpenAI 标准字段 `prompt_tokens_details.cached_tokens`；CLI 统计行显示 `(N cached)`；`--dialog` 每轮行尾增加 `prefill … ms cached …`。
+- **范围**：单槽。服务端推理串行，多个客户端交替请求会互相挤掉前缀（结果仍正确，只是少复用）。
+- **验证（host，已测）**：合成自检新增 `run_reuse_checks`（长序列 llama F32/量化各 14 项）：分叉 prompt、同 prompt 重发、"prompt + 输出前缀 + 新一轮"、`llm_step` 后失效、投机解码后截断，每项同时核对输出 id 与关闭复用时一致、保留长度等于预期。host sim 没有双列核，投机路径只在板上覆盖；gemma4 在 host 上的既有失败（见 §9）使其分块对齐只能板测。
+- **收益（推断，未板测）**：每请求省去 `cached` 个 token 的 prefill。§4a 的 Qwen3-4B 短 prompt prefill 约 712 ms（22 token），每 token 约 30 ms；多轮/agent 场景下 prompt 越长省得越多。
+
 ## 6. 测试结果（全部已测，host；板端见 §4a）
 
 | 项 | 结果 |
@@ -155,6 +167,7 @@
 | sim 后端 WHOLE_LAUNCH 索引复位（backend_sim.c，修复既有缺陷） | 修复前 argmax 孪生继承上一核 blockIdx/threadIdx 残值早退 → host 贪心恒 token 0；仅 host 受影响，GPU 无涉 |
 | OpenAI 协议 battery（test_openai.sh，13 项） | **13/13**（含中文 \u 提示、stop、多轮、畸形 JSON 400、早断连存活） |
 | OpenAI Python SDK 2.41.1 | models.list / chat 非流式+流式 / completions / 中文 全通 |
+| prompt KV 复用自检（§5a，2026-12-05，Linux x86_64 gcc 13.3 + ASan） | 新增 28/28；全量 597 通过 / 25 失败，失败全部是 gemma4，与改动前基线（569/25）相同；ASan 无报告 |
 
 SDK 测试注意：本机 `NO_PROXY` 含 `[::1]` 会使 httpx 报 InvalidURL，需 `http_client=httpx.Client(trust_env=False)`（环境问题，非服务端）。
 
@@ -194,3 +207,5 @@ curl http://HOST:8080/v1/chat/completions -d '{"messages":[{"role":"user","conte
 - `-s` HTTP 服务板测未完成。
 - 板上 `batch==incr` 自检容差（1e-5 绝对值）对量化模型在真 GPU 上过严，待定是否放宽。
 - gemma/gemma2/phi3/mistral/qwen2 仅合成自检，未用真模型验证（本机无对应 GGUF）。
+- host 自检脚本与 kuda 核心/BSP 拆分后的源码树不再匹配（2026-12-05 发现，脚本未改）：`run_sim_selftest.sh`/`build_host_server.sh` 仍编译 `libs/kuda/src/*.c`，其中拆分前的 Orin 后端（`backend_ga10b.c`、`backend_orin.c`、`ga10b.c`）已编不过，kuda 自己的 Makefile 已排除它们；漏了 `libs/gguf/src/quant.c`；glibc 下 `-std=c99` 需 `-D_GNU_SOURCE`；拆分后 core-only 链接没有 cubin 镜像解析器（`kuda_sim_module_load_image` 弱回退返回 NOT_SUPPORTED），`ops.cubin` 无法加载。§6 的复用自检是把引擎的 `kuModuleLoad` 换成加载 sim 描述符 `kuda_sim_module_ops`（C 孪生核）跑的，该路径上 gemma4 两组共 25 项失败（改动前即如此）。
+- 已修复（2026-12-05，host 自检时发现）：两处被 EwokOS 可读 0 页掩盖的空指针解引用。非 gemma4 架构未分配 gemma4 专用的逐层数组，`weights_upload` 却遍历它们；无 tokenizer 元数据时 `generate_ids` 先调 `tok_is_spm(NULL)` 再判断 `pl > 0`。板上读 0 页不崩，host 上段错误。
