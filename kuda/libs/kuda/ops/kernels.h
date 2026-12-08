@@ -140,4 +140,14 @@ void rope_qk(float *xq, int rows_q, int heads_q, float *xk, int rows_k,
              int neox);
 void argmax_f32(const float *x, int n, int *out);
 
+/* Qwen3.5 linear attention (gated delta net) and gated full attention */
+void ssm_conv_silu(const float *x, float *state, const float *w, float *y,
+                   float *snap, int T, int C, int K);
+void gdn_step(const float *qkv, const float *alpha, const float *beta,
+              const float *dt, const float *a, float *state, float *out,
+              float *snap, int T, int Hk, int Hv, int S, float eps);
+void rope_neox_part(float *x, int rows, int cols, int heads, int pos0,
+                    float base, int n_rot);
+void sigmoid_mul(const float *x, const float *g, float *y, int n);
+
 #endif /* KUDA_OPS_KERNELS_H */
