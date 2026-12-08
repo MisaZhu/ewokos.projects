@@ -21,6 +21,57 @@
 #include <math.h>
 #include <stdint.h>
 #include <inttypes.h>
+#include <unistd.h>
+#include <errno.h>
+#include <ewoksys/vfs.h>
+#include <ewoksys/vfsc.h>
+
+/* EwokOS consoles neither echo nor guarantee blocking reads: read(2) can
+ * return 0 transiently and -1 with errno 0, so fgets() would take both as EOF
+ * and the typed characters would never appear.  Read one byte at a time, echo
+ * it, and treat only a device close/error as end of input - the same rule
+ * shell/gets.c and login use. */
+static int console_getline(char *buf, size_t cap)
+{
+    size_t n = 0;
+    while (n + 1 < cap) {
+        char c;
+        errno = 0;
+        int i = read(0, &c, 1);
+        if (i == 0) {
+            uint32_t ev = vfs_get_poll_events(0);
+            if (ev == 0 || (ev & (VFS_EVT_CLOSE | VFS_EVT_NVAL | VFS_EVT_ERR)) != 0)
+                return -1;
+            usleep(10000);
+            continue;
+        }
+        if (i < 0) {
+            if (errno == EAGAIN || errno == EINTR || errno == 0) {
+                usleep(10000);
+                continue;
+            }
+            return -1;
+        }
+        if (c == '\r' || c == '\n') {
+            (void)!write(1, "\n", 1);
+            buf[n] = 0;
+            return (int)n;
+        }
+        if (c == 8 || c == 127) {
+            if (n > 0) {
+                n--;
+                (void)!write(1, "\b \b", 3);
+            }
+            continue;
+        }
+        if ((unsigned char)c < 32)
+            continue;
+        buf[n++] = c;
+        (void)!write(1, &c, 1);
+    }
+    buf[n] = 0;
+    return (int)n;
+}
 
 static int n_pass, n_fail;
 
@@ -921,6 +972,15 @@ static void run_reuse_checks(llm_engine *e, const char *label)
 {
     int V = llm_config(e)->n_vocab;
     printf("== %s: prompt KV reuse ==\n", label);
+    /* The expected prefix lengths below assume a single-column prefill, the
+     * only case where a decode step writes what a fresh prefill would.  With
+     * a multi-column prefill the kept prefix stops at the prompt's full
+     * chunks, so pin LLM_PB=1 for these and check the default below. */
+    const char *pb0 = getenv("LLM_PB");
+    char pb_save[16] = "";
+    if (pb0)
+        snprintf(pb_save, sizeof(pb_save), "%s", pb0);
+    setenv("LLM_PB", "1", 1);
     /* a: a prompt; c: a changed at position 7; b: an agent's next step, a
      * with the first R_KEEP ids of its output and R_KEEP new ids; d: b with
      * the first 4 ids of its output */
@@ -969,6 +1029,26 @@ static void run_reuse_checks(llm_engine *e, const char *label)
     printf("  (speculative decode %s)\n", spec ? "ran" : "unavailable");
     n = reuse_gen(e, d, ND, o, &st, NULL);
     reuse_check("after speculative", n, o, rd, &st, spec ? NB : ND - 1);
+
+    /* default column count: a multi-column prefill rounds differently from a
+     * single-column step, so the kept prefix must stop inside the prompt */
+    if (pb0)
+        setenv("LLM_PB", pb_save, 1);
+    else
+        unsetenv("LLM_PB");
+    int rb_mc[R_GEN];
+    /* the prefix above was written single-column: a column change drops it */
+    n = reuse_gen(e, b, NB, o, &st, NULL);
+    ocheck("reuse multi-col: column change drops the prefix",
+           st.prompt_cached == 0);
+    setenv("LLM_KV_REUSE", "0", 1);
+    int ok_mc = reuse_gen(e, b, NB, rb_mc, &st, NULL) == R_GEN;
+    unsetenv("LLM_KV_REUSE");
+    n = reuse_gen(e, b, NB, o, &st, NULL);
+    ocheck("reuse multi-col: ids same as fresh",
+           ok_mc && n == R_GEN && !memcmp(o, rb_mc, sizeof(int) * R_GEN));
+    ocheck("reuse multi-col: prefix stays in the prompt",
+           st.prompt_cached > 0 && st.prompt_cached < NB);
 }
 
 /* MTP block (qwen35): its logits at each position must match the double
@@ -1130,6 +1210,13 @@ static void run_ckpt_checks(llm_engine *e, const char *label)
 {
     int V = llm_config(e)->n_vocab;
     printf("== %s: prompt reuse by checkpoints ==\n", label);
+    /* A checkpoint holds what a fresh prefill computes only under a
+     * single-column prefill, so pin LLM_PB=1 for these checks. */
+    const char *pb0 = getenv("LLM_PB");
+    char pb_save[16] = "";
+    if (pb0)
+        snprintf(pb_save, sizeof(pb_save), "%s", pb0);
+    setenv("LLM_PB", "1", 1);
     ck_prompt ag[5], c, x, y, z;
     for (int k = 1; k <= 4; k++)
         ck_agent(&ag[k], k, V);
@@ -1187,6 +1274,10 @@ static void run_ckpt_checks(llm_engine *e, const char *label)
     ck_step(e, "plain step 4 re-sent", &ag[4], ag[4].n - 1, 0);
     unsetenv("LLM_SPEC_FORCE");
     unsetenv("LLM_CKPT_MIN");
+    if (pb0)
+        setenv("LLM_PB", pb_save, 1);
+    else
+        unsetenv("LLM_PB");
 }
 
 static void resolve_cubin(const char *arg, char *path, size_t cap)
@@ -1828,11 +1919,9 @@ int main(int argc, char **argv)
     for (;;) {
         printf("user> ");
         fflush(stdout);
-        if (!fgets(line, sizeof(line), stdin))
+        if (console_getline(line, sizeof(line)) < 0)
             break;
         size_t l = strlen(line);
-        while (l && (line[l - 1] == '\n' || line[l - 1] == '\r'))
-            line[--l] = 0;
         if (!strcmp(line, "exit") || !strcmp(line, "quit"))
             break;
         if (!l)

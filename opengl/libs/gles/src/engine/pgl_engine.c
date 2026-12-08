@@ -69,7 +69,7 @@ static int profile_enabled(void)
 {
     if (g_profile < 0) {
         const char *v = getenv("PGL_PROFILE");
-        g_profile = v && atoi(v) != 0;
+        g_profile = (v && atoi(v) != 0) || access("/apps/pglprof", 0) == 0;
     }
     return g_profile;
 }
@@ -215,12 +215,14 @@ static int rw_gpu_draw(GLenum mode, GLint first, GLsizei count,
                        GLenum type, const void *indices);
 static void rw_gpu_legacy_flush(void);
 static int rw_gpu_allowed(void);
+static void rw_gpu_finish(void);
 #else
 static void rw_gpu_detach(void) { }
 static void rw_gpu_fini(void) { }
 static void rw_gpu_poll_controls(void) { }
 static int rw_gpu_shm(void) { return 0; }
 static int rw_gpu_flush(void) { return 1; }
+static void rw_gpu_finish(void) { }
 static void rw_gpu_texture_deleted(GEint n, const GEuint *names)
 { (void)n; (void)names; }
 #endif
@@ -3965,6 +3967,7 @@ void gles_engine_gpu_delete(GEuint pgl_id)
 void gles_engine_gpu_flush(void)
 {
     rw_gpu_flush();
+    rw_gpu_finish();   /* drain the async submit ring (inert in sync mode) */
     /* Submit any draw the engine coalesced but has not yet dispatched (the GPU
      * path merges consecutive same-state draws into one mesh), then drain the
      * portablegl fixed-function batch, so nothing GPU-side is left pending

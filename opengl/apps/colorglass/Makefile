@@ -43,10 +43,16 @@ endif
 
 # The "qpudump" argv knob pokes v3d_mesa_debug, which only the VideoCore mesa
 # port exports; other PGL_G3D backends (orin.nano nvcompiler) do not have it.
+# Gate on PGL_G3D=yes as well: without the merged mesa compiler libGLESv2.a
+# has no v3d_mesa_debug at all, and defining PGL_G3D_V3D alone would enable
+# the knob's use site while its extern declaration (guarded by PGL_G3D too)
+# stays out - a compile error, or an unresolved symbol at link time.
 V3D_HWS := raspi5 raspix
+ifeq ($(PGL_G3D),yes)
 ifneq ($(filter $(HW),$(V3D_HWS)),)
 CFLAGS   += -DPGL_G3D_V3D
 CXXFLAGS += -DPGL_G3D_V3D
+endif
 endif
 
 # Build-time shader lint for GPU targets (the "must enter GPU" guard).  The

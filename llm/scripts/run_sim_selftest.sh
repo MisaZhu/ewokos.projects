@@ -9,6 +9,7 @@ LLM_ROOT=$(pwd)
 PROJS=$(dirname "$LLM_ROOT")
 SYS=$(dirname "$PROJS")/system
 KUDA="$PROJS/kuda"
+ORIN_BSP="$(dirname "$PROJS")/hardwares/nvidia/orin.nano/system/libs/kuda"
 if [ ! -f "$KUDA/cubin/ops.cubin" ]; then
     echo "llm selftest: $KUDA/cubin/ops.cubin absent; run kuda/scripts/build_cubins.sh first" >&2
     exit 1
@@ -16,13 +17,15 @@ fi
 cc -x c -std=c99 -Wall -Wextra -O2 -DKUDA_SIM -DLLM_HOST \
    -Itests/host/shim \
    -Iinclude -I"$KUDA/include" -I"$KUDA/libs/kuda/src" -I"$KUDA/libs/kuda/ops" \
+   -I"$ORIN_BSP/include" \
    -I"$SYS/basic/libs/tinyjson/include" \
    -I"$SYS/basic/libc/libewoksys/ewoksys/include" \
    bin/llm/llm.c bin/llm_server/llm_server.c \
    libs/engine/src/llm.c libs/tok/src/tok.c \
-   libs/gguf/src/gguf.c libs/gguf/src/dequant.c \
+   libs/gguf/src/gguf.c libs/gguf/src/dequant.c libs/gguf/src/quant.c \
    "$KUDA"/libs/kuda/src/*.c "$KUDA"/libs/kuda/ops/*.cu \
    "$KUDA"/libs/kuda/ops/sim_kernels.c "$KUDA"/libs/kuda/ops/sim_perf.c \
+   "$ORIN_BSP/src/image.c" "$ORIN_BSP/src/ga10b_model.c" \
    "$SYS/basic/libs/tinyjson/src/tinyjson.c" \
    "$SYS/basic/libc/libewoksys/ewoksys/src/mstr.c" \
    tests/host/vfs_shim.c \

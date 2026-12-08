@@ -22,10 +22,11 @@
  * return the same 0.0.
  *
  * The raymarch loop bounds are NOT patched here: gen_spirv.sh writes a copy of
- * this file into .gen/ whose include points at a budget-patched copy of
- * res/image.glsl, reproducing the OpenGL tuner's apply_march_budget() defaults
- * (primary domarch 100 -> 32, shadow domarch 30 -> 30) and, for the second
- * embedded module, the unpatched 100/30 reference budget.
+ * this file into .gen/ whose include points at the body it generated.  For the
+ * default module that is the OpenGL tuner's own optimize() applied to
+ * res/image.glsl (what its GPU route compiles) at the apply_march_budget()
+ * defaults (primary 100 -> 32, shadow 30 -> 30); for the second embedded module
+ * it is res/image.glsl unmodified at the 100/30 reference budget.
  */
 layout(set = 0, binding = 0) uniform Params {
     vec3  uResolution;   /* offset 0  */
