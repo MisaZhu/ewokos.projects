@@ -739,6 +739,15 @@ static void run_reuse_checks(llm_engine *e, const char *label)
 {
     int V = llm_config(e)->n_vocab;
     printf("== %s: prompt KV reuse ==\n", label);
+    /* The expected prefix lengths below assume a single-column prefill, the
+     * only case where a decode step writes what a fresh prefill would.  With
+     * a multi-column prefill the kept prefix stops at the prompt's full
+     * chunks, so pin LLM_PB=1 for these and check the default below. */
+    const char *pb0 = getenv("LLM_PB");
+    char pb_save[16] = "";
+    if (pb0)
+        snprintf(pb_save, sizeof(pb_save), "%s", pb0);
+    setenv("LLM_PB", "1", 1);
     /* a: a prompt; c: a changed at position 7; b: an agent's next step, a
      * with the first R_KEEP ids of its output and R_KEEP new ids; d: b with
      * the first 4 ids of its output */
@@ -785,6 +794,26 @@ static void run_reuse_checks(llm_engine *e, const char *label)
     printf("  (speculative decode %s)\n", spec ? "ran" : "unavailable");
     n = reuse_gen(e, d, ND, o, &st, NULL);
     reuse_check("after speculative", n, o, rd, &st, spec ? NB : ND - 1);
+
+    /* default column count: a multi-column prefill rounds differently from a
+     * single-column step, so the kept prefix must stop inside the prompt */
+    if (pb0)
+        setenv("LLM_PB", pb_save, 1);
+    else
+        unsetenv("LLM_PB");
+    int rb_mc[R_GEN];
+    /* the prefix above was written single-column: a column change drops it */
+    n = reuse_gen(e, b, NB, o, &st, NULL);
+    ocheck("reuse multi-col: column change drops the prefix",
+           st.prompt_cached == 0);
+    setenv("LLM_KV_REUSE", "0", 1);
+    int ok_mc = reuse_gen(e, b, NB, rb_mc, &st, NULL) == R_GEN;
+    unsetenv("LLM_KV_REUSE");
+    n = reuse_gen(e, b, NB, o, &st, NULL);
+    ocheck("reuse multi-col: ids same as fresh",
+           ok_mc && n == R_GEN && !memcmp(o, rb_mc, sizeof(int) * R_GEN));
+    ocheck("reuse multi-col: prefix stays in the prompt",
+           st.prompt_cached > 0 && st.prompt_cached < NB);
 }
 
 static void resolve_cubin(const char *arg, char *path, size_t cap)
