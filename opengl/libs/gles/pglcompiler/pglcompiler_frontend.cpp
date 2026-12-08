@@ -280,6 +280,9 @@ init_context(struct gl_context *ctx, unsigned glsl_version, bool is_es,
    ctx->Extensions.ARB_ES3_compatibility = true;
    ctx->Extensions.ARB_ES3_1_compatibility = true;
    ctx->Extensions.ARB_ES3_2_compatibility = true;
+   /* Adreno 6xx runs f16 ALU at twice the f32 rate; the GEMV inner loops
+    * are ALU-bound once several x columns share one weight read. */
+   ctx->Extensions.AMD_gpu_shader_half_float = true;
    /* initialize_context_to_defaults() advertises ARB_tessellation_shader, and
     * gl_nir_linker's prelink_lowering() asserts that a backend whose nir
     * options set compact_arrays (ir3 does; V3D does not) also lowers tess

@@ -21,6 +21,57 @@
 #include <math.h>
 #include <stdint.h>
 #include <inttypes.h>
+#include <unistd.h>
+#include <errno.h>
+#include <ewoksys/vfs.h>
+#include <ewoksys/vfsc.h>
+
+/* EwokOS consoles neither echo nor guarantee blocking reads: read(2) can
+ * return 0 transiently and -1 with errno 0, so fgets() would take both as EOF
+ * and the typed characters would never appear.  Read one byte at a time, echo
+ * it, and treat only a device close/error as end of input - the same rule
+ * shell/gets.c and login use. */
+static int console_getline(char *buf, size_t cap)
+{
+    size_t n = 0;
+    while (n + 1 < cap) {
+        char c;
+        errno = 0;
+        int i = read(0, &c, 1);
+        if (i == 0) {
+            uint32_t ev = vfs_get_poll_events(0);
+            if (ev == 0 || (ev & (VFS_EVT_CLOSE | VFS_EVT_NVAL | VFS_EVT_ERR)) != 0)
+                return -1;
+            usleep(10000);
+            continue;
+        }
+        if (i < 0) {
+            if (errno == EAGAIN || errno == EINTR || errno == 0) {
+                usleep(10000);
+                continue;
+            }
+            return -1;
+        }
+        if (c == '\r' || c == '\n') {
+            (void)!write(1, "\n", 1);
+            buf[n] = 0;
+            return (int)n;
+        }
+        if (c == 8 || c == 127) {
+            if (n > 0) {
+                n--;
+                (void)!write(1, "\b \b", 3);
+            }
+            continue;
+        }
+        if ((unsigned char)c < 32)
+            continue;
+        buf[n++] = c;
+        (void)!write(1, &c, 1);
+    }
+    buf[n] = 0;
+    return (int)n;
+}
 
 static int n_pass, n_fail;
 
@@ -1329,11 +1380,9 @@ int main(int argc, char **argv)
     for (;;) {
         printf("user> ");
         fflush(stdout);
-        if (!fgets(line, sizeof(line), stdin))
+        if (console_getline(line, sizeof(line)) < 0)
             break;
         size_t l = strlen(line);
-        while (l && (line[l - 1] == '\n' || line[l - 1] == '\r'))
-            line[--l] = 0;
         if (!strcmp(line, "exit") || !strcmp(line, "quit"))
             break;
         if (!l)

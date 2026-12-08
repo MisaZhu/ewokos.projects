@@ -8,6 +8,15 @@
  * graphics pipeline.  The point of the app is a head-to-head Vulkan-vs-OpenGL
  * measurement, so everything the two apps can share IS shared:
  *
+ *   - the shader each route runs.  The OpenGL tuner hands its GPU route
+ *     tools/shader.py optimize(res/image.glsl) (tuner_gpu_fs_glsl) and keeps
+ *     the unmodified source for the CPU interpreter (tuner_reference_fs_glsl).
+ *     gen_spirv.sh imports that same optimize() to build kTunerFs, the default
+ *     module here, and keeps the unmodified source as kTunerFsRef, which argv
+ *     "cpuraster" selects together with the CPU back-end.  Running the
+ *     reference on the GPU costs about 1.5x the shader code of the optimized
+ *     form on Adreno, so comparing across the two would measure the rewrite,
+ *     not the API.
  *   - iResolution / iTime semantics: `time = freeze_time >= 0 ? freeze_time :
  *     (now - start_time) / 1000.0f` with now = kernel_tic_ms(0), NOT an
  *     accumulated per-frame dt, so both apps sample the same wall clock.
@@ -27,7 +36,8 @@
  * Bit-exactness of the two renderers is not asserted here, it was MEASURED: a
  * host harness ran the OpenGL tuner's real CPU route (the GLES tree-walking
  * interpreter over tuner_reference_fs_glsl) against this app's CPU route (the
- * SPIR-V interpreter over kTunerFs) pixel by pixel, and reported
+ * SPIR-V interpreter over the unmodified source, now kTunerFsRef) pixel by
+ * pixel, and reported
  * mismatches=0 max_delta=0 MAE=0.000000/255 across sizes, times and both march
  * budgets.  Two things had to be reconciled to get there: glslang's
  * double-precision constant folding (still corrected by shaders/fold_f32.py, which
@@ -38,8 +48,9 @@
  *   - the X window title is "vktuner" (the OpenGL app uses "Tuner") so the two
  *     windows are tellable apart in a side-by-side run; the ImGui HUD window
  *     inside the framebuffer is titled "Tuner" in both, because that IS pixels.
- *   - argv "reference" selects the unpatched 100/30 module kTunerFsRef.  The
- *     OpenGL app gates the same knob behind a TUNER_VALIDATE build.
+ *   - argv "reference" runs the unmodified source (kTunerFsRef) on whichever
+ *     back-end the device picked.  The OpenGL app gates the same knob behind a
+ *     TUNER_VALIDATE build.
  *
  * On a HiDPI display the two ImGui backends scale text through different
  * mechanisms -- the GLES2 backend bakes ImFont::LegacySize, the Vulkan backend
@@ -477,8 +488,8 @@ static void recreate_swapchain(uint32_t w, uint32_t h)
 /* The OpenGL tuner patches the two loop-bound literals in the shader source
  * (apply_march_budget).  SPIR-V is compiled ahead of time, so vktuner patches
  * the corresponding OpConstant literals in a private copy of the embedded
- * module instead.  shaders/gen_spirv.sh resolved those ids through the three
- * March-returning domarch() call sites and recorded both the ids and the values
+ * module instead.  shaders/gen_spirv.sh resolved those ids through the
+ * domarch()/shadowmarch() call sites and recorded both the ids and the values
  * glslang compiled, so this never guesses: a literal that no longer matches the
  * recorded value aborts startup rather than silently rendering a wrong budget. */
 #define SPIRV_MAGIC       0x07230203u
@@ -710,8 +721,10 @@ static int init_vulkan(uint32_t width, uint32_t height)
         printf("vktuner: vkCreatePipelineLayout failed\n"); return -1;
     }
 
-    /* fragment shader: the budget-patched copy of the embedded module */
-    if (reference_shader) {
+    /* fragment shader: the budget-patched copy of the embedded module.  The CPU
+     * back-end interprets the unmodified source, exactly as the OpenGL tuner's
+     * CPU route does; the GPU back-end gets the optimize()d form. */
+    if (reference_shader || cpu_raster) {
         fs_words = sizeof(kTunerFsRef) / sizeof(uint32_t);
         patched = budget_module(kTunerFsRef, fs_words,
                                 VKTUNER_REF_STEPS_ID, VKTUNER_REF_STEPS_VAL,
@@ -1115,7 +1128,6 @@ static void on_repaint(xwin_t *xwin, graph_t *g)
 {
     graph_t src;
 
-    (void)xwin;
     if (!T.ready) return;
 
     /* The paint destination is the authoritative drawable size, so the swapchain
@@ -1139,6 +1151,14 @@ static void on_repaint(xwin_t *xwin, graph_t *g)
         graph_init(&src, (const uint32_t *)g_last_px,
                    (int32_t)g_last_w, (int32_t)g_last_h);
         src.shm_id = g_last_shm;
+        /* Mirror egl_on_repaint: a 1:1 frame is already complete, so publish it
+         * straight into the fps_async handoff buffer (ws_g2) and skip the second
+         * full-window ws_g->ws_g2 flip copy that otherwise stacks another GPU blit
+         * on the ring each frame. xwin_present_direct returns 0 (falls back to the
+         * ws_g blit below) when fps_async is off or the compositor owns ws_g2. */
+        if (g_last_w == (uint32_t)g->w && g_last_h == (uint32_t)g->h &&
+            xwin_present_direct(xwin, &src))
+            return;
         graph_blt(&src, 0, 0, (int32_t)g_last_w, (int32_t)g_last_h,
                   g, 0, 0, g->w, g->h);
         return;
