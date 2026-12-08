@@ -781,6 +781,23 @@ static int print_cb(const char *piece, int32_t id, void *user)
     return 0;
 }
 
+/* Tokens the rendered chat prompt takes, plus one for a template BOS. */
+static int chat_prompt_len(llm_engine *e, const tok_msg *msgs, int n)
+{
+    static char text[65536];
+    static int32_t ids[65536];
+    tok *t = llm_tokenizer(e);
+    int n_ids;
+
+    if (!t || tok_chat(t, llm_chat_style(e), msgs, n, 1, text,
+                       sizeof(text)) < 0)
+        return -1;
+    n_ids = tok_encode(t, text, ids, 65536);
+    if (n_ids < 0)
+        return -1;
+    return n_ids + 1;
+}
+
 static void print_stats(const llm_stats *st)
 {
     const char *fin = st->finish == LLM_FINISH_STOP ? "stop" :
@@ -1260,7 +1277,12 @@ int main(int argc, char **argv)
         llm_free(e);
         return 0;
     }
-    /* interactive multi-turn: read user lines, keep the full history */
+    /* interactive multi-turn: read user lines, keep as much history as
+     * the context holds (oldest exchanges are dropped first) */
+    int ctx_n = llm_ctx(e);
+    int first = n_msg;   /* index of the oldest non-system message */
+    if (!tokens_set && tokens > ctx_n / 2)
+        tokens = ctx_n / 2;
     printf("%s (%s, ctx %d) — type exit/quit to leave\n",
            llm_name(e), llm_arch(e), llm_ctx(e));
     static char replies[32][8192];
@@ -1277,23 +1299,38 @@ int main(int argc, char **argv)
             break;
         if (!l)
             continue;
-        if (n_msg + 2 > 64 || n_turn >= 32) {
-            printf("history full\n");
-            break;
+        while (n_msg + 2 > 64) {
+            memmove(&msgs[first], &msgs[first + 2],
+                    (size_t)(n_msg - first - 2) * sizeof(msgs[0]));
+            n_msg -= 2;
         }
-        snprintf(lines[n_turn], sizeof(lines[n_turn]), "%s", line);
+        int slot = n_turn % 32;
+        snprintf(lines[slot], sizeof(lines[slot]), "%s", line);
         msgs[n_msg].role = "user";
-        msgs[n_msg].content = lines[n_turn];
+        msgs[n_msg].content = lines[slot];
         n_msg++;
+        int need = chat_prompt_len(e, msgs, n_msg);
+        while (need > 0 && need + tokens > ctx_n && n_msg - first >= 3) {
+            memmove(&msgs[first], &msgs[first + 2],
+                    (size_t)(n_msg - first - 2) * sizeof(msgs[0]));
+            n_msg -= 2;
+            need = chat_prompt_len(e, msgs, n_msg);
+        }
+        if (need < 0 || need >= ctx_n) {
+            printf("llm: message does not fit ctx %d\n", ctx_n);
+            n_msg--;
+            continue;
+        }
+        p.max_tokens = tokens < ctx_n - need ? tokens : ctx_n - need;
         reply_len = 0;
         reply[0] = 0;
         memset(&look, 0, sizeof(look));
         if (llm_chat(e, msgs, n_msg, &p, print_cb, NULL, &st))
             break;
         print_stats(&st);
-        snprintf(replies[n_turn], sizeof(replies[n_turn]), "%s", reply);
+        snprintf(replies[slot], sizeof(replies[slot]), "%s", reply);
         msgs[n_msg].role = "assistant";
-        msgs[n_msg].content = replies[n_turn];
+        msgs[n_msg].content = replies[slot];
         n_msg++;
         n_turn++;
     }
