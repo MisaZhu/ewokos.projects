@@ -653,13 +653,12 @@ static const char *finish_str(int finish)
 
 static void usage_json(sb_t *b, const llm_stats *st)
 {
-    char num[192];
+    char num[128];
     snprintf(num, sizeof(num),
              ",\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d,"
-             "\"total_tokens\":%d,"
-             "\"prompt_tokens_details\":{\"cached_tokens\":%d}}",
+             "\"total_tokens\":%d}",
              st->prompt_tokens, st->gen_tokens,
-             st->prompt_tokens + st->gen_tokens, st->prompt_cached);
+             st->prompt_tokens + st->gen_tokens);
     sb_add(b, num);
 }
 
