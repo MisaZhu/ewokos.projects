@@ -11,6 +11,9 @@
  *   gemma     neox        (1+w) norms, embd*sqrt(E), final logit softcap
  *   gemma2    neox        gemma + post norms + attention logit softcap
  *   phi3      neox        fused attn_qkv and ffn gate_up projections
+ *   qwen35    neox        hybrid: gated delta net (linear attention) layers
+ *                         and gated full attention with partial rotary
+ *                         every 4th layer; own graph (q35_forward)
  *
  * Decode graph per token:
  *   emb row [*sqrt(E)] -> [rmsnorm -> q/k/v gemv [+bias] [-> QK-norm]
@@ -79,6 +82,8 @@ static const arch_def archs[] = {
       { "<eos>", "<turn|>", "<|tool_response>", NULL } },
     { "phi3",    ROPE_NEOX, 0, 0, 1, 1, 0, 0, 0, 0, TOK_CHAT_PHI3,
       { "<|end|>", "<|endoftext|>", NULL } },
+    { "qwen35",  ROPE_NEOX, 1, 0, 0, 0, 0, 0, 0, 0, TOK_CHAT_CHATML,
+      { "<|im_end|>", "<|endoftext|>", NULL } },
 };
 
 /* ---------------- engine state ---------------- */
@@ -131,6 +136,59 @@ static int g4_ple, g4_producer;
 static CUdeviceptr g4ple, g4u, d_ple_scale, d_ones4;
 static CUdeviceptr d_emb_src, d_ple_src;
 static int q4_packed, q6_packed;
+
+/* Qwen3.5: gated delta net layers, with gated full attention on every
+ * full_attention_interval-th layer.  A delta layer keeps a recurrent state
+ * (the last conv_k-1 conv inputs and an S x S matrix per value head) instead
+ * of KV; only full attention layers get KV slots. */
+#define Q35_MAX_LAYERS 64
+static int q35_rec[Q35_MAX_LAYERS];   /* gated delta net layer */
+static int q35_slot[Q35_MAX_LAYERS];  /* KV slot (attention) or state slot */
+static int q35_n_attn, q35_n_rec, q35_nextn;
+static int q35_conv_k, q35_S, q35_hk, q35_hv, q35_rot;
+static weight *w_ssm_qkv, *w_ssm_z, *w_ssm_conv, *w_ssm_dt, *w_ssm_a,
+              *w_ssm_alpha, *w_ssm_beta, *w_ssm_norm, *w_ssm_out;
+static weight *w_qg;   /* device alias: the gate rows of attn_q */
+static CUdeviceptr q35_conv, q35_ssm;   /* recurrent state, all delta layers */
+static CUdeviceptr bc35, bz35, bal35, bbe35, bo35, bqg35;   /* T-row scratch */
+/* A verifying step of up to Q35_VERIFY_T tokens also keeps the state after
+ * each of its first T-1 tokens, so that the tokens past an accepted prefix
+ * can be taken back (q35_keep) */
+#define Q35_VERIFY_T 4
+static CUdeviceptr q35_conv_snap, q35_ssm_snap;
+static int q35_last_T;   /* tokens of the last snapshotting step, 0: none */
+/* MTP (multi-token prediction) block: a full attention layer at index
+ * n_layers with its own KV slot.  At position p it reads the trunk's final
+ * hidden row of p-1 and the token at p, and predicts the token at p+1.  With
+ * q35_mtp_on every trunk step also runs it over the same positions
+ * ("catch-up"), so its KV covers the sequence when drafting starts. */
+static int q35_mtp;           /* MTP block bound */
+static int q35_mtp_on;        /* catch-up runs with every trunk step */
+static int q35_mtp_user;      /* llm_mtp(): catch-up outside generation */
+static weight w_eh_proj, w_enorm, w_hnorm, w_shnorm, w_mtp_head, w_draft_head;
+static int32_t *q35_draft_ids;   /* token id of each draft head row */
+static int q35_n_draft;
+static CUdeviceptr q35_hrows;    /* trunk final hidden rows of the last step */
+static CUdeviceptr q35_hprev;    /* hidden row of the last kept position */
+static CUdeviceptr q35_hin, q35_cat;   /* MTP input rows: h and [e; h] */
+static int q35_mtp_cov;          /* MTP KV holds positions [0, cov) */
+static int q35_last_pos0;        /* first position of the last snapshotting step */
+/* Prompt reuse (Tandem's agent checkpoints): the delta layers' state exists
+ * for one position only, so resuming a prompt needs a copy of it taken
+ * where the next prompt will diverge.  A checkpoint holds the state of every
+ * delta layer after pos tokens and, with MTP, the hidden row of pos-1. */
+typedef struct {
+    int pos;         /* tokens the state covers; 0: unused */
+    int mtp_cov;     /* MTP KV (and the hidden row) good for [0, mtp_cov) */
+    unsigned seq;    /* creation order, for eviction */
+    CUdeviceptr conv, ssm, h;
+} q35_ckpt;
+#define Q35_CKPT_MAX 16
+static q35_ckpt q35_ck[Q35_CKPT_MAX];
+static int q35_n_ck;             /* LLM_CKPT (default 4) */
+static unsigned q35_ck_seq;
+static int q35_live;             /* the live state is exact at this position; -1 no */
+static int q35_ck_div, q35_ck_end;   /* checkpoints this prefill takes; -1 none */
 
 /* ---------------- config ---------------- */
 
@@ -213,6 +271,84 @@ static int is_g4(void)
     return strcmp(ad->arch, "gemma4") == 0;
 }
 
+static int is_q35(void)
+{
+    return strcmp(ad->arch, "qwen35") == 0;
+}
+
+static int q35_config(void)
+{
+    if (!is_q35())
+        return 1;
+    uint64_t v;
+#define Q35_U(key, dst) do { \
+        if (!gguf_u64(gguf, "qwen35." key, &v)) { \
+            printf("llm: missing qwen35.%s\n", key); \
+            return 0; \
+        } \
+        dst = (int)v; \
+    } while (0)
+    Q35_U("ssm.conv_kernel", q35_conv_k);
+    Q35_U("ssm.state_size", q35_S);
+    Q35_U("ssm.group_count", q35_hk);
+    Q35_U("ssm.time_step_rank", q35_hv);
+    int inner;
+    Q35_U("ssm.inner_size", inner);
+#undef Q35_U
+    q35_nextn = gguf_u64(gguf, "qwen35.nextn_predict_layers", &v) ? (int)v : 0;
+    q35_rot = gguf_u64(gguf, "qwen35.rope.dimension_count", &v) ?
+              (int)v : cfg->head_dim;
+    /* the MTP blocks follow the trunk; they are not trunk layers */
+    cfg->n_layers -= q35_nextn;
+    int L = cfg->n_layers;
+    if (L <= 0 || L > Q35_MAX_LAYERS || q35_nextn < 0 ||
+        q35_conv_k < 2 || q35_conv_k > 8 || q35_S <= 0 || q35_hk <= 0 ||
+        q35_hv % q35_hk != 0 || inner != q35_hv * q35_S ||
+        inner % 256 != 0 || q35_rot <= 0 || q35_rot > cfg->head_dim ||
+        q35_rot % 2 != 0) {
+        printf("llm: unsupported qwen35 config\n");
+        return 0;
+    }
+    const gguf_kv *rl = gguf_kv_find(gguf, "qwen35.attention.recurrent_layers");
+    const uint8_t *rb = rl && rl->type == GGUF_TYPE_ARRAY &&
+                        rl->v.arr.elem_type == GGUF_TYPE_BOOL &&
+                        rl->v.arr.count >= (uint64_t)L ?
+                        (const uint8_t *)rl->v.arr.data : NULL;
+    int interval = gguf_u64(gguf, "qwen35.full_attention_interval", &v) ?
+                   (int)v : 4;
+    if (!rb && interval <= 0)
+        return 0;
+    q35_n_attn = q35_n_rec = 0;
+    for (int l = 0; l < L; l++) {
+        q35_rec[l] = rb ? rb[l] != 0 : (l + 1) % interval != 0;
+        q35_slot[l] = q35_rec[l] ? q35_n_rec++ : q35_n_attn++;
+    }
+    if (q35_n_attn == 0)
+        return 0;
+    /* the MTP blocks: full attention, KV slots after the trunk's */
+    if (L + q35_nextn > Q35_MAX_LAYERS)
+        return 0;
+    for (int m = 0; m < q35_nextn; m++) {
+        q35_rec[L + m] = 0;
+        q35_slot[L + m] = q35_n_attn + m;
+    }
+    q35_mtp = 0;
+    return 1;
+}
+
+/* per-layer weight arrays: the trunk plus, on qwen35, its MTP blocks */
+static int layer_count_all(void)
+{
+    return cfg->n_layers + (is_q35() ? q35_nextn : 0);
+}
+
+/* tensors converted to F32 rows at upload: no GEMV kernel reads them as is */
+static int f32_on_device(uint32_t type)
+{
+    return type == GGML_TYPE_F32 || type == GGML_TYPE_BF16 ||
+           type == GGML_TYPE_Q8_0 || (type == GGML_TYPE_Q5_K && is_q35());
+}
+
 static int g4_config(void)
 {
     if (!is_g4())
@@ -267,7 +403,7 @@ static int weight_bind(weight *w, const char *name, int optional)
         return optional;
     }
     uint32_t t = w->ti->type;
-    if (t != GGML_TYPE_F32 && t != GGML_TYPE_BF16 &&
+    if (t != GGML_TYPE_F32 && t != GGML_TYPE_BF16 && t != GGML_TYPE_Q8_0 &&
         t != GGML_TYPE_Q4_K && t != GGML_TYPE_Q5_K && t != GGML_TYPE_Q6_K) {
         printf("llm: tensor %s: unsupported type %s\n", name, ggml_type_name(t));
         return 0;
@@ -277,17 +413,21 @@ static int weight_bind(weight *w, const char *name, int optional)
 
 static size_t row_bytes(const weight *w, int K)
 {
-    if (w->ti->type == GGML_TYPE_F32 || w->ti->type == GGML_TYPE_BF16)
+    if (f32_on_device(w->ti->type))
         return (size_t)K * 4;
     return (size_t)(K / 256) * ggml_type_size(w->ti->type);
 }
 
 static int weights_bind4(void);
+static int weights_bind35(void);
+static int q35_mtp_bind(void);
 
 static int weights_bind(void)
 {
     if (is_g4())
         return weights_bind4();
+    if (is_q35())
+        return weights_bind35();
     char name[64];
     if (!weight_bind(&w_emb, "token_embd.weight", 0) ||
         !weight_bind(&w_out_norm, "output_norm.weight", 0))
@@ -415,6 +555,196 @@ static int weights_bind4(void)
     return 1;
 }
 
+/* Qwen3.5 trunk.  Its "post_attention_norm" is the pre-FFN norm (ffn_norm
+ * here); the converter already folded the +1 of the zero-centred norms. */
+static int weights_bind35(void)
+{
+    char name[64];
+    if (!weight_bind(&w_emb, "token_embd.weight", 0) ||
+        !weight_bind(&w_out_norm, "output_norm.weight", 0))
+        return 0;
+    weight_bind(&w_output, "output.weight", 1);
+    int L = cfg->n_layers, LA = layer_count_all();
+#define ALLOC(arr) arr = calloc((size_t)LA, sizeof(weight))
+    ALLOC(w_attn_norm); ALLOC(w_q); ALLOC(w_k); ALLOC(w_v); ALLOC(w_o);
+    ALLOC(w_qkv); ALLOC(w_qb); ALLOC(w_kb); ALLOC(w_vb);
+    ALLOC(w_q_norm); ALLOC(w_k_norm);
+    ALLOC(w_ffn_norm); ALLOC(w_gate); ALLOC(w_up); ALLOC(w_down);
+    ALLOC(w_gate_up); ALLOC(w_attn_post_norm); ALLOC(w_ffn_post_norm);
+    ALLOC(w_inp_gate); ALLOC(w_proj); ALLOC(w_ple_post_norm); ALLOC(w_layer_scale);
+    ALLOC(w_ssm_qkv); ALLOC(w_ssm_z); ALLOC(w_ssm_conv); ALLOC(w_ssm_dt);
+    ALLOC(w_ssm_a); ALLOC(w_ssm_alpha); ALLOC(w_ssm_beta); ALLOC(w_ssm_norm);
+    ALLOC(w_ssm_out); ALLOC(w_qg);
+#undef ALLOC
+    if (!w_attn_norm || !w_q || !w_k || !w_v || !w_o || !w_qkv ||
+        !w_qb || !w_kb || !w_vb || !w_q_norm || !w_k_norm ||
+        !w_ffn_norm || !w_gate || !w_up || !w_down || !w_gate_up ||
+        !w_attn_post_norm || !w_ffn_post_norm || !w_inp_gate || !w_proj ||
+        !w_ple_post_norm || !w_layer_scale || !w_ssm_qkv || !w_ssm_z ||
+        !w_ssm_conv || !w_ssm_dt || !w_ssm_a || !w_ssm_alpha ||
+        !w_ssm_beta || !w_ssm_norm || !w_ssm_out || !w_qg)
+        return 0;
+    for (int l = 0; l < L; l++) {
+#define BIND(arr, suf, opt) do { \
+        snprintf(name, sizeof(name), "blk.%d.%s", l, suf); \
+        if (!weight_bind(&arr[l], name, opt)) return 0; \
+    } while (0)
+        BIND(w_attn_norm, "attn_norm.weight", 0);
+        if (q35_rec[l]) {
+            BIND(w_ssm_qkv, "attn_qkv.weight", 0);
+            BIND(w_ssm_z, "attn_gate.weight", 0);
+            BIND(w_ssm_conv, "ssm_conv1d.weight", 0);
+            BIND(w_ssm_dt, "ssm_dt.bias", 0);
+            BIND(w_ssm_a, "ssm_a", 0);
+            BIND(w_ssm_alpha, "ssm_alpha.weight", 0);
+            BIND(w_ssm_beta, "ssm_beta.weight", 0);
+            BIND(w_ssm_norm, "ssm_norm.weight", 0);
+            BIND(w_ssm_out, "ssm_out.weight", 0);
+            /* read as raw F32 by the conv and the delta rule */
+            if (w_ssm_conv[l].ti->type != GGML_TYPE_F32 ||
+                w_ssm_dt[l].ti->type != GGML_TYPE_F32 ||
+                w_ssm_a[l].ti->type != GGML_TYPE_F32) {
+                printf("llm: blk.%d ssm conv/dt/a must be F32\n", l);
+                return 0;
+            }
+        } else {
+            BIND(w_q, "attn_q.weight", 0);
+            BIND(w_k, "attn_k.weight", 0);
+            BIND(w_v, "attn_v.weight", 0);
+            BIND(w_o, "attn_output.weight", 0);
+            BIND(w_q_norm, "attn_q_norm.weight", 0);
+            BIND(w_k_norm, "attn_k_norm.weight", 0);
+        }
+        BIND(w_ffn_norm, "post_attention_norm.weight", 0);
+        BIND(w_gate, "ffn_gate.weight", 0);
+        BIND(w_up, "ffn_up.weight", 0);
+        BIND(w_down, "ffn_down.weight", 0);
+#undef BIND
+    }
+    return q35_mtp_bind();
+}
+
+/* The first MTP block (blk.n_layers): a Qwen3.5 full attention layer plus
+ * nextn.{eh_proj, enorm, hnorm, shared_head_norm}; the token embedding and
+ * the LM head are the trunk's unless nextn.shared_head_head is present.  A
+ * trimmed draft head (Tandem's tools/tandem/make_draft_head.py) adds
+ * nextn.draft_head rows and their token ids, nextn.draft_ids.  Without the
+ * block the trunk still loads; drafting by MTP is then unavailable. */
+static int q35_mtp_bind(void)
+{
+    char name[96];
+    int l = cfg->n_layers;
+    q35_mtp = 0;
+    if (q35_nextn < 1)
+        return 1;
+#define NX(suf) (snprintf(name, sizeof(name), "blk.%d.%s", l, suf), name)
+    if (!gguf_tensor_find(gguf, NX("attn_norm.weight")) ||
+        !gguf_tensor_find(gguf, NX("nextn.eh_proj.weight"))) {
+        printf("llm: qwen35 MTP block absent, MTP drafting unavailable\n");
+        return 1;
+    }
+    if (gguf_tensor_find(gguf, NX("nextn.embed_tokens.weight"))) {
+        printf("llm: MTP with its own embed_tokens unsupported, MTP off\n");
+        return 1;
+    }
+    if (!weight_bind(&w_attn_norm[l], NX("attn_norm.weight"), 0) ||
+        !weight_bind(&w_q[l], NX("attn_q.weight"), 0) ||
+        !weight_bind(&w_k[l], NX("attn_k.weight"), 0) ||
+        !weight_bind(&w_v[l], NX("attn_v.weight"), 0) ||
+        !weight_bind(&w_o[l], NX("attn_output.weight"), 0) ||
+        !weight_bind(&w_q_norm[l], NX("attn_q_norm.weight"), 0) ||
+        !weight_bind(&w_k_norm[l], NX("attn_k_norm.weight"), 0) ||
+        !weight_bind(&w_ffn_norm[l], NX("post_attention_norm.weight"), 0) ||
+        !weight_bind(&w_gate[l], NX("ffn_gate.weight"), 0) ||
+        !weight_bind(&w_up[l], NX("ffn_up.weight"), 0) ||
+        !weight_bind(&w_down[l], NX("ffn_down.weight"), 0) ||
+        !weight_bind(&w_eh_proj, NX("nextn.eh_proj.weight"), 0) ||
+        !weight_bind(&w_enorm, NX("nextn.enorm.weight"), 0) ||
+        !weight_bind(&w_hnorm, NX("nextn.hnorm.weight"), 0))
+        return 0;
+    weight_bind(&w_shnorm, NX("nextn.shared_head_norm.weight"), 1);
+    weight_bind(&w_mtp_head, NX("nextn.shared_head_head.weight"), 1);
+    const gguf_tensor_info *ids = gguf_tensor_find(gguf, NX("nextn.draft_ids.weight"));
+    if (ids && weight_bind(&w_draft_head, NX("nextn.draft_head.weight"), 1) &&
+        w_draft_head.ti) {
+        int n = (int)ids->dims[0];
+        if (ids->type != GGML_TYPE_I32 || ids->n_dims != 1 ||
+            (int)w_draft_head.ti->dims[1] != n ||
+            (int)w_draft_head.ti->dims[0] != cfg->n_embd) {
+            printf("llm: malformed MTP draft head\n");
+            return 0;
+        }
+        q35_draft_ids = malloc((size_t)n * sizeof(int32_t));
+        if (!q35_draft_ids ||
+            gguf_tensor_read(gguf, ids, 0, q35_draft_ids, (uint64_t)n * 4))
+            return 0;
+        for (int i = 0; i < n; i++)
+            if (q35_draft_ids[i] < 0 || q35_draft_ids[i] >= cfg->n_vocab)
+                return 0;
+        q35_n_draft = n;
+    }
+#undef NX
+    if ((int)w_eh_proj.ti->dims[0] != 2 * cfg->n_embd) {
+        printf("llm: MTP eh_proj must read 2*n_embd\n");
+        return 0;
+    }
+    q35_mtp = 1;
+    printf("llm: qwen35 MTP block%s\n", q35_n_draft ?
+           " with a trimmed draft head" : "");
+    return 1;
+}
+
+/* the weights of layer l, for the per-tensor upload walk; NULL arrays and
+ * the qwen35 ones on other architectures are skipped */
+static int layer_weights(int l, weight **arr)
+{
+    int n = 0;
+#define PUSH(a) do { if (a) arr[n++] = &(a)[l]; } while (0)
+    PUSH(w_attn_norm); PUSH(w_qkv); PUSH(w_q); PUSH(w_k); PUSH(w_v);
+    PUSH(w_o); PUSH(w_qb); PUSH(w_kb); PUSH(w_vb); PUSH(w_q_norm);
+    PUSH(w_k_norm); PUSH(w_ffn_norm); PUSH(w_gate_up); PUSH(w_gate);
+    PUSH(w_up); PUSH(w_down); PUSH(w_attn_post_norm); PUSH(w_ffn_post_norm);
+    PUSH(w_inp_gate); PUSH(w_proj); PUSH(w_ple_post_norm);
+    PUSH(w_layer_scale); PUSH(w_ssm_qkv); PUSH(w_ssm_z); PUSH(w_ssm_conv);
+    PUSH(w_ssm_dt); PUSH(w_ssm_a); PUSH(w_ssm_alpha); PUSH(w_ssm_beta);
+    PUSH(w_ssm_norm); PUSH(w_ssm_out);
+#undef PUSH
+    return n;
+}
+
+/* attn_q of a qwen35 full attention layer holds [q_h; gate_h] per head;
+ * upload regroups the rows as [q_0..q_{H-1}; gate_0..gate_{H-1}] so q and the
+ * gate are two contiguous row ranges (w_q and its w_qg alias) */
+static int q35_is_qgate(const gguf_tensor_info *ti)
+{
+    if (!is_q35())
+        return 0;
+    for (int l = 0; l < layer_count_all(); l++)
+        if (!q35_rec[l] && w_q[l].ti == ti)
+            return 1;
+    return 0;
+}
+
+static int q35_regroup_qgate(uint8_t *buf, const gguf_tensor_info *ti)
+{
+    int hd = cfg->head_dim, QD = cfg->n_head * hd;
+    if ((int)ti->dims[1] != 2 * QD)
+        return 0;
+    size_t rb = (size_t)ti->dims[0] / ggml_block_size(ti->type) *
+                ggml_type_size(ti->type);
+    uint8_t *tmp = malloc(rb * 2 * QD);
+    if (!tmp)
+        return 0;
+    for (int r = 0; r < 2 * QD; r++) {
+        int g = r >= QD, rr = r - g * QD;
+        int src = (rr / hd) * 2 * hd + g * hd + rr % hd;
+        memcpy(tmp + (size_t)r * rb, buf + (size_t)src * rb, rb);
+    }
+    memcpy(buf, tmp, rb * 2 * QD);
+    free(tmp);
+    return 1;
+}
+
 static int is_norm_weight(const char *name)
 {
     return strstr(name, "_norm.weight") != NULL;
@@ -521,20 +851,17 @@ static int weights_upload(void)
         const gguf_tensor_info *ti = &gguf->tensors[i];
         /* upload only bound primary tensors */
         weight *primaries[] = { &w_emb, &w_out_norm, &w_output, &w_rope_freqs,
-                                &w_ple_emb, &w_ple_proj, &w_ple_norm };
+                                &w_ple_emb, &w_ple_proj, &w_ple_norm,
+                                &w_eh_proj, &w_enorm, &w_hnorm, &w_shnorm,
+                                &w_mtp_head, &w_draft_head };
         int bound = 0;
         for (size_t k = 0; k < sizeof(primaries) / sizeof(primaries[0]); k++)
             if (primaries[k]->ti == ti)
                 bound = 1;
-        for (int l = 0; l < cfg->n_layers && !bound; l++) {
-            weight *arr[] = { &w_attn_norm[l], &w_qkv[l], &w_q[l], &w_k[l],
-                &w_v[l], &w_o[l], &w_qb[l], &w_kb[l], &w_vb[l],
-                &w_q_norm[l], &w_k_norm[l], &w_ffn_norm[l], &w_gate_up[l],
-                &w_gate[l], &w_up[l], &w_down[l],
-                &w_attn_post_norm[l], &w_ffn_post_norm[l],
-                &w_inp_gate[l], &w_proj[l], &w_ple_post_norm[l],
-                &w_layer_scale[l] };
-            for (size_t k = 0; k < sizeof(arr) / sizeof(arr[0]); k++)
+        for (int l = 0; l < layer_count_all() && !bound; l++) {
+            weight *arr[40];
+            int na = layer_weights(l, arr);
+            for (int k = 0; k < na; k++)
                 if (arr[k]->ti == ti &&
                     !(ad->fused_qkv && (arr[k] == &w_k[l] || arr[k] == &w_v[l])) &&
                     !(ad->fused_gate_up && arr[k] == &w_up[l]))
@@ -550,6 +877,11 @@ static int weights_upload(void)
         }
         if (gguf_tensor_read(gguf, ti, 0, buf, nb)) {
             printf("llm: read failed %s\n", ti->name);
+            free(buf);
+            return 0;
+        }
+        if (q35_is_qgate(ti) && !q35_regroup_qgate(buf, ti)) {
+            printf("llm: cannot regroup %s\n", ti->name);
             free(buf);
             return 0;
         }
@@ -579,6 +911,23 @@ static int weights_upload(void)
             free(buf);
             buf = (uint8_t *)dst;
             nb *= 2;
+        }
+        /* no GEMV kernel reads Q8_0 (or Q5_K outside gemma4's row
+         * lookups): dequantize them to F32 rows (f32_on_device) */
+        if (ti->type != GGML_TYPE_BF16 && ti->type != GGML_TYPE_F32 &&
+            f32_on_device(ti->type)) {
+            uint64_t nf = nb / ggml_type_size(ti->type) *
+                          ggml_block_size(ti->type);
+            float *dst = malloc((size_t)nf * 4);
+            if (!dst || ggml_dequantize(ti->type, buf, dst, nf)) {
+                printf("llm: oom/dequant %s\n", ti->name);
+                free(dst);
+                free(buf);
+                return 0;
+            }
+            free(buf);
+            buf = (uint8_t *)dst;
+            nb = nf * 4;
         }
         /* LLM_Q4F=1: shrink the gemma4 F32 PLE/gate tensors to Q4_K on
          * upload; =2 also re-quantizes the Q6_K down/v tensors.  Real-model
@@ -665,15 +1014,10 @@ static int weights_upload(void)
         for (size_t k = 0; k < sizeof(primaries) / sizeof(primaries[0]); k++)
             if (primaries[k]->ti == ti)
                 primaries[k]->ptr = p;
-        for (int l = 0; l < cfg->n_layers; l++) {
-            weight *arr[] = { &w_attn_norm[l], &w_qkv[l], &w_q[l], &w_k[l],
-                &w_v[l], &w_o[l], &w_qb[l], &w_kb[l], &w_vb[l],
-                &w_q_norm[l], &w_k_norm[l], &w_ffn_norm[l], &w_gate_up[l],
-                &w_gate[l], &w_up[l], &w_down[l],
-                &w_attn_post_norm[l], &w_ffn_post_norm[l],
-                &w_inp_gate[l], &w_proj[l], &w_ple_post_norm[l],
-                &w_layer_scale[l] };
-            for (size_t k = 0; k < sizeof(arr) / sizeof(arr[0]); k++)
+        for (int l = 0; l < layer_count_all(); l++) {
+            weight *arr[40];
+            int na = layer_weights(l, arr);
+            for (int k = 0; k < na; k++)
                 if (arr[k]->ti == ti)
                     arr[k]->ptr = p;
         }
@@ -681,7 +1025,11 @@ static int weights_upload(void)
     /* fused slices: offset the device pointers by whole rows */
     int E_ = cfg->n_embd, QD = cfg->n_head * cfg->head_dim,
         KD = cfg->n_head_kv * cfg->head_dim;
-    for (int l = 0; l < cfg->n_layers; l++) {
+    for (int l = 0; l < layer_count_all(); l++) {
+        if (is_q35() && !q35_rec[l] && w_q[l].ti) {
+            w_qg[l] = w_q[l];
+            w_qg[l].ptr = w_q[l].ptr + weight_row_offset(&w_q[l], QD, E_);
+        }
         if (ad->fused_qkv) {
             w_q[l].ptr = w_qkv[l].ptr;
             w_k[l].ptr = w_qkv[l].ptr + weight_row_offset(&w_qkv[l], QD, E_);
@@ -707,6 +1055,8 @@ static CUfunction f_rms, f_gemv, f_silu, f_add, f_mul, f_rope, f_rope_plain,
                   f_gqa, f_gqa_sc,
                   f_q4k_gemv, f_q6k_gemv, f_q4k_row, f_q6k_row,
                   f_q5k_row, f_gelu, f_scale;
+/* qwen35 kernels (required for that architecture only) */
+static CUfunction f_ssm_conv, f_gdn, f_rope_part, f_sigmoid_mul;
 /* two-token step kernels (two x columns / one row per workgroup); NULL with a
  * cubin that lacks them */
 static CUfunction f_q4k_gemv2, f_q6k_gemv2, f_q4k_gemv3x2, f_add_rms_rows,
@@ -988,6 +1338,45 @@ static void k_rope4(CUdeviceptr x, int rows, int heads, int pos0,
     }
 }
 
+/* qwen35: causal conv + SiLU over T tokens, state = last conv_k-1 inputs */
+static void k_ssm_conv(CUdeviceptr x, CUdeviceptr state, CUdeviceptr w,
+                       CUdeviceptr y, CUdeviceptr snap, int T, int C, int K)
+{
+    void *p[8] = { &x, &state, &w, &y, &snap, &T, &C, &K };
+    prof_cat = P_ELT;
+    launch1d(f_ssm_conv, C, 128, p);
+}
+
+/* qwen35: gated delta rule over T tokens, one thread per state column */
+static void k_gdn(CUdeviceptr qkv, CUdeviceptr alpha, CUdeviceptr beta,
+                  CUdeviceptr dt, CUdeviceptr a, CUdeviceptr state,
+                  CUdeviceptr out, CUdeviceptr snap, int T)
+{
+    int Hk = q35_hk, Hv = q35_hv, S = q35_S;
+    float eps = cfg->rms_eps;
+    void *p[13] = { &qkv, &alpha, &beta, &dt, &a, &state, &out, &snap,
+                    &T, &Hk, &Hv, &S, &eps };
+    prof_cat = P_GQA;
+    launch1d(f_gdn, Hv * S, 128, p);
+}
+
+/* qwen35: NeoX rope on the first q35_rot dims of each head row */
+static void k_rope_part(CUdeviceptr x, int rows, int heads, int pos0)
+{
+    int cols = cfg->head_dim, rot = q35_rot;
+    float base = cfg->rope_theta;
+    void *p[7] = { &x, &rows, &cols, &heads, &pos0, &base, &rot };
+    prof_cat = P_ROPE;
+    launch1d(f_rope_part, rows * (rot / 2), 64, p);
+}
+
+static void k_sigmoid_mul(CUdeviceptr x, CUdeviceptr g, CUdeviceptr y, int n)
+{
+    void *p[4] = { &x, &g, &y, &n };
+    prof_cat = P_ELT;
+    launch1d(f_sigmoid_mul, n, 128, p);
+}
+
 static void k_gqa4(CUdeviceptr q, CUdeviceptr Kc, CUdeviceptr Vc,
                    CUdeviceptr out, int hd, int plen)
 {
@@ -1046,11 +1435,11 @@ static void w_gemv(const weight *w, CUdeviceptr x, CUdeviceptr y, int N, int K)
 {
     CUdeviceptr wp = w->ptr;
     prof_cat = w == &w_emb || w == &w_output ? P_HEAD :
-               w->ti->type == GGML_TYPE_F32 ? P_F32 :
+               f32_on_device(w->ti->type) ? P_F32 :
                w->ti->type == GGML_TYPE_Q4_K ? P_Q4K : P_Q6K;
     if (prof_on)
         prof_bytes[prof_cat] += (double)gguf_tensor_nbytes(w->ti);
-    if (w->ti->type == GGML_TYPE_F32 || w->ti->type == GGML_TYPE_BF16) {
+    if (f32_on_device(w->ti->type)) {
         CUdeviceptr nb = 0;
         void *p[6] = { &wp, &x, &nb, &y, &N, &K };
         launch1d(f_gemv, N * 32, 256, p);
@@ -1296,11 +1685,16 @@ static void post_final_softcap(float *logits)
 /* logits == NULL: only the KV cache is wanted (a prompt token that is not the
  * last one), the output projection and the read-back are skipped */
 static void step4(int tok, int pos, float *logits);
+static void step35(int tok, int pos, float *logits);
 
 static void step(int tok, int pos, float *logits)
 {
     if (is_g4()) {
         step4(tok, pos, logits);
+        return;
+    }
+    if (is_q35()) {
+        step35(tok, pos, logits);
         return;
     }
     int E_ = cfg->n_embd, FF = cfg->n_ff;
@@ -1844,6 +2238,352 @@ static void forward_batch4(const int *toks, int T, int pos0, float *logits)
     step4(toks[t], pos0 + t, logits);
 }
 
+/* ---------------- qwen35 graph ---------------- */
+
+static size_t q35_conv_floats(void)   /* conv state of one delta layer */
+{
+    return (size_t)(2 * q35_hk + q35_hv) * q35_S * (q35_conv_k - 1);
+}
+
+static size_t q35_ssm_floats(void)    /* delta-rule state of one layer */
+{
+    return (size_t)q35_hv * q35_S * q35_S;
+}
+
+/* position 0 starts a sequence: zero the recurrent state of every layer */
+static void q35_reset(void)
+{
+    CHECK(kuMemsetD32(q35_conv, 0, q35_n_rec * q35_conv_floats()));
+    CHECK(kuMemsetD32(q35_ssm, 0, q35_n_rec * q35_ssm_floats()));
+}
+
+/* After a snapshotting step of q35_last_T tokens, keep the recurrent state
+ * after its first n tokens: the state the delta layers would hold had only
+ * those n run.  KV past them is stale and the next step overwrites it. */
+static int q35_keep(int n)
+{
+    int T = q35_last_T;
+    if (n < 1 || n > T)
+        return -1;
+    q35_last_T = 0;
+    if (q35_mtp_cov > q35_last_pos0 + n)
+        q35_mtp_cov = q35_last_pos0 + n;
+    if (n == T)
+        return 0;
+    /* the MTP block's next input is the hidden row of the last kept token */
+    if (q35_mtp && q35_mtp_on)
+        CHECK(kuMemcpyDtoD(q35_hprev,
+                           q35_hrows + (size_t)(n - 1) * cfg->n_embd * 4,
+                           (size_t)cfg->n_embd * 4));
+    size_t cf = q35_conv_floats(), sf = q35_ssm_floats();
+    for (int r = 0; r < q35_n_rec; r++) {
+        size_t cs = ((size_t)r * (Q35_VERIFY_T - 1) + (size_t)(n - 1)) * cf;
+        size_t ss = ((size_t)r * (Q35_VERIFY_T - 1) + (size_t)(n - 1)) * sf;
+        CHECK(kuMemcpyDtoD(q35_conv + (size_t)r * cf * 4,
+                           q35_conv_snap + cs * 4, cf * 4));
+        CHECK(kuMemcpyDtoD(q35_ssm + (size_t)r * sf * 4,
+                           q35_ssm_snap + ss * 4, sf * 4));
+    }
+    return 0;
+}
+
+/* forget every checkpoint and the live state: a low-level hook has run */
+static void q35_ckpt_clear(void)
+{
+    for (int i = 0; i < q35_n_ck; i++)
+        q35_ck[i].pos = 0;
+    q35_live = -1;
+}
+
+/* Checkpoint the state now held, that after pos tokens.  A checkpoint at pos
+ * that survived q35_resume shares the current prefix, so it already holds
+ * this state; it is kept (its MTP part brought up to date) rather than
+ * copied again.  When all are in use the oldest goes. */
+static void q35_ckpt_save(int pos)
+{
+    size_t cf = (size_t)q35_n_rec * q35_conv_floats();
+    size_t sf = (size_t)q35_n_rec * q35_ssm_floats();
+    size_t hb = (size_t)cfg->n_embd * 4;
+    int cov = q35_mtp_cov < pos ? q35_mtp_cov : pos;
+    q35_ckpt *c = NULL;
+    for (int i = 0; i < q35_n_ck; i++)
+        if (q35_ck[i].pos == pos) {
+            c = &q35_ck[i];
+            if (q35_mtp && cov > c->mtp_cov) {
+                CHECK(kuMemcpyDtoD(c->h, q35_hprev, hb));
+                c->mtp_cov = cov;
+            }
+            c->seq = ++q35_ck_seq;
+            return;
+        }
+    for (int i = 0; i < q35_n_ck && !c; i++)
+        if (!q35_ck[i].pos)
+            c = &q35_ck[i];
+    for (int i = 0; i < q35_n_ck; i++)
+        if (!c || (c->pos && q35_ck[i].seq < c->seq))
+            c = &q35_ck[i];
+    if (!c)
+        return;
+    CHECK(kuMemcpyDtoD(c->conv, q35_conv, cf * 4));
+    CHECK(kuMemcpyDtoD(c->ssm, q35_ssm, sf * 4));
+    c->mtp_cov = 0;
+    if (q35_mtp) {
+        CHECK(kuMemcpyDtoD(c->h, q35_hprev, hb));
+        c->mtp_cov = cov;
+    }
+    c->pos = pos;
+    c->seq = ++q35_ck_seq;
+}
+
+static void q35_ckpt_restore(const q35_ckpt *c)
+{
+    size_t cf = (size_t)q35_n_rec * q35_conv_floats();
+    size_t sf = (size_t)q35_n_rec * q35_ssm_floats();
+    CHECK(kuMemcpyDtoD(q35_conv, c->conv, cf * 4));
+    CHECK(kuMemcpyDtoD(q35_ssm, c->ssm, sf * 4));
+    if (q35_mtp)
+        CHECK(kuMemcpyDtoD(q35_hprev, c->h, (size_t)cfg->n_embd * 4));
+    q35_mtp_cov = c->mtp_cov;
+    q35_last_T = 0;
+}
+
+static int argmax(const float *x, int n);
+
+/* Layer l (a trunk layer, or the MTP block at n_layers) over the T residual
+ * rows in bx, positions pos0..pos0+T-1:
+ *   delta layer:  qkv = W_qkv x -> conv + silu -> delta rule (alpha, beta)
+ *                 -> rmsnorm per value head * silu(W_z x) -> W_out
+ *   attention:    q, gate = W_q x (regrouped at upload) -> q/k rmsnorm ->
+ *                 partial rope -> attention -> * sigmoid(gate) -> W_o
+ *   then:         residual -> rmsnorm -> SwiGLU FFN -> residual */
+static void q35_layer(int l, int T, int pos0, int snap)
+{
+    int E_ = cfg->n_embd, FF = cfg->n_ff;
+    int nh = cfg->n_head, nkv = cfg->n_head_kv, hd = cfg->head_dim;
+    int QD = nh * hd, KD = nkv * hd;
+    int S = q35_S, Hv = q35_hv, K = q35_conv_k;
+    int C = (2 * q35_hk + Hv) * S, VD = Hv * S;
+    k_rms(bx, w_attn_norm[l].ptr, bxn, T, E_);
+    if (q35_rec[l]) {
+        int r = q35_slot[l];
+        CUdeviceptr cst = q35_conv + (size_t)r * q35_conv_floats() * 4;
+        CUdeviceptr sst = q35_ssm + (size_t)r * q35_ssm_floats() * 4;
+        CUdeviceptr csn = 0, ssn = 0;
+        if (snap) {
+            csn = q35_conv_snap + (size_t)r * (Q35_VERIFY_T - 1) *
+                                  q35_conv_floats() * 4;
+            ssn = q35_ssm_snap + (size_t)r * (Q35_VERIFY_T - 1) *
+                                 q35_ssm_floats() * 4;
+        }
+        w_gemvN(&w_ssm_qkv[l], bxn, bc35, C, E_, T);
+        w_gemvN(&w_ssm_z[l], bxn, bz35, VD, E_, T);
+        w_gemvN(&w_ssm_alpha[l], bxn, bal35, Hv, E_, T);
+        w_gemvN(&w_ssm_beta[l], bxn, bbe35, Hv, E_, T);
+        k_ssm_conv(bc35, cst, w_ssm_conv[l].ptr, bc35, csn, T, C, K);
+        k_gdn(bc35, bal35, bbe35, w_ssm_dt[l].ptr, w_ssm_a[l].ptr, sst,
+              bo35, ssn, T);
+        k_rms(bo35, w_ssm_norm[l].ptr, bo35, T * Hv, S);
+        k_silu_mul(bz35, bo35, bo35, T * VD);
+        w_gemvN(&w_ssm_out[l], bo35, bx2, E_, VD, T);
+    } else {
+        CUdeviceptr Kc = dK + (size_t)q35_slot[l] * kv_layer_stride() * 4;
+        CUdeviceptr Vc = dV + (size_t)q35_slot[l] * kv_layer_stride() * 4;
+        CUdeviceptr kt = Kc + (size_t)pos0 * KD * 4;
+        CUdeviceptr vt = Vc + (size_t)pos0 * KD * 4;
+        w_gemvN(&w_q[l], bxn, bq, QD, E_, T);
+        w_gemvN(&w_qg[l], bxn, bqg35, QD, E_, T);
+        w_gemvN(&w_k[l], bxn, kt, KD, E_, T);
+        w_gemvN(&w_v[l], bxn, vt, KD, E_, T);
+        k_rms(bq, w_q_norm[l].ptr, bq, T * nh, hd);
+        k_rms(kt, w_k_norm[l].ptr, kt, T * nkv, hd);
+        k_rope_part(bq, T * nh, nh, pos0);
+        k_rope_part(kt, T * nkv, nkv, pos0);
+        for (int t = 0; t < T; t++)
+            k_gqa(bq + (size_t)t * QD * 4, Kc, Vc,
+                  bao + (size_t)t * QD * 4, pos0 + t + 1);
+        k_sigmoid_mul(bao, bqg35, bao, T * QD);
+        w_gemvN(&w_o[l], bao, bx2, E_, QD, T);
+    }
+    k_add(bx, bx2, bx, T * E_);
+    k_rms(bx, w_ffn_norm[l].ptr, bxn, T, E_);
+    w_gemvN(&w_gate[l], bxn, bg, FF, E_, T);
+    w_gemvN(&w_up[l], bxn, bu, FF, E_, T);
+    k_silu_mul(bg, bu, bh, T * FF);
+    w_gemvN(&w_down[l], bh, bf, E_, FF, T);
+    k_add(bx, bf, bx, T * E_);
+}
+
+/* index of the largest of n floats on the device */
+static int q35_argmax(CUdeviceptr x, int n)
+{
+    int id = 0;
+    if (f_argmax) {
+        void *pa[3] = { &x, &n, &d_greedy2 };
+        prof_cat = P_ARG;
+        launch1d(f_argmax, 1024, 1024, pa);
+        CHECK(kuMemcpyDtoH(&id, d_greedy2, sizeof(int)));
+        return id;
+    }
+    float *h = malloc((size_t)n * 4);
+    CHECK(kuMemcpyDtoH(h, x, (size_t)n * 4));
+    id = argmax(h, n);
+    free(h);
+    return id;
+}
+
+/* The MTP block over T rows: token toks[t] at position pos0+t paired with
+ * hidden row t of hin (the trunk's final hidden row of position pos0+t-1):
+ *   eh_proj([enorm(emb(tok)); hnorm(h)]) -> full attention layer
+ *   -> shared_head_norm
+ * Writes the block's KV at pos0..pos0+T-1 and leaves its own final hidden
+ * rows in bxn (the h of the next chained draft). */
+static void q35_mtp_block(const int *toks, CUdeviceptr hin, int T, int pos0)
+{
+    int E_ = cfg->n_embd;
+    for (int t = 0; t < T; t++)
+        emb_row(toks[t], bx + (size_t)t * E_ * 4);
+    k_rms(bx, w_enorm.ptr, bxn, T, E_);
+    k_rms(hin, w_hnorm.ptr, bx2, T, E_);
+    for (int t = 0; t < T; t++) {
+        CHECK(kuMemcpyDtoD(q35_cat + (size_t)t * 2 * E_ * 4,
+                           bxn + (size_t)t * E_ * 4, (size_t)E_ * 4));
+        CHECK(kuMemcpyDtoD(q35_cat + ((size_t)t * 2 + 1) * E_ * 4,
+                           bx2 + (size_t)t * E_ * 4, (size_t)E_ * 4));
+    }
+    w_gemvN(&w_eh_proj, q35_cat, bx, E_, 2 * E_, T);
+    q35_layer(cfg->n_layers, T, pos0, 0);
+    k_rms(bx, (w_shnorm.ti ? &w_shnorm : &w_out_norm)->ptr, bxn, T, E_);
+}
+
+/* T tokens at positions pos0..pos0+T-1 through the trunk.  Delta layers
+ * carry their recurrent state across the T tokens in order, so it has to
+ * hold the state after pos0 tokens on entry (position 0 resets it); full
+ * attention layers write KV at pos0..pos0+T-1.  out receives the device
+ * argmax of each column, logitsN its logits (T rows); with neither only the
+ * trunk runs.  snap (T <= Q35_VERIFY_T) also keeps the recurrent state after
+ * each of the first T-1 tokens, for q35_keep.  With q35_mtp_on the MTP block
+ * then runs over the same positions. */
+static void q35_forward(const int *toks, int T, int pos0, int *out,
+                        float *logitsN, int snap)
+{
+    int E_ = cfg->n_embd, nv = cfg->n_vocab;
+    int mtp = q35_mtp && q35_mtp_on;
+    if (pos0 == 0) {
+        q35_reset();
+        if (q35_mtp)   /* nothing precedes position 0: a zero hidden row */
+            CHECK(kuMemsetD32(q35_hprev, 0, (size_t)E_));
+        q35_mtp_cov = 0;
+    }
+    snap = snap && T > 1;
+    if (snap && T > Q35_VERIFY_T) {
+        printf("llm: qwen35 verify step of %d tokens > %d\n", T, Q35_VERIFY_T);
+        exit(1);
+    }
+    q35_last_T = snap ? T : 0;
+    q35_last_pos0 = pos0;
+    for (int t = 0; t < T; t++)
+        emb_row(toks[t], bx + (size_t)t * E_ * 4);
+    for (int l = 0; l < cfg->n_layers; l++)
+        q35_layer(l, T, pos0, snap);
+    /* without catch-up the MTP block's KV stops where this step starts */
+    if (!mtp && q35_mtp_cov > pos0)
+        q35_mtp_cov = pos0;
+    if (!out && !logitsN && !mtp)
+        return;
+    k_rms(bx, w_out_norm.ptr, bxn, T, E_);
+    if (out || logitsN) {
+        const weight *head = w_output.ti ? &w_output : &w_emb;
+        w_gemvN(head, bxn, bl, nv, E_, T);
+        if (logitsN) {
+            CHECK(kuMemcpyDtoH(logitsN, bl, (size_t)T * nv * 4));
+        } else {
+            for (int t = 0; t < T; t++) {
+                CUdeviceptr lg = bl + (size_t)t * nv * 4;
+                CUdeviceptr og = d_greedy2 + (size_t)t * sizeof(int);
+                void *pa[3] = { &lg, &nv, &og };
+                prof_cat = P_ARG;
+                launch1d(f_argmax, 1024, 1024, pa);
+            }
+            CHECK(kuMemcpyDtoH(out, d_greedy2, (size_t)T * sizeof(int)));
+        }
+    }
+    if (mtp) {
+        /* catch-up: MTP row t pairs token pos0+t with the trunk hidden row
+         * of pos0+t-1, so its KV covers every position the trunk ran */
+        CHECK(kuMemcpyDtoD(q35_hrows, bxn, (size_t)T * E_ * 4));
+        CHECK(kuMemcpyDtoD(q35_hin, q35_hprev, (size_t)E_ * 4));
+        if (T > 1)
+            CHECK(kuMemcpyDtoD(q35_hin + (size_t)E_ * 4, q35_hrows,
+                               (size_t)(T - 1) * E_ * 4));
+        CHECK(kuMemcpyDtoD(q35_hprev, q35_hrows + (size_t)(T - 1) * E_ * 4,
+                           (size_t)E_ * 4));
+        q35_mtp_block(toks, q35_hin, T, pos0);
+        if (q35_mtp_cov == pos0)
+            q35_mtp_cov = pos0 + T;
+    }
+}
+
+/* the MTP input row of the first token at pos: the trunk hidden row of
+ * pos-1, zeros at position 0 */
+static void q35_mtp_input(int pos)
+{
+    size_t nb = (size_t)cfg->n_embd * 4;
+    if (pos == 0)
+        CHECK(kuMemsetD32(q35_hin, 0, (size_t)cfg->n_embd));
+    else
+        CHECK(kuMemcpyDtoD(q35_hin, q35_hprev, nb));
+}
+
+/* The MTP block's guess at the token after position pos, from its final
+ * hidden row in bxn: over the trimmed draft head when there is one, else
+ * over the whole vocabulary. */
+static int q35_mtp_pick(void)
+{
+    int E_ = cfg->n_embd;
+    if (q35_n_draft) {
+        w_gemv(&w_draft_head, bxn, bl, q35_n_draft, E_);
+        return q35_draft_ids[q35_argmax(bl, q35_n_draft)];
+    }
+    const weight *head = w_mtp_head.ti ? &w_mtp_head :
+                         w_output.ti ? &w_output : &w_emb;
+    w_gemv(head, bxn, bl, cfg->n_vocab, E_);
+    return q35_argmax(bl, cfg->n_vocab);
+}
+
+int llm_draft_mtp(void *user, const int *hist, int n, int *toks, int max_toks)
+{
+    (void)user;
+    if (!e_loaded || !is_q35() || !q35_mtp || !q35_mtp_on || n < 1)
+        return 0;
+    /* hist[n-1] sits at position n-1, not yet run by the trunk, which has
+     * left the hidden row of n-2 in q35_hprev */
+    int E_ = cfg->n_embd, pos = n - 1, m = 0, tok = hist[n - 1];
+    q35_mtp_input(pos);
+    while (m < max_toks && pos + m < ctx_max) {
+        q35_mtp_block(&tok, q35_hin, 1, pos + m);
+        tok = q35_mtp_pick();
+        toks[m++] = tok;
+        /* the next draft chains on the block's own hidden row */
+        CHECK(kuMemcpyDtoD(q35_hin, bxn, (size_t)E_ * 4));
+    }
+    return m;
+}
+
+static void step35(int tok, int pos, float *logits)
+{
+    int greedy = gpu_greedy && logits != NULL;
+    q35_forward(&tok, 1, pos, greedy ? &greedy_tok : NULL,
+                greedy ? NULL : logits, 0);
+}
+
+/* T tokens from position 0, logits of the last one */
+static void forward_batch35(const int *toks, int T, float *logits)
+{
+    if (T > 1)
+        q35_forward(toks, T - 1, 0, NULL, NULL, 0);
+    q35_forward(toks + T - 1, 1, T - 1, NULL, logits, 0);
+}
+
 /* T tokens through one weight read.  KV lands at pos0..pos0+T-1; the device
  * argmax of each column's logits goes to out[0..T-1].  The graph follows
  * step(): each residual add rides with the norm that consumes it. */
@@ -1852,6 +2592,11 @@ static void stepT(const int *toks, int T, int pos0, int *out, float *logitsN,
 {
     if (is_g4()) {
         step4T(toks, T, pos0, out, logitsN);
+        return;
+    }
+    if (is_q35()) {
+        /* a verifying step: keep the states q35_keep may roll back to */
+        q35_forward(toks, T, pos0, out, logitsN, 1);
         return;
     }
     int E_ = cfg->n_embd, FF = cfg->n_ff;
@@ -2017,6 +2762,10 @@ static void forward_batch(const int *toks, int T, float *logits)
 {
     if (is_g4()) {
         forward_batch4(toks, T, 0, logits);
+        return;
+    }
+    if (is_q35()) {
+        forward_batch35(toks, T, logits);
         return;
     }
     int E_ = cfg->n_embd, FF = cfg->n_ff;
@@ -2445,10 +3194,204 @@ static void ref_forward4(const int *toks, int T, double *logits)
     free(rK); free(rV); free(ple); free(u); free(pf);
 }
 
+/* NeoX rope on the first q35_rot dims of each head row */
+static void ref_rope_part(double *x, int rows, int heads, int pos0)
+{
+    int cols = cfg->head_dim, half = q35_rot / 2;
+    for (int r = 0; r < rows; r++) {
+        int pos = pos0 + r / heads;
+        double *p = x + (size_t)r * cols;
+        for (int j = 0; j < half; j++) {
+            double freq = pow((double)cfg->rope_theta,
+                              -(double)(2 * j) / q35_rot);
+            double ang = pos * freq;
+            double c = cos(ang), s = sin(ang);
+            double x0 = p[j], x1 = p[j + half];
+            p[j] = x0 * c - x1 * s;
+            p[j + half] = x0 * s + x1 * c;
+        }
+    }
+}
+
+/* qwen35 in double, after llama.cpp's graph (models/qwen35.cpp).  attn_q is
+ * read in its file layout, one [q_h; gate_h] pair of row blocks per head,
+ * not the regrouped device one.  Layer l (a trunk layer or the MTP block)
+ * on the T residual rows rx of positions 0..T-1, one token at a time. */
+static void ref35_layer(int l, double *rx, int T)
+{
+    int E_ = cfg->n_embd, FF = cfg->n_ff;
+    int nh = cfg->n_head, nkv = cfg->n_head_kv, hd = cfg->head_dim;
+    int QD = nh * hd, KD = nkv * hd;
+    int S = q35_S, Hk = q35_hk, Hv = q35_hv, K = q35_conv_k;
+    int C = (2 * Hk + Hv) * S, VD = Hv * S;
+    double eps = cfg->rms_eps;
+    double *rn = malloc((size_t)T * E_ * 8), *ry = malloc((size_t)E_ * 8);
+    double *rg = malloc((size_t)FF * 8), *rh = malloc((size_t)FF * 8);
+    ref_rms(rx, &w_attn_norm[l], rn, T, E_);
+    if (q35_rec[l]) {
+        const float *cw = (const float *)weight_host(&w_ssm_conv[l]);
+        const float *dt = (const float *)weight_host(&w_ssm_dt[l]);
+        const float *a = (const float *)weight_host(&w_ssm_a[l]);
+        double *qkv = malloc((size_t)C * 8), *cv = malloc((size_t)C * 8);
+        double *z = malloc((size_t)VD * 8), *o = malloc((size_t)VD * 8);
+        double *al = malloc((size_t)Hv * 8), *be = malloc((size_t)Hv * 8);
+        double *cst = calloc((size_t)C * (K - 1), 8);
+        double *sst = calloc((size_t)VD * S, 8);
+        for (int t = 0; t < T; t++) {
+            const double *xt = rn + (size_t)t * E_;
+            ref_w_gemv(&w_ssm_qkv[l], xt, qkv, C, E_);
+            ref_w_gemv(&w_ssm_z[l], xt, z, VD, E_);
+            ref_w_gemv(&w_ssm_alpha[l], xt, al, Hv, E_);
+            ref_w_gemv(&w_ssm_beta[l], xt, be, Hv, E_);
+            /* conv over the last K inputs (weight [C][K]), then shift the
+             * new input into the window */
+            for (int c = 0; c < C; c++) {
+                double *st = cst + (size_t)c * (K - 1);
+                double s = qkv[c] * cw[c * K + K - 1];
+                for (int k = 0; k < K - 1; k++)
+                    s += st[k] * cw[c * K + k];
+                for (int k = 0; k + 1 < K - 1; k++)
+                    st[k] = st[k + 1];
+                st[K - 2] = qkv[c];
+                cv[c] = s / (1.0 + exp(-s));
+            }
+            /* l2-normalize each key-head row of q and of k */
+            for (int hh = 0; hh < 2 * Hk; hh++) {
+                double *v = cv + (size_t)hh * S, ss = 0;
+                for (int i = 0; i < S; i++)
+                    ss += v[i] * v[i];
+                double inv = 1.0 / sqrt(ss + eps);
+                for (int i = 0; i < S; i++)
+                    v[i] *= inv;
+            }
+            /* gated delta rule; value head h reads key head h % Hk */
+            for (int h = 0; h < Hv; h++) {
+                const double *qh = cv + (size_t)(h % Hk) * S;
+                const double *kh = cv + (size_t)(Hk + h % Hk) * S;
+                const double *vh = cv + (size_t)(2 * Hk + h) * S;
+                double x = al[h] + dt[h];
+                double g = (x > 20.0 ? x : log(1.0 + exp(x))) * a[h];
+                double decay = exp(g), b = 1.0 / (1.0 + exp(-be[h]));
+                double *Sm = sst + (size_t)h * S * S;   /* [j*S+i] = S[i][j] */
+                for (int j = 0; j < S; j++) {
+                    double *col = Sm + (size_t)j * S, sk = 0;
+                    for (int i = 0; i < S; i++) {
+                        col[i] *= decay;
+                        sk += col[i] * kh[i];
+                    }
+                    double d = b * (vh[j] - sk), acc = 0;
+                    for (int i = 0; i < S; i++) {
+                        col[i] += kh[i] * d;
+                        acc += col[i] * qh[i];
+                    }
+                    o[h * S + j] = acc / sqrt((double)S);
+                }
+            }
+            ref_rms(o, &w_ssm_norm[l], o, Hv, S);
+            for (int i = 0; i < VD; i++)
+                o[i] *= z[i] / (1.0 + exp(-z[i]));
+            ref_w_gemv(&w_ssm_out[l], o, ry, E_, VD);
+            for (int j = 0; j < E_; j++)
+                rx[(size_t)t * E_ + j] += ry[j];
+        }
+        free(qkv); free(cv); free(z); free(o); free(al); free(be);
+        free(cst); free(sst);
+    } else {
+        double *qg = malloc((size_t)2 * QD * 8), *q = malloc((size_t)QD * 8);
+        double *ra = malloc((size_t)QD * 8);
+        double *rK = malloc((size_t)T * KD * 8), *rV = malloc((size_t)T * KD * 8);
+        for (int t = 0; t < T; t++) {
+            const double *xt = rn + (size_t)t * E_;
+            double *kt = rK + (size_t)t * KD, *vt = rV + (size_t)t * KD;
+            ref_w_gemv(&w_q[l], xt, qg, 2 * QD, E_);
+            ref_w_gemv(&w_k[l], xt, kt, KD, E_);
+            ref_w_gemv(&w_v[l], xt, vt, KD, E_);
+            for (int h = 0; h < nh; h++)
+                memcpy(q + (size_t)h * hd, qg + (size_t)h * 2 * hd,
+                       (size_t)hd * 8);
+            ref_rms(q, &w_q_norm[l], q, nh, hd);
+            ref_rms(kt, &w_k_norm[l], kt, nkv, hd);
+            ref_rope_part(q, nh, nh, t);
+            ref_rope_part(kt, nkv, nkv, t);
+            ref_gqa(q, rK, rV, ra, t + 1);
+            for (int h = 0; h < nh; h++)
+                for (int d = 0; d < hd; d++) {
+                    double gt = qg[(size_t)h * 2 * hd + hd + d];
+                    ra[h * hd + d] /= 1.0 + exp(-gt);
+                }
+            ref_w_gemv(&w_o[l], ra, ry, E_, QD);
+            for (int j = 0; j < E_; j++)
+                rx[(size_t)t * E_ + j] += ry[j];
+        }
+        free(qg); free(q); free(ra); free(rK); free(rV);
+    }
+    ref_rms(rx, &w_ffn_norm[l], rn, T, E_);
+    for (int t = 0; t < T; t++) {
+        ref_w_gemv(&w_gate[l], rn + (size_t)t * E_, rg, FF, E_);
+        ref_w_gemv(&w_up[l], rn + (size_t)t * E_, rh, FF, E_);
+        for (int j = 0; j < FF; j++)
+            rg[j] = rg[j] / (1.0 + exp(-rg[j])) * rh[j];
+        ref_w_gemv(&w_down[l], rg, ry, E_, FF);
+        for (int j = 0; j < E_; j++)
+            rx[(size_t)t * E_ + j] += ry[j];
+    }
+    free(rn); free(ry); free(rg); free(rh);
+}
+
+/* the trunk over T tokens; logits (last position) and/or hout (the final
+ * hidden rows of all T positions, after output_norm) */
+static void ref_forward35(const int *toks, int T, double *logits, double *hout)
+{
+    int E_ = cfg->n_embd;
+    double *rx = malloc((size_t)T * E_ * 8), *rn = malloc((size_t)T * E_ * 8);
+    for (int t = 0; t < T; t++)
+        ref_emb_row(toks[t], rx + (size_t)t * E_);
+    for (int l = 0; l < cfg->n_layers; l++)
+        ref35_layer(l, rx, T);
+    ref_rms(rx, &w_out_norm, rn, T, E_);
+    if (hout)
+        memcpy(hout, rn, (size_t)T * E_ * 8);
+    if (logits) {
+        weight *head = w_output.ti ? &w_output : &w_emb;
+        ref_w_gemv(head, rn + (size_t)(T - 1) * E_, logits, cfg->n_vocab, E_);
+    }
+    free(rx); free(rn);
+}
+
+/* the MTP block's logits at position T-1: token T-1 with the trunk hidden
+ * row of T-2 (zeros at position 0), its attention over positions 0..T-1 */
+static void ref_mtp35(const int *toks, int T, double *logits)
+{
+    int E_ = cfg->n_embd;
+    double *h = malloc((size_t)T * E_ * 8), *rx = malloc((size_t)T * E_ * 8);
+    double *e = malloc((size_t)E_ * 8), *cat = malloc((size_t)2 * E_ * 8);
+    ref_forward35(toks, T, NULL, h);
+    for (int t = 0; t < T; t++) {
+        ref_emb_row(toks[t], e);
+        ref_rms(e, &w_enorm, cat, 1, E_);
+        if (t > 0)
+            ref_rms(h + (size_t)(t - 1) * E_, &w_hnorm, cat + E_, 1, E_);
+        else
+            memset(cat + E_, 0, (size_t)E_ * 8);
+        ref_w_gemv(&w_eh_proj, cat, rx + (size_t)t * E_, E_, 2 * E_);
+    }
+    ref35_layer(cfg->n_layers, rx, T);
+    ref_rms(rx + (size_t)(T - 1) * E_, w_shnorm.ti ? &w_shnorm : &w_out_norm,
+            e, 1, E_);
+    weight *head = w_mtp_head.ti ? &w_mtp_head :
+                   w_output.ti ? &w_output : &w_emb;
+    ref_w_gemv(head, e, logits, cfg->n_vocab, E_);
+    free(h); free(rx); free(e); free(cat);
+}
+
 static void ref_forward(const int *toks, int T, double *logits)
 {
     if (is_g4()) {
         ref_forward4(toks, T, logits);
+        return;
+    }
+    if (is_q35()) {
+        ref_forward35(toks, T, logits, NULL);
         return;
     }
     int E_ = cfg->n_embd, FF = cfg->n_ff;
@@ -2528,7 +3471,9 @@ static void ref_forward(const int *toks, int T, double *logits)
 
 static int kv_alloc(int with_batch, int T)
 {
-    size_t kvn = (size_t)cfg->n_layers * kv_layer_stride();
+    /* qwen35: KV slots for the full attention layers (and MTP block) only */
+    size_t kvn = (size_t)(is_q35() ? q35_n_attn + q35_mtp : cfg->n_layers) *
+                 kv_layer_stride();
     dK = allocf(kvn);
     dV = allocf(kvn);
     CHECK(kuMemsetD32(dK, 0, kvn));
@@ -2603,6 +3548,48 @@ static int kv_alloc(int with_batch, int T)
         d_ple_scale = upload_const(sqrtf((float)g4_ple / 2.0f), 8 * LP);
         d_ones4 = upload_const(1.0f, cfg->n_head_kv * cfg->head_dim);
     }
+    if (is_q35()) {
+        /* q35_forward runs on the batch scratch: it needs T-row buffers */
+        if (!with_batch)
+            return 0;
+        int C = (2 * q35_hk + q35_hv) * q35_S, VD = q35_hv * q35_S;
+        q35_conv = allocf((size_t)q35_n_rec * q35_conv_floats() + 1);
+        q35_ssm = allocf((size_t)q35_n_rec * q35_ssm_floats() + 1);
+        bc35 = allocf((size_t)T * C);
+        bz35 = allocf((size_t)T * VD);
+        bal35 = allocf((size_t)T * q35_hv);
+        bbe35 = allocf((size_t)T * q35_hv);
+        bo35 = allocf((size_t)T * VD);
+        bqg35 = allocf((size_t)T * QD);
+        q35_conv_snap = allocf((size_t)q35_n_rec * (Q35_VERIFY_T - 1) *
+                               q35_conv_floats() + 1);
+        q35_ssm_snap = allocf((size_t)q35_n_rec * (Q35_VERIFY_T - 1) *
+                              q35_ssm_floats() + 1);
+        q35_last_T = 0;
+        if (q35_mtp) {
+            q35_hrows = allocf((size_t)T * E_);
+            q35_hprev = allocf((size_t)E_);
+            q35_hin = allocf((size_t)T * E_);
+            q35_cat = allocf((size_t)T * 2 * E_);
+            CHECK(kuMemsetD32(q35_hprev, 0, (size_t)E_));
+        }
+        /* prompt-reuse checkpoints: LLM_CKPT of them (0 keeps only the
+         * live state) */
+        const char *cn = getenv("LLM_CKPT");
+        q35_n_ck = cn ? atoi(cn) : 4;
+        if (q35_n_ck < 0)
+            q35_n_ck = 0;
+        if (q35_n_ck > Q35_CKPT_MAX)
+            q35_n_ck = Q35_CKPT_MAX;
+        for (int i = 0; i < q35_n_ck; i++) {
+            q35_ck[i].pos = 0;
+            q35_ck[i].conv = allocf((size_t)q35_n_rec * q35_conv_floats() + 1);
+            q35_ck[i].ssm = allocf((size_t)q35_n_rec * q35_ssm_floats() + 1);
+            q35_ck[i].h = q35_mtp ? allocf((size_t)E_) : 0;
+        }
+        q35_live = -1;
+        q35_mtp_cov = 0;
+    }
     return 1;
 }
 
@@ -2623,6 +3610,29 @@ static void dev_free(int with_batch)
     if (d_ple_src) {
         CHECK(kuMemFree(d_ple_src));
         d_ple_src = 0;
+    }
+    if (is_q35()) {
+        CUdeviceptr qs[] = { q35_conv, q35_ssm, bc35, bz35, bal35, bbe35,
+                             bo35, bqg35, q35_conv_snap, q35_ssm_snap };
+        for (size_t i = 0; i < sizeof(qs) / sizeof(qs[0]); i++)
+            CHECK(kuMemFree(qs[i]));
+        q35_conv = q35_ssm = bc35 = bz35 = bal35 = bbe35 = bo35 = bqg35 = 0;
+        q35_conv_snap = q35_ssm_snap = 0;
+        if (q35_mtp) {
+            CUdeviceptr ms[] = { q35_hrows, q35_hprev, q35_hin, q35_cat };
+            for (size_t i = 0; i < sizeof(ms) / sizeof(ms[0]); i++)
+                CHECK(kuMemFree(ms[i]));
+            q35_hrows = q35_hprev = q35_hin = q35_cat = 0;
+        }
+        for (int i = 0; i < q35_n_ck; i++) {
+            CHECK(kuMemFree(q35_ck[i].conv));
+            CHECK(kuMemFree(q35_ck[i].ssm));
+            if (q35_ck[i].h)
+                CHECK(kuMemFree(q35_ck[i].h));
+        }
+        memset(q35_ck, 0, sizeof(q35_ck));
+        q35_n_ck = 0;
+        q35_live = -1;
     }
     if (with_batch) {
         CUdeviceptr bs[] = { bx, bxn, bq, bqkv, bao, bx2, bxn2, bg, bu,
@@ -2683,6 +3693,20 @@ static int kuda_setup(const char *cubin_path)
     CHECK(kuModuleGetFunction(&f_gqa, mod, "attention_decode_gqa"));
     if (E.attn_softcap > 0)
         CHECK(kuModuleGetFunction(&f_gqa_sc, mod, "attention_decode_gqa_sc"));
+    if (is_q35()) {
+        static const struct { CUfunction *f; const char *name; } q35k[] = {
+            { &f_ssm_conv, "ssm_conv_silu" }, { &f_gdn, "gdn_step" },
+            { &f_rope_part, "rope_neox_part" },
+            { &f_sigmoid_mul, "sigmoid_mul" },
+        };
+        for (unsigned i = 0; i < sizeof(q35k) / sizeof(q35k[0]); i++)
+            if (kuModuleGetFunction(q35k[i].f, mod, q35k[i].name) !=
+                KUDA_SUCCESS) {
+                printf("llm: qwen35 needs kernel %s, absent from %s\n",
+                       q35k[i].name, cubin_path);
+                return 0;
+            }
+    }
     static const struct { CUfunction *f; const char *name; } opt[] = {
         { &f_add_rms, "add_rmsnorm" }, { &f_silu_mul, "silu_mul" },
         { &f_rope_qk, "rope_qk" }, { &f_rope_plain, "rope_neox" },
@@ -2760,11 +3784,37 @@ static int argmax(const float *x, int n)
     return best;
 }
 
-static const float *sort_logits;
-static int idx_cmp(const void *a, const void *b)
+static int logit_index_worse(const float *logits, int a, int b)
 {
-    float x = sort_logits[*(const int *)a], y = sort_logits[*(const int *)b];
-    return x > y ? -1 : x < y ? 1 : 0;
+    return logits[a] < logits[b] || (logits[a] == logits[b] && a > b);
+}
+
+static void logit_sift_down(int *idx, int root, int n, const float *logits)
+{
+    while (root < n / 2) {
+        int child = root * 2 + 1;
+        if (child + 1 < n && logit_index_worse(logits, idx[child + 1], idx[child]))
+            child++;
+        if (!logit_index_worse(logits, idx[child], idx[root]))
+            break;
+        int tmp = idx[root];
+        idx[root] = idx[child];
+        idx[child] = tmp;
+        root = child;
+    }
+}
+
+/* Target libc sorting is quadratic; token-ID ties preserve reproducible sampling. */
+static void sort_logit_indices(int *idx, int n, const float *logits)
+{
+    for (int root = n / 2; root > 0; root--)
+        logit_sift_down(idx, root - 1, n, logits);
+    for (int end = n - 1; end > 0; end--) {
+        int tmp = idx[0];
+        idx[0] = idx[end];
+        idx[end] = tmp;
+        logit_sift_down(idx, 0, end, logits);
+    }
 }
 
 static int sample_token(float *logits, int n, const llm_params *p)
@@ -2782,8 +3832,7 @@ static int sample_token(float *logits, int n, const llm_params *p)
         idx = malloc((size_t)n * sizeof(int));
         for (int i = 0; i < n; i++)
             idx[i] = i;
-        sort_logits = logits;
-        qsort(idx, (size_t)n, sizeof(int), idx_cmp);
+        sort_logit_indices(idx, n, logits);
         if (p->top_k > 0 && p->top_k < m)
             m = p->top_k;
         if (p->top_p > 0 && p->top_p < 1.0f) {
@@ -2846,6 +3895,119 @@ static void resolve_eos(void)
     }
 }
 
+/* ---------------- prompt KV reuse ---------------- */
+
+/* A chat or agent client resends the whole conversation every request, so a
+ * prompt usually starts with the previous prompt and its output, whose KV is
+ * still in the cache: prefill resumes after the longest common prefix rather
+ * than at position 0.  Only positions holding the KV that a fresh prefill
+ * would write bit for bit are kept: the prompt prefill's own and those of
+ * single-token decode steps.  A speculative multi-token step rounds
+ * differently and ends the kept prefix, as does Gemma 4's prefill past its
+ * last full three-token chunk.  So a request's output never depends on the
+ * requests before it.  LLM_KV_REUSE=0 turns the reuse off. */
+static int *kv_ids;   /* token whose KV sits at each position */
+static int kv_n;      /* positions [0, kv_n) are kept */
+static int kv_cap;    /* prefill column count that wrote them */
+
+/* how many leading prompt positions keep their KV; prefill starts there */
+static int kv_reuse_len(const int32_t *ids, int n_ids, int cap)
+{
+    const char *s = getenv("LLM_KV_REUSE");
+    if (!kv_ids || (s && atoi(s) == 0))
+        return 0;
+    /* a different column count moves the chunk boundaries the prefix was
+     * written with, so none of it may be kept */
+    if (kv_cap != cap)
+        return 0;
+    /* the last prompt token always runs: its step yields the logits */
+    int lim = kv_n < n_ids - 1 ? kv_n : n_ids - 1;
+    int n = 0;
+    while (n < lim && kv_ids[n] == ids[n])
+        n++;
+    n -= n % cap;   /* resume where a fresh prefill starts a chunk */
+    return n;
+}
+
+/* a low-level hook writes the caches itself: nothing kept is reusable */
+static void caches_taken(void)
+{
+    kv_n = 0;
+    if (is_q35())
+        q35_ckpt_clear();
+}
+
+static void kv_keep(const int *toks, int n, int cap)
+{
+    if (!kv_ids || n <= 0) {
+        kv_n = 0;
+        return;
+    }
+    memcpy(kv_ids, toks, (size_t)n * sizeof(int));
+    kv_n = n;
+    kv_cap = cap;
+}
+
+/* Where a qwen35 prompt resumes, after Tandem's agent checkpoints.  lcp, the
+ * common prefix with the tokens of the previous request (kv_ids), is where
+ * consecutive agent prompts diverge.  The prompt resumes at the live state
+ * (the previous request's last position, when its decode was exact and the
+ * prompt contains everything it ran) or at the latest checkpoint within
+ * lcp, short of the last prompt token; checkpoints past lcp no longer match
+ * any prefix to come and are dropped.  This prefill then checkpoints lcp
+ * (for the next agent step) and the state before its last token (for a
+ * re-sent prompt), each when at least LLM_CKPT_MIN (default 32) tokens past
+ * the one before.  Drafting by MTP also needs the MTP block's KV up to the
+ * resume point.  The states are those a fresh prefill computes, so the
+ * output is the same with or without the reuse. */
+static int q35_resume(const int32_t *ids, int n_ids, int cap)
+{
+    const char *s = getenv("LLM_KV_REUSE"), *cm = getenv("LLM_CKPT_MIN");
+    int on = kv_ids && !(s && atoi(s) == 0);
+    /* A checkpoint holds what a fresh prefill computes only when that prefill
+     * writes every position with the same single-column step; a multi-column
+     * step rounds differently (selftest: pair==incr), so resume nothing. */
+    if (cap != 1 || kv_cap != cap)
+        return 0;
+    int ck_min = cm && atoi(cm) > 0 ? atoi(cm) : 32;
+    int lcp = 0;
+    while (on && lcp < kv_n && lcp < n_ids && kv_ids[lcp] == ids[lcp])
+        lcp++;
+    int lim = lcp < n_ids - 1 ? lcp : n_ids - 1;
+    int need_mtp = q35_mtp && q35_mtp_on;
+    int best = 0;
+    const q35_ckpt *from = NULL;
+    if (on && q35_live > 0 && q35_live <= lim &&
+        (!need_mtp || q35_mtp_cov >= q35_live))
+        best = q35_live;
+    for (int i = 0; i < q35_n_ck; i++) {
+        q35_ckpt *c = &q35_ck[i];
+        if (!c->pos)
+            continue;
+        if (!on || c->pos > lcp) {
+            c->pos = 0;
+            continue;
+        }
+        if (c->pos <= lim && c->pos > best &&
+            (!need_mtp || c->mtp_cov >= c->pos)) {
+            best = c->pos;
+            from = c;
+        }
+    }
+    if (from)
+        q35_ckpt_restore(from);
+    q35_live = -1;
+    q35_ck_div = q35_ck_end = -1;
+    if (on && q35_n_ck > 0) {
+        if (lcp < n_ids - 1 && lcp >= best + ck_min)
+            q35_ck_div = lcp;
+        int base = q35_ck_div > best ? q35_ck_div : best;
+        if (n_ids - 1 >= base + ck_min)
+            q35_ck_end = n_ids - 1;
+    }
+    return best;
+}
+
 static int generate_ids(const int32_t *ids, int n_ids, const llm_params *p,
                         llm_token_cb cb, void *user, llm_stats *st)
 {
@@ -2863,15 +4025,44 @@ static int generate_ids(const int32_t *ids, int n_ids, const llm_params *p,
     if (!logits)
         return -1;
     int pos = 0;
+    /* Prefill column count.  A multi-column step does not round like a
+     * single-column one (selftest: pair==incr), so only positions a fresh
+     * prefill would write with the same chunking may be kept. */
+    const char *pb = getenv("LLM_PB");
+    int cap4 = pb ? atoi(pb) : 8;
+    if (cap4 < 1) cap4 = 1;
+    if (cap4 > 8) cap4 = 8;
+    int cap = 8;
+    /* Unsupported eight-column kernels fall back to rereading each weight. */
+    if (f_q4k_gemvc3 && f_q6k_gemvc3 &&
+        !(f_q4k_gemvc8r && f_q6k_gemvc8r))
+        cap = 3;
+    if (pb) cap = atoi(pb);
+    if (cap < 1) cap = 1;
+    if (cap > 8) cap = 8;
+    int cap_now = is_g4() ? cap4 : cap;
+    /* speculative decode: a drafted next token is verified in the same weight
+     * read as the token being emitted.  Greedy only - sampling needs the
+     * logits.  Without the multi-column kernels the verify step costs as
+     * much as its tokens run singly, so it is off; LLM_SPEC_FORCE=1 runs it
+     * anyway (same output, no speedup: for checks on the host sim). */
+    const char *sf = getenv("LLM_SPEC_FORCE");
+    int spec_force = sf && atoi(sf) != 0;
+    int spec_on = p->draft && gpu_greedy &&
+                  ((f_q4k_gemv2 && f_q6k_gemv2) || spec_force);
+    /* drafting by MTP needs the block's KV over every position the trunk
+     * runs, the prompt included */
+    q35_mtp_on = q35_mtp_user || (spec_on && p->draft == llm_draft_mtp &&
+                                  is_q35() && q35_mtp);
+    int reuse = is_q35() ? q35_resume(ids, n_ids, cap_now)
+                         : kv_reuse_len(ids, n_ids, cap_now);
+    kv_n = 0;   /* the positions past the kept prefix are about to change */
+    st->prompt_cached = reuse;
     double t0 = now_ms();
     if (is_g4()) {
         /* every prompt token except the last rides a multi-token step;
          * only the final token needs the single-column logits path */
-        const char *pb4 = getenv("LLM_PB");
-        int cap4 = pb4 ? atoi(pb4) : 8;
-        if (cap4 < 1) cap4 = 1;
-        if (cap4 > 8) cap4 = 8;
-        int i = 0;
+        int i = reuse;
         while (i + 1 < n_ids) {
             int n = n_ids - 1 - i < cap4 ? n_ids - 1 - i : cap4;
             step4T(ids + i, n, i, NULL, NULL);
@@ -2879,38 +4070,35 @@ static int generate_ids(const int32_t *ids, int n_ids, const llm_params *p,
         }
         step4(ids[i], i, logits);
         pos = n_ids;
-    } else {
-        /* LLM_PB>1 rides every prompt token but the last on a multi-token
-         * step so a whole chunk shares one weight read.  LLM_PB=1 (default)
-         * keeps the single-token loop, whose graph fuses q/k/v and rope. */
-        const char *pb = getenv("LLM_PB");
-        int cap = pb ? atoi(pb) : 8;
-        if (cap < 1) cap = 1;
-        if (cap > 8) cap = 8;
-        if (cap == 1) {
-            for (int i = 0; i < n_ids; i++)
-                step(ids[i], pos++, i + 1 < n_ids ? NULL : logits);
-        } else {
-            int i = 0;
-            while (i + 1 < n_ids) {
-                int n = n_ids - 1 - i < cap ? n_ids - 1 - i : cap;
-                stepT(ids + i, n, pos + i, NULL, NULL, 0);
-                i += n;
-            }
-            step(ids[i], pos + i, logits);
-            pos = n_ids;
+    } else if (cap == 1) {
+        pos = reuse;
+        for (int i = reuse; i < n_ids; i++) {
+            /* qwen35: keep the state of the first i tokens where planned */
+            if (is_q35() && (i == q35_ck_div || i == q35_ck_end))
+                q35_ckpt_save(i);
+            step(ids[i], pos++, i + 1 < n_ids ? NULL : logits);
         }
+    } else {
+        /* prefill position == token index */
+        int i = reuse;
+        while (i + 1 < n_ids) {
+            int n = n_ids - 1 - i < cap ? n_ids - 1 - i : cap;
+            stepT(ids + i, n, i, NULL, NULL, 0);
+            i += n;
+        }
+        step(ids[i], i, logits);
+        pos = n_ids;
     }
     st->prefill_ms = now_ms() - t0;
-    /* speculative decode: a drafted next token is verified in the same weight
-     * read as the token being emitted.  Greedy only - sampling needs the
-     * logits. */
-    int spec_on = p->draft && gpu_greedy && f_q4k_gemv2 && f_q6k_gemv2;
+    /* positions [0, exact) hold the KV a fresh prefill writes */
+    int exact = is_g4() ? (n_ids - 1) / cap4 * cap4
+                        : (cap == 1 ? n_ids : (n_ids - 1) / cap * cap);
     /* LLM_SPEC_K drafts per step: 1 -> two-token verify, 2 -> three-token */
     const char *sk = getenv("LLM_SPEC_K");
     int spec_k = sk ? atoi(sk) : 1;
     if (spec_k < 1) spec_k = 1;
-    if (spec_k > 2 || !f_q4k_gemvc3 || !f_q6k_gemvc3) spec_k = 1;
+    if (spec_k > 2 || (!spec_force && (!f_q4k_gemvc3 || !f_q6k_gemvc3)))
+        spec_k = 1;
     int *hist = malloc((size_t)(n_ids + max_new + 2) * sizeof(int));
     int nh = 0;
     if (hist)
@@ -3044,6 +4232,10 @@ static int generate_ids(const int32_t *ids, int n_ids, const llm_params *p,
                 while (j < m && r[j] == d[j])
                     j++;
                 st->spec_accepted += j;
+                /* qwen35: the delta layers ran all m+1 tokens; take their
+                 * state back to the j+1 that stand */
+                if (is_q35())
+                    q35_keep(j + 1);
                 for (int i = 0; i < j; i++)
                     pend[npend++] = d[i];
                 pend[npend++] = r[j];
@@ -3051,18 +4243,37 @@ static int generate_ids(const int32_t *ids, int n_ids, const llm_params *p,
                  * the next step overwrites them */
                 pos += j + 1;
             } else {
+                /* a single-token step writes what a prefill would (never
+                 * true on Gemma 4, whose exact prefix ends in the prompt) */
+                /* a single-token step writes what a prefill would only when
+                 * the prefill itself is single-column (never true on Gemma 4,
+                 * whose exact prefix ends in the prompt) */
+                if (!is_g4() && cap == 1 && exact == pos)
+                    exact++;
                 step(tok, pos++, logits);
             }
             t_dec += now_ms() - ts;
             st->decode_steps++;
         }
     }
+    /* KV positions [0, pos) belong to hist, except that drafts accepted but
+     * not yet emitted when generation stopped lie past nh */
+    if (hist) {
+        int keep = exact < pos ? exact : pos;
+        kv_keep(hist, keep < nh ? keep : nh, cap_now);
+    }
+    /* qwen35: the state the generation leaves is that of the first pos
+     * tokens, as a fresh prefill computes it only when every step was a
+     * single-token one */
+    if (is_q35())
+        q35_live = hist && exact == pos && pos <= nh ? pos : -1;
     free(hist);
     if (st->finish != LLM_FINISH_ABORT && cb && out_len > sent)
         cb(out + sent, -1, user);
     st->decode_ms = t_dec;
     free(out);
     free(logits);
+    q35_mtp_on = q35_mtp_user;
     if (prof_on)
         prof_report();
     return 0;
@@ -3320,7 +4531,7 @@ llm_engine *llm_load(const char *gguf_path, const char *cubin_path, int ctx)
     }
     E.ad = ad;
     cfg = &E.cfg;
-    if (!cfg_read() || !g4_config() || !weights_bind()) {
+    if (!cfg_read() || !g4_config() || !q35_config() || !weights_bind()) {
         gguf_close(gguf);
         gguf = NULL;
         return NULL;
@@ -3359,6 +4570,9 @@ llm_engine *llm_load(const char *gguf_path, const char *cubin_path, int ctx)
     }
     if (getenv("LLM_MXCHECK"))
         mx_check();
+    kv_ids = malloc((size_t)ctx_max * sizeof(int));   /* NULL: no reuse */
+    kv_n = 0;
+    kv_cap = 0;
     e_loaded = 1;
     return &E;
 }
@@ -3374,7 +4588,7 @@ void llm_free(llm_engine *e)
     CHECK(kuCtxDestroy(ctx_handle));
 #define FREEW(arr) do { \
         if (arr) { \
-            for (int l = 0; l < cfg->n_layers; l++) \
+            for (int l = 0; l < layer_count_all(); l++) \
                 free(arr[l].host); \
             free(arr); \
             arr = NULL; \
@@ -3386,16 +4600,34 @@ void llm_free(llm_engine *e)
     FREEW(w_ffn_norm); FREEW(w_gate); FREEW(w_up); FREEW(w_down);
     FREEW(w_gate_up); FREEW(w_attn_post_norm); FREEW(w_ffn_post_norm);
     FREEW(w_inp_gate); FREEW(w_proj); FREEW(w_ple_post_norm); FREEW(w_layer_scale);
+    FREEW(w_ssm_qkv); FREEW(w_ssm_z); FREEW(w_ssm_conv); FREEW(w_ssm_dt);
+    FREEW(w_ssm_a); FREEW(w_ssm_alpha); FREEW(w_ssm_beta); FREEW(w_ssm_norm);
+    FREEW(w_ssm_out);
 #undef FREEW
+    free(w_qg);   /* aliases of w_q: their host copies are w_q's */
+    w_qg = NULL;
     free(w_emb.host); free(w_out_norm.host);
     free(w_output.host); free(w_rope_freqs.host);
     free(w_ple_emb.host); free(w_ple_proj.host); free(w_ple_norm.host);
     w_emb.host = w_out_norm.host = w_output.host = w_rope_freqs.host = NULL;
     w_ple_emb.host = w_ple_proj.host = w_ple_norm.host = NULL;
+    weight *mtpw[] = { &w_eh_proj, &w_enorm, &w_hnorm, &w_shnorm,
+                       &w_mtp_head, &w_draft_head };
+    for (size_t i = 0; i < sizeof(mtpw) / sizeof(mtpw[0]); i++) {
+        free(mtpw[i]->host);
+        memset(mtpw[i], 0, sizeof(weight));
+    }
+    free(q35_draft_ids);
+    q35_draft_ids = NULL;
+    q35_n_draft = q35_mtp = q35_mtp_on = q35_mtp_user = 0;
     if (E.tok)
         tok_free(E.tok);
     gguf_close(gguf);
     gguf = NULL;
+    free(kv_ids);
+    kv_ids = NULL;
+    kv_n = 0;
+    kv_cap = 0;
     memset(&E, 0, sizeof(E));
     e_loaded = 0;
 }
@@ -3462,6 +4694,7 @@ int llm_step(llm_engine *e, int tok, int pos, float *logits)
     (void)e;
     if (pos < 0 || pos >= ctx_max)
         return -1;
+    caches_taken();   /* the caller now owns the cache contents */
     step(tok, pos, logits);
     return 0;
 }
@@ -3478,6 +4711,7 @@ int llm_pair(llm_engine *e, int tokA, int tokB, int pos0, float *logits2)
     (void)e;
     if (pos0 < 0 || pos0 + 1 >= ctx_max)
         return -1;
+    caches_taken();
     step2(tokA, tokB, pos0, NULL, logits2);
     return 0;
 }
@@ -3489,7 +4723,48 @@ int llm_triple(llm_engine *e, int tokA, int tokB, int tokC, int pos0,
     if (pos0 < 0 || pos0 + 2 >= ctx_max)
         return -1;
     int toks[3] = { tokA, tokB, tokC };
+    caches_taken();
     stepT(toks, 3, pos0, NULL, logits3, 1);
+    return 0;
+}
+
+int llm_keep(llm_engine *e, int n)
+{
+    (void)e;
+    if (!is_q35())
+        return 0;
+    return q35_keep(n);
+}
+
+int llm_has_mtp(const llm_engine *e)
+{
+    (void)e;
+    return e_loaded && is_q35() && q35_mtp ? (q35_n_draft ? 2 : 1) : 0;
+}
+
+int llm_mtp(llm_engine *e, int on)
+{
+    (void)e;
+    if (!e_loaded || !is_q35() || !q35_mtp)
+        return -1;
+    q35_mtp_user = q35_mtp_on = on != 0;
+    return 0;
+}
+
+int llm_mtp_logits(llm_engine *e, int tok, int pos, float *logits)
+{
+    (void)e;
+    if (!e_loaded || !is_q35() || !q35_mtp || !q35_mtp_on ||
+        pos < 0 || pos >= ctx_max)
+        return -1;
+    int E_ = cfg->n_embd;
+    caches_taken();   /* writes the MTP block's KV at pos */
+    q35_mtp_input(pos);
+    q35_mtp_block(&tok, q35_hin, 1, pos);
+    const weight *head = w_mtp_head.ti ? &w_mtp_head :
+                         w_output.ti ? &w_output : &w_emb;
+    w_gemv(head, bxn, bl, cfg->n_vocab, E_);
+    CHECK(kuMemcpyDtoH(logits, bl, (size_t)cfg->n_vocab * 4));
     return 0;
 }
 
@@ -3498,6 +4773,7 @@ int llm_batch(llm_engine *e, const int *toks, int T, float *logits)
     (void)e;
     if (T <= 0 || T > 8)   /* batch scratch sized for 8 positions */
         return -1;
+    caches_taken();
     forward_batch(toks, T, logits);
     return 0;
 }
@@ -3506,5 +4782,14 @@ int llm_ref_forward(llm_engine *e, const int *toks, int T, double *logits)
 {
     (void)e;
     ref_forward(toks, T, logits);
+    return 0;
+}
+
+int llm_ref_mtp(llm_engine *e, const int *toks, int T, double *logits)
+{
+    (void)e;
+    if (!e_loaded || !is_q35() || !q35_mtp || T < 1)
+        return -1;
+    ref_mtp35(toks, T, logits);
     return 0;
 }
