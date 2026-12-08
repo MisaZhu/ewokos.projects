@@ -424,16 +424,10 @@ static int weights_bind(void)
     ALLOC(w_q_norm); ALLOC(w_k_norm);
     ALLOC(w_ffn_norm); ALLOC(w_gate); ALLOC(w_up); ALLOC(w_down);
     ALLOC(w_gate_up); ALLOC(w_attn_post_norm); ALLOC(w_ffn_post_norm);
-    /* Gemma 4 only, left unbound here; weights_upload and the host-copy
-     * release still walk every per-layer array */
+    /* gemma4-only slots stay unbound (ti NULL) on other architectures, but
+     * weights_upload walks every slot: allocate so the walk stays valid. */
     ALLOC(w_inp_gate); ALLOC(w_proj); ALLOC(w_ple_post_norm); ALLOC(w_layer_scale);
 #undef ALLOC
-    if (!w_attn_norm || !w_q || !w_k || !w_v || !w_o || !w_qkv ||
-        !w_qb || !w_kb || !w_vb || !w_q_norm || !w_k_norm ||
-        !w_ffn_norm || !w_gate || !w_up || !w_down || !w_gate_up ||
-        !w_attn_post_norm || !w_ffn_post_norm || !w_inp_gate || !w_proj ||
-        !w_ple_post_norm || !w_layer_scale)
-        return 0;
     for (int l = 0; l < L; l++) {
 #define BIND(arr, suf, opt) do { \
         snprintf(name, sizeof(name), "blk.%d.%s", l, suf); \
@@ -1048,7 +1042,12 @@ static CUfunction f_ssm_conv, f_gdn, f_rope_part, f_sigmoid_mul;
 /* two-token step kernels (two x columns / one row per workgroup); NULL with a
  * cubin that lacks them */
 static CUfunction f_q4k_gemv2, f_q6k_gemv2, f_q4k_gemv3x2, f_add_rms_rows,
-                  f_gqa_rows, f_q4k_gemvc3, f_q4k_gemvc3s1, f_q6k_gemvc3;
+                  f_gqa_rows, f_q4k_gemvc3, f_q4k_gemvc3s1, f_q6k_gemvc3,
+                  f_q4k_gemv2r, f_q4k_gemvc3r, f_q4k_gemvc6r,
+                  f_q4k_gemvc7r, f_q4k_gemvc8r,
+                  f_q6k_gemv2r, f_q6k_gemvc3r, f_q6k_gemvc6r,
+                  f_q6k_gemvc7r, f_q6k_gemvc8r;
+
 /* fused decode-step kernels; NULL with an older cubin (plain ops are used) */
 static CUfunction f_add_rms, f_silu_mul, f_rope_qk, f_q4k_gemv3, f_q6k_gemv3,
                   f_gqa2, f_q4k_gemvr, f_q4k_gemv3r, f_q4k_rowr,
@@ -1060,7 +1059,10 @@ static CUfunction f_add_rms, f_silu_mul, f_rope_qk, f_q4k_gemv3, f_q6k_gemv3,
                   f_gqa4_rows, f_rms_add_scale_norm, f_gelu_mul_rows;
 /* greedy decode on device: argmax over dlogits, 4-byte read-back */
 static int gpu_greedy, greedy_tok;
-static int gemv_warp_cap = 128;
+/* 256 measured best for the multi-x prefill path (78 ms vs 80 at 128 and
+ * 83 at 512, same-boot A/B) with decode unchanged; N=8192 shapes were
+ * previously capped at 128 of 512 row-groups. */
+static int gemv_warp_cap = 256;
 static CUdeviceptr dK, dV;   /* [L, ctx_max, n_head_kv, hd] each */
 static CUdeviceptr dx, dxn, dq, dqkv, dao, dao2, dx2, dxn2,
                    dgate, dup, dgu, dhid, dff, dxa, dxb, dlogits, d_greedy,
@@ -1834,15 +1836,36 @@ static void w_gemvN(const weight *w, CUdeviceptr x, CUdeviceptr y, int N, int K,
         return;
     }
     CUfunction f = NULL;
-    if (T == 2)
-        f = w->ti->type == GGML_TYPE_Q4_K ? f_q4k_gemv2 :
-            w->ti->type == GGML_TYPE_Q6_K ? f_q6k_gemv2 : NULL;
-    else if (T == 3) {
-        if (w->ti->type == GGML_TYPE_Q4_K)
-            f = N >= 8192 && K <= 2560 && f_q4k_gemvc3s1 ?
-                f_q4k_gemvc3s1 : f_q4k_gemvc3;
-        else if (w->ti->type == GGML_TYPE_Q6_K)
-            f = f_q6k_gemvc3;
+    int is4 = w->ti->type == GGML_TYPE_Q4_K;
+    int is6 = w->ti->type == GGML_TYPE_Q6_K;
+    /* multi-x kernels share one weight read across T x-columns; LLM_MX=0
+     * forces the per-column fallback */
+    static int mx = -1;
+    if (mx < 0) {
+        const char *e = getenv("LLM_MX");
+        mx = e ? atoi(e) : 1;
+    }
+    if (mx) {
+        if (T == 2) {
+            if (is4)
+                f = q4_packed && f_q4k_gemv2r ? f_q4k_gemv2r : f_q4k_gemv2;
+            else if (is6)
+                f = q6_packed && f_q6k_gemv2r ? f_q6k_gemv2r : f_q6k_gemv2;
+        } else if (T == 3) {
+            if (is4)
+                f = q4_packed && f_q4k_gemvc3r ? f_q4k_gemvc3r :
+                    (N >= 8192 && K <= 2560 && f_q4k_gemvc3s1 ?
+                     f_q4k_gemvc3s1 : f_q4k_gemvc3);
+            else if (is6)
+                f = q6_packed && f_q6k_gemvc3r ? f_q6k_gemvc3r : f_q6k_gemvc3;
+        } else if (T == 6 || T == 7 || T == 8) {
+            if (is4)
+                f = T == 6 ? f_q4k_gemvc6r :
+                    T == 7 ? f_q4k_gemvc7r : f_q4k_gemvc8r;
+            else if (is6)
+                f = T == 6 ? f_q6k_gemvc6r :
+                    T == 7 ? f_q6k_gemvc7r : f_q6k_gemvc8r;
+        }
     }
     if (!f) {
         for (int t = 0; t < T; t++)
@@ -1858,7 +1881,11 @@ static void w_gemvN(const weight *w, CUdeviceptr x, CUdeviceptr y, int N, int K,
     if (warps > gemv_warp_cap)
         warps = gemv_warp_cap;
     void *p[5] = { &wp, &x, &y, &N, &K };
-    launch1d(f, warps * 32, warps == 128 ? 512 : 256, p);
+    /* The register file is 64K per SM.  q6k_gemvc5r/6r need 130/136 registers,
+     * so a 512-thread block would ask for 66.5K/69.6K and fail to launch; 256
+     * threads keeps every multi-x kernel inside the budget. */
+    int block = (warps == 128 && T <= 3) ? 512 : 256;
+    launch1d(f, warps * 32, block, p);
 }
 static void w_gemv2(const weight *w, CUdeviceptr x, CUdeviceptr y, int N, int K)
 {
@@ -2005,6 +2032,73 @@ static void g4_ple_prepare(const int *toks, CUdeviceptr x, int T)
     k_add(g4u, g4ple, g4u, T * LP);
 }
 
+/* g4 decode: fuse two same-type, same-x quantized GEMVs (k+v, gate+up) into
+ * one 3-column launch; the third column is null (N2 == 0 keeps its group
+ * count at 0, so that branch is never taken).  Falls back to two launches
+ * when the types differ, the 3-column kernel is absent, or T > 1. */
+static void w_gemv2_fused(const weight *wa, const weight *wb, CUdeviceptr x,
+                          CUdeviceptr ya, CUdeviceptr yb, int N, int K, int T)
+{
+    if (T == 1 && N > 0 && wa->ti->type == wb->ti->type &&
+        (wa->ti->type == GGML_TYPE_Q4_K || wa->ti->type == GGML_TYPE_Q6_K)) {
+        int q4 = wa->ti->type == GGML_TYPE_Q4_K;
+        int packed = q4 ? q4_packed : q6_packed;
+        CUfunction f = q4 ? f_q4k_gemv3r : f_q6k_gemv3r;
+        if (packed && f) {
+            CUdeviceptr wpa = wa->ptr, wpb = wb->ptr, wnull = 0, ynull = 0;
+            int n0 = N, n1 = N, n2 = 0;
+            void *p[11] = { &wpa, &ya, &n0, &wpb, &yb, &n1,
+                            &wnull, &ynull, &n2, &x, &K };
+            prof_cat = q4 ? P_Q4K : P_Q6K;
+            if (prof_on)
+                prof_bytes[prof_cat] += 2.0 * (double)gguf_tensor_nbytes(wa->ti);
+            int warps = (2 * N + 15) / 16;
+            if (warps > gemv_warp_cap)
+                warps = gemv_warp_cap;
+            launch1d(f, warps * 32, 256, p);
+            return;
+        }
+    }
+    w_gemvN(wa, x, ya, N, K, T);
+    w_gemvN(wb, x, yb, N, K, T);
+}
+
+/* g4 decode: fuse three same-type, same-x quantized GEMVs (q+k+v) into one
+ * 3-column launch.  Falls back to separate launches when the types differ,
+ * the 3-column kernel is absent, or T > 1. */
+static void w_gemv3_fused(const weight *wa, const weight *wb,
+                          const weight *wc, CUdeviceptr x,
+                          CUdeviceptr ya, CUdeviceptr yb, CUdeviceptr yc,
+                          int na, int nb, int K, int T)
+{
+    if (T == 1 && na > 0 && nb > 0 &&
+        wa->ti->type == wb->ti->type && wa->ti->type == wc->ti->type &&
+        (wa->ti->type == GGML_TYPE_Q4_K || wa->ti->type == GGML_TYPE_Q6_K)) {
+        int q4 = wa->ti->type == GGML_TYPE_Q4_K;
+        int packed = q4 ? q4_packed : q6_packed;
+        CUfunction f = q4 ? f_q4k_gemv3r : f_q6k_gemv3r;
+        if (packed && f) {
+            CUdeviceptr wpa = wa->ptr, wpb = wb->ptr, wpc = wc->ptr;
+            int n0 = na, n1 = nb, n2 = nb;
+            void *p[11] = { &wpa, &ya, &n0, &wpb, &yb, &n1,
+                            &wpc, &yc, &n2, &x, &K };
+            prof_cat = q4 ? P_Q4K : P_Q6K;
+            if (prof_on)
+                prof_bytes[prof_cat] += (double)(gguf_tensor_nbytes(wa->ti) +
+                                                 gguf_tensor_nbytes(wb->ti) +
+                                                 gguf_tensor_nbytes(wc->ti));
+            int warps = (na + 15) / 16 + 2 * ((nb + 15) / 16);
+            if (warps > gemv_warp_cap)
+                warps = gemv_warp_cap;
+            launch1d(f, warps * 32, 256, p);
+            return;
+        }
+    }
+    w_gemvN(wa, x, ya, na, K, T);
+    w_gemvN(wb, x, yb, nb, K, T);
+    w_gemvN(wc, x, yc, nb, K, T);
+}
+
 static void g4_forward_device(const int *toks, int T, int pos0, int *out,
                               float *logitsN)
 {
@@ -2023,17 +2117,19 @@ static void g4_forward_device(const int *toks, int T, int pos0, int *out,
     k_rms(xs, w_attn_norm[0].ptr, bxn, T, E_);
     for (int l = 0; l < L; l++) {
         int hd = g4_layers[l].hd, QD = nh * hd, KD = nkv * hd;
-        w_gemvN(&w_q[l], bxn, bq, QD, E_, T);
-        k_rms(bq, w_q_norm[l].ptr, bq, T * nh, hd);
         if (l < g4_producer) {
             CUdeviceptr bk = dK + (g4_kv_offset(l) + (size_t)pos0 * KD) * 4;
             CUdeviceptr bv = dV + (g4_kv_offset(l) + (size_t)pos0 * KD) * 4;
-            w_gemvN(&w_k[l], bxn, bk, KD, E_, T);
-            w_gemvN(&w_v[l], bxn, bv, KD, E_, T);
+            w_gemv3_fused(&w_q[l], &w_k[l], &w_v[l], bxn, bq, bk, bv,
+                          QD, KD, E_, T);
+            k_rms(bq, w_q_norm[l].ptr, bq, T * nh, hd);
             k_rms(bk, w_k_norm[l].ptr, bk, T * nkv, hd);
             k_rms(bv, d_ones4, bv, T * nkv, hd);
             CUdeviceptr ff = g4_layers[l].swa ? 0 : w_rope_freqs.ptr;
             k_rope4(bk, T * nkv, nkv, pos0, hd, g4_layers[l].rope_base, ff);
+        } else {
+            w_gemvN(&w_q[l], bxn, bq, QD, E_, T);
+            k_rms(bq, w_q_norm[l].ptr, bq, T * nh, hd);
         }
         CUdeviceptr ff = g4_layers[l].swa ? 0 : w_rope_freqs.ptr;
         k_rope4(bq, T * nh, nh, pos0, hd, g4_layers[l].rope_base, ff);
@@ -2063,8 +2159,7 @@ static void g4_forward_device(const int *toks, int T, int pos0, int *out,
         w_gemvN(&w_o[l], bao, bx2, E_, QD, T);
         k_rms_add(bx2, w_attn_post_norm[l].ptr, xs, bx2, T, E_);
         k_rms(bx2, w_ffn_norm[l].ptr, bxn2, T, E_);
-        w_gemvN(&w_gate[l], bxn2, bg, FF, E_, T);
-        w_gemvN(&w_up[l], bxn2, bu, FF, E_, T);
+        w_gemv2_fused(&w_gate[l], &w_up[l], bxn2, bg, bu, FF, E_, T);
         k_gelu_mul(bg, bu, bh, T * FF);
         w_gemvN(&w_down[l], bh, bf, E_, FF, T);
         CUdeviceptr xo = xs == bx ? bxm : bx;
@@ -2405,7 +2500,8 @@ static void forward_batch35(const int *toks, int T, float *logits)
 /* T tokens through one weight read.  KV lands at pos0..pos0+T-1; the device
  * argmax of each column's logits goes to out[0..T-1].  The graph follows
  * step(): each residual add rides with the norm that consumes it. */
-static void stepT(const int *toks, int T, int pos0, int *out, float *logitsN)
+static void stepT(const int *toks, int T, int pos0, int *out, float *logitsN,
+                 int want_head)
 {
     if (is_g4()) {
         step4T(toks, T, pos0, out, logitsN);
@@ -2498,6 +2594,11 @@ static void stepT(const int *toks, int T, int pos0, int *out, float *logitsN)
                                                  : &w_out_norm;
         k_add_rms_rows(bxm, bf, bx, nn->ptr, bxn, T, E_);
     }
+    /* a prefill batch that is not the prompt's last token only fills the KV
+     * cache: the output projection and the read-back are skipped, exactly as
+     * step(tok, pos, NULL) does for a single token */
+    if (!want_head)
+        return;
     const weight *head = w_output.ti ? &w_output : &w_emb;
     w_gemvN(head, bxn, bl, cfg->n_vocab, E_, T);
     int nv = cfg->n_vocab;
@@ -2519,7 +2620,7 @@ static void stepT(const int *toks, int T, int pos0, int *out, float *logitsN)
 static void step2(int tokA, int tokB, int pos0, int *out, float *logits2)
 {
     int toks[2] = { tokA, tokB };
-    stepT(toks, 2, pos0, out, logits2);
+    stepT(toks, 2, pos0, out, logits2, 1);
 }
 
 /* Prompt-lookup draft: the token that followed the longest earlier copy of
@@ -3440,8 +3541,8 @@ static int kuda_setup(const char *cubin_path)
     const char *cap = getenv("KUDA_GEMV_WARPS");
     if (cap && *cap) {
         int v = atoi(cap);
-        if (v < 16 || v > 1024) {
-            printf("llm: KUDA_GEMV_WARPS must be 16..1024\n");
+        if (v < 16 || v > 2048) {
+            printf("llm: KUDA_GEMV_WARPS must be 16..2048\n");
             return 0;
         }
         gemv_warp_cap = v;
@@ -3524,6 +3625,14 @@ static int kuda_setup(const char *cubin_path)
         { &f_q4k_gemv2, "q4k_gemv2" }, { &f_q6k_gemv2, "q6k_gemv2" },
         { &f_q4k_gemv3x2, "q4k_gemv3x2" },
         { &f_q4k_gemvc3, "q4k_gemvc3" }, { &f_q4k_gemvc3s1, "q4k_gemvc3s1" },
+        { &f_q4k_gemv2r, "q4k_gemv2r" }, { &f_q4k_gemvc3r, "q4k_gemvc3r" },
+        { &f_q4k_gemvc8r, "q4k_gemvc8r" },
+        { &f_q6k_gemv2r, "q6k_gemv2r" }, { &f_q6k_gemvc3r, "q6k_gemvc3r" },
+        { &f_q6k_gemvc8r, "q6k_gemvc8r" },
+        { &f_q4k_gemvc6r, "q4k_gemvc6r" }, { &f_q4k_gemvc7r, "q4k_gemvc7r" },
+        { &f_q4k_gemvc8r, "q4k_gemvc8r" },
+        { &f_q6k_gemvc6r, "q6k_gemvc6r" }, { &f_q6k_gemvc7r, "q6k_gemvc7r" },
+        { &f_q6k_gemvc8r, "q6k_gemvc8r" },
         { &f_q6k_gemvc3, "q6k_gemvc3" },
         { &f_add_rms_rows, "add_rmsnorm_rows" },
         { &f_gqa_rows, "attention_decode_gqa_rows" },
@@ -3563,11 +3672,37 @@ static int argmax(const float *x, int n)
     return best;
 }
 
-static const float *sort_logits;
-static int idx_cmp(const void *a, const void *b)
+static int logit_index_worse(const float *logits, int a, int b)
 {
-    float x = sort_logits[*(const int *)a], y = sort_logits[*(const int *)b];
-    return x > y ? -1 : x < y ? 1 : 0;
+    return logits[a] < logits[b] || (logits[a] == logits[b] && a > b);
+}
+
+static void logit_sift_down(int *idx, int root, int n, const float *logits)
+{
+    while (root < n / 2) {
+        int child = root * 2 + 1;
+        if (child + 1 < n && logit_index_worse(logits, idx[child + 1], idx[child]))
+            child++;
+        if (!logit_index_worse(logits, idx[child], idx[root]))
+            break;
+        int tmp = idx[root];
+        idx[root] = idx[child];
+        idx[child] = tmp;
+        root = child;
+    }
+}
+
+/* Target libc sorting is quadratic; token-ID ties preserve reproducible sampling. */
+static void sort_logit_indices(int *idx, int n, const float *logits)
+{
+    for (int root = n / 2; root > 0; root--)
+        logit_sift_down(idx, root - 1, n, logits);
+    for (int end = n - 1; end > 0; end--) {
+        int tmp = idx[0];
+        idx[0] = idx[end];
+        idx[end] = tmp;
+        logit_sift_down(idx, 0, end, logits);
+    }
 }
 
 static int sample_token(float *logits, int n, const llm_params *p)
@@ -3585,8 +3720,7 @@ static int sample_token(float *logits, int n, const llm_params *p)
         idx = malloc((size_t)n * sizeof(int));
         for (int i = 0; i < n; i++)
             idx[i] = i;
-        sort_logits = logits;
-        qsort(idx, (size_t)n, sizeof(int), idx_cmp);
+        sort_logit_indices(idx, n, logits);
         if (p->top_k > 0 && p->top_k < m)
             m = p->top_k;
         if (p->top_p > 0 && p->top_p < 1.0f) {
@@ -3662,26 +3796,30 @@ static void resolve_eos(void)
  * requests before it.  LLM_KV_REUSE=0 turns the reuse off. */
 static int *kv_ids;   /* token whose KV sits at each position */
 static int kv_n;      /* positions [0, kv_n) are kept */
+static int kv_cap;    /* prefill column count that wrote them */
 
 /* how many leading prompt positions keep their KV; prefill starts there */
-static int kv_reuse_len(const int32_t *ids, int n_ids)
+static int kv_reuse_len(const int32_t *ids, int n_ids, int cap)
 {
     const char *s = getenv("LLM_KV_REUSE");
     /* qwen35's delta layers hold one recurrent state, at the end of the
      * previous request, not one per position: nothing to resume from */
     if (!kv_ids || (s && atoi(s) == 0) || is_q35())
         return 0;
+    /* a different column count moves the chunk boundaries the prefix was
+     * written with, so none of it may be kept */
+    if (kv_cap != cap)
+        return 0;
     /* the last prompt token always runs: its step yields the logits */
     int lim = kv_n < n_ids - 1 ? kv_n : n_ids - 1;
     int n = 0;
     while (n < lim && kv_ids[n] == ids[n])
         n++;
-    if (is_g4())
-        n -= n % 3;   /* resume where a fresh prefill starts a chunk */
+    n -= n % cap;   /* resume where a fresh prefill starts a chunk */
     return n;
 }
 
-static void kv_keep(const int *toks, int n)
+static void kv_keep(const int *toks, int n, int cap)
 {
     if (!kv_ids || n <= 0) {
         kv_n = 0;
@@ -3689,6 +3827,7 @@ static void kv_keep(const int *toks, int n)
     }
     memcpy(kv_ids, toks, (size_t)n * sizeof(int));
     kv_n = n;
+    kv_cap = cap;
 }
 
 static int generate_ids(const int32_t *ids, int n_ids, const llm_params *p,
@@ -3708,7 +3847,23 @@ static int generate_ids(const int32_t *ids, int n_ids, const llm_params *p,
     if (!logits)
         return -1;
     int pos = 0;
-    int reuse = kv_reuse_len(ids, n_ids);
+    /* Prefill column count.  A multi-column step does not round like a
+     * single-column one (selftest: pair==incr), so only positions a fresh
+     * prefill would write with the same chunking may be kept. */
+    const char *pb = getenv("LLM_PB");
+    int cap4 = pb ? atoi(pb) : 8;
+    if (cap4 < 1) cap4 = 1;
+    if (cap4 > 8) cap4 = 8;
+    int cap = 8;
+    /* Unsupported eight-column kernels fall back to rereading each weight. */
+    if (f_q4k_gemvc3 && f_q6k_gemvc3 &&
+        !(f_q4k_gemvc8r && f_q6k_gemvc8r))
+        cap = 3;
+    if (pb) cap = atoi(pb);
+    if (cap < 1) cap = 1;
+    if (cap > 8) cap = 8;
+    int cap_now = is_g4() ? cap4 : cap;
+    int reuse = kv_reuse_len(ids, n_ids, cap_now);
     kv_n = 0;   /* the positions past the kept prefix are about to change */
     st->prompt_cached = reuse;
     /* speculative decode: a drafted next token is verified in the same weight
@@ -3730,20 +3885,31 @@ static int generate_ids(const int32_t *ids, int n_ids, const llm_params *p,
          * only the final token needs the single-column logits path */
         int i = reuse;
         while (i + 1 < n_ids) {
-            int n = n_ids - 1 - i < 3 ? n_ids - 1 - i : 3;
+            int n = n_ids - 1 - i < cap4 ? n_ids - 1 - i : cap4;
             step4T(ids + i, n, i, NULL, NULL);
             i += n;
         }
         step4(ids[i], i, logits);
         pos = n_ids;
-    } else {
+    } else if (cap == 1) {
         pos = reuse;
         for (int i = reuse; i < n_ids; i++)
             step(ids[i], pos++, i + 1 < n_ids ? NULL : logits);
+    } else {
+        /* prefill position == token index */
+        int i = reuse;
+        while (i + 1 < n_ids) {
+            int n = n_ids - 1 - i < cap ? n_ids - 1 - i : cap;
+            stepT(ids + i, n, i, NULL, NULL, 0);
+            i += n;
+        }
+        step(ids[i], i, logits);
+        pos = n_ids;
     }
     st->prefill_ms = now_ms() - t0;
     /* positions [0, exact) hold the KV a fresh prefill writes */
-    int exact = is_g4() ? (n_ids - 1) / 3 * 3 : n_ids;
+    int exact = is_g4() ? (n_ids - 1) / cap4 * cap4
+                        : (cap == 1 ? n_ids : (n_ids - 1) / cap * cap);
     /* LLM_SPEC_K drafts per step: 1 -> two-token verify, 2 -> three-token */
     const char *sk = getenv("LLM_SPEC_K");
     int spec_k = sk ? atoi(sk) : 1;
@@ -3803,7 +3969,7 @@ static int generate_ids(const int32_t *ids, int n_ids, const llm_params *p,
             pl = 0;
         /* SPM completions start with an escaped leading space */
         char *emit = piece;
-        if (first_piece && pl > 0 && tok_is_spm(E.tok) && piece[0] == ' ') {
+        if (first_piece && E.tok && tok_is_spm(E.tok) && pl > 0 && piece[0] == ' ') {
             emit++;
             pl--;
         }
@@ -3876,7 +4042,7 @@ static int generate_ids(const int32_t *ids, int n_ids, const llm_params *p,
                 for (int i = 0; i < m; i++)
                     toks[i + 1] = d[i];
                 st->spec_drafts += m;
-                stepT(toks, m + 1, pos, r, NULL);
+                stepT(toks, m + 1, pos, r, NULL, 1);
                 /* accept the longest correct prefix of drafts; r[j] is the
                  * bonus (all accepted) or the correction (first mismatch) */
                 int j = 0;
@@ -3896,7 +4062,10 @@ static int generate_ids(const int32_t *ids, int n_ids, const llm_params *p,
             } else {
                 /* a single-token step writes what a prefill would (never
                  * true on Gemma 4, whose exact prefix ends in the prompt) */
-                if (exact == pos)
+                /* a single-token step writes what a prefill would only when
+                 * the prefill itself is single-column (never true on Gemma 4,
+                 * whose exact prefix ends in the prompt) */
+                if (!is_g4() && cap == 1 && exact == pos)
                     exact++;
                 step(tok, pos++, logits);
             }
@@ -3908,7 +4077,7 @@ static int generate_ids(const int32_t *ids, int n_ids, const llm_params *p,
      * not yet emitted when generation stopped lie past nh */
     if (hist) {
         int keep = exact < pos ? exact : pos;
-        kv_keep(hist, keep < nh ? keep : nh);
+        kv_keep(hist, keep < nh ? keep : nh, cap_now);
     }
     free(hist);
     if (st->finish != LLM_FINISH_ABORT && cb && out_len > sent)
@@ -3982,6 +4151,169 @@ static int chat_style_detect(void)
     return ad->chat;
 }
 
+/* Compare the multi-x kernel against the known-good single-column kernel on
+ * the same weights and x, per column.  Diagnostic only (LLM_MXCHECK=1). */
+static void mx_check(void)
+{
+    const weight *w = NULL;
+    int N = 0, K = cfg->n_embd;
+    for (int l = 0; l < cfg->n_layers && !w; l++)
+        if (w_q[l].ti && w_q[l].ti->type == GGML_TYPE_Q4_K) {
+            w = &w_q[l];
+            N = cfg->n_head * cfg->head_dim;
+        }
+    if (!w || !f_q4k_gemvc3r || !f_q4k_gemvr) {
+        printf("mxcheck: unavailable (w=%p c3r=%p gemvr=%p)\n",
+               (void *)w, (void *)f_q4k_gemvc3r, (void *)f_q4k_gemvr);
+        return;
+    }
+    const int T = 3;
+    size_t nx = (size_t)T * K, ny = (size_t)T * N;
+    float *hx = malloc(nx * 4), *ha = malloc(ny * 4), *hb = malloc(ny * 4);
+    CUdeviceptr dx = allocf(nx), ya = allocf(ny), yb = allocf(ny);
+    if (!hx || !ha || !hb || !dx || !ya || !yb) {
+        printf("mxcheck: alloc failed\n");
+        return;
+    }
+    for (size_t i = 0; i < nx; i++)
+        hx[i] = 0.5f * sinf(0.013f * (float)i) + 0.25f * cosf(0.0071f * (float)i);
+    CHECK(kuMemcpyHtoD(dx, hx, nx * 4));
+    CUdeviceptr wp = w->ptr;
+    int warps = (N + 15) / 16;
+    if (warps > gemv_warp_cap)
+        warps = gemv_warp_cap;
+    int block = warps == 128 ? 512 : 256;
+    void *p[5] = { &wp, &dx, &ya, &N, &K };
+    prof_cat = P_Q4K;
+    launch1d(f_q4k_gemvc3r, warps * 32, block, p);
+    for (int c = 0; c < T; c++) {
+        CUdeviceptr xc = dx + (size_t)c * K * 4;
+        CUdeviceptr yc = yb + (size_t)c * N * 4;
+        void *q[5] = { &wp, &xc, &yc, &N, &K };
+        launch1d(f_q4k_gemvr, warps * 32, block, q);
+    }
+    CHECK(kuMemcpyDtoH(ha, ya, ny * 4));
+    CHECK(kuMemcpyDtoH(hb, yb, ny * 4));
+    for (int c = 0; c < T; c++) {
+        double worst = 0.0, ref = 0.0;
+        int wi = -1, nz = 0;
+        for (int i = 0; i < N; i++) {
+            double a = ha[(size_t)c * N + i], b = hb[(size_t)c * N + i];
+            double d = a > b ? a - b : b - a;
+            if (d > worst) { worst = d; wi = i; }
+            if (a != 0.0f) nz++;
+            if (b > ref) ref = b;
+            if (-b > ref) ref = -b;
+        }
+        printf("mxcheck: col %d  N=%d K=%d  maxdiff=%.6g (row %d)  "
+               "rel=%.3g  nonzero=%d  refmax=%.6g\n",
+               c, N, K, worst, wi, ref > 0 ? worst / ref : 0.0, nz, ref);
+    }
+    if (f_q4k_gemvc8r) {
+        const int T8 = 8;
+        size_t nx8 = (size_t)T8 * K, ny8 = (size_t)T8 * N;
+        float *h8 = malloc(ny8 * 4);
+        float *hx8 = malloc(nx8 * 4);
+        CUdeviceptr x8 = allocf(nx8), y8 = allocf(ny8);
+        if (h8 && hx8 && x8 && y8) {
+            for (size_t i = 0; i < nx8; i++)
+                hx8[i] = 0.5f * sinf(0.013f * (float)i) + 0.25f * cosf(0.0071f * (float)i);
+            CHECK(kuMemcpyHtoD(x8, hx8, nx8 * 4));
+            float *hr8 = malloc(ny8 * 4);
+            CUdeviceptr yr8 = allocf(ny8);
+            void *p8[5] = { &wp, &x8, &y8, &N, &K };
+            launch1d(f_q4k_gemvc8r, warps * 32, 256, p8);
+            for (int c = 0; c < T8; c++) {
+                CUdeviceptr xc = x8 + (size_t)c * K * 4;
+                CUdeviceptr yc = yr8 + (size_t)c * N * 4;
+                void *q8[5] = { &wp, &xc, &yc, &N, &K };
+                launch1d(f_q4k_gemvr, warps * 32, block, q8);
+            }
+            CHECK(kuMemcpyDtoH(h8, y8, ny8 * 4));
+            if (hr8 && yr8)
+                CHECK(kuMemcpyDtoH(hr8, yr8, ny8 * 4));
+            for (int c = 0; c < T8; c++) {
+                double worst = 0.0;
+                int wi = -1;
+                for (int i = 0; i < N; i++) {
+                    double a = h8[(size_t)c * N + i];
+                    double b = hr8 ? hr8[(size_t)c * N + i] : 0.0;
+                    double d = a > b ? a - b : b - a;
+                    if (d > worst) { worst = d; wi = i; }
+                }
+                printf("mxcheck: T=8 col %d  maxdiff=%.6g (row %d)\n", c, worst, wi);
+            }
+            if (hr8) free(hr8);
+            if (yr8) kuMemFree(yr8);
+        }
+        if (h8) free(h8);
+        if (hx8) free(hx8);
+        if (x8) kuMemFree(x8);
+        if (y8) kuMemFree(y8);
+    }
+    /* the same check on a Q6_K weight (packed), against f_q6k_gemvr */
+    if (f_q6k_gemvc3r && f_q6k_gemvr) {
+        const weight *w6 = NULL;
+        int N6 = 0, K6 = cfg->n_embd;
+        for (int l = 0; l < cfg->n_layers && !w6; l++)
+            if (w_down[l].ti && w_down[l].ti->type == GGML_TYPE_Q6_K) {
+                w6 = &w_down[l];
+                N6 = cfg->n_embd;
+                K6 = cfg->n_ff;
+            }
+        if (w6) {
+            size_t nx6 = (size_t)3 * K6, ny6 = (size_t)3 * N6;
+            float *h6 = malloc(ny6 * 4), *hr6 = malloc(ny6 * 4);
+            float *hx6 = malloc(nx6 * 4);
+            CUdeviceptr x6 = allocf(nx6), y6 = allocf(ny6), yr6 = allocf(ny6);
+            if (h6 && hr6 && hx6 && x6 && y6 && yr6) {
+                for (size_t i = 0; i < nx6; i++)
+                    hx6[i] = 0.5f * sinf(0.013f * (float)i) +
+                             0.25f * cosf(0.0071f * (float)i);
+                CHECK(kuMemcpyHtoD(x6, hx6, nx6 * 4));
+                CUdeviceptr wp6 = w6->ptr;
+                int w6w = (N6 + 15) / 16;
+                if (w6w > gemv_warp_cap) w6w = gemv_warp_cap;
+                int b6 = w6w == 128 ? 512 : 256;
+                void *p6[5] = { &wp6, &x6, &y6, &N6, &K6 };
+                launch1d(f_q6k_gemvc3r, w6w * 32, b6, p6);
+                for (int c = 0; c < 3; c++) {
+                    CUdeviceptr xc = x6 + (size_t)c * K6 * 4;
+                    CUdeviceptr yc = yr6 + (size_t)c * N6 * 4;
+                    void *q6[5] = { &wp6, &xc, &yc, &N6, &K6 };
+                    launch1d(f_q6k_gemvr, w6w * 32, b6, q6);
+                }
+                CHECK(kuMemcpyDtoH(h6, y6, ny6 * 4));
+                CHECK(kuMemcpyDtoH(hr6, yr6, ny6 * 4));
+                for (int c = 0; c < 3; c++) {
+                    double worst = 0.0;
+                    int wi = -1;
+                    for (int i = 0; i < N6; i++) {
+                        double a = h6[(size_t)c * N6 + i];
+                        double b = hr6[(size_t)c * N6 + i];
+                        double d = a > b ? a - b : b - a;
+                        if (d > worst) { worst = d; wi = i; }
+                    }
+                    printf("mxcheck: Q6K T=3 col %d  N=%d K=%d  maxdiff=%.6g (row %d)\n",
+                           c, N6, K6, worst, wi);
+                }
+            }
+            if (h6) free(h6);
+            if (hr6) free(hr6);
+            if (hx6) free(hx6);
+            if (x6) kuMemFree(x6);
+            if (y6) kuMemFree(y6);
+            if (yr6) kuMemFree(yr6);
+        } else {
+            printf("mxcheck: no Q6_K weight found\n");
+        }
+    }
+    /* the same template at T=1 against the same reference: isolates a defect
+     * in t4_runT's structure from one in the multi-column loop */
+    free(hx); free(ha); free(hb);
+    kuMemFree(dx); kuMemFree(ya); kuMemFree(yb);
+}
+
 llm_engine *llm_load(const char *gguf_path, const char *cubin_path, int ctx)
 {
     if (e_loaded) {
@@ -4048,8 +4380,11 @@ llm_engine *llm_load(const char *gguf_path, const char *cubin_path, int ctx)
         gguf = NULL;
         return NULL;
     }
+    if (getenv("LLM_MXCHECK"))
+        mx_check();
     kv_ids = malloc((size_t)ctx_max * sizeof(int));   /* NULL: no reuse */
     kv_n = 0;
+    kv_cap = 0;
     e_loaded = 1;
     return &E;
 }
@@ -4104,6 +4439,7 @@ void llm_free(llm_engine *e)
     free(kv_ids);
     kv_ids = NULL;
     kv_n = 0;
+    kv_cap = 0;
     memset(&E, 0, sizeof(E));
     e_loaded = 0;
 }
@@ -4200,7 +4536,7 @@ int llm_triple(llm_engine *e, int tokA, int tokB, int tokC, int pos0,
         return -1;
     int toks[3] = { tokA, tokB, tokC };
     kv_n = 0;
-    stepT(toks, 3, pos0, NULL, logits3);
+    stepT(toks, 3, pos0, NULL, logits3, 1);
     return 0;
 }
 

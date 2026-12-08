@@ -28,6 +28,18 @@ VkResult cpu_draw(vk_command_buffer *cb, vk_draw_ctx *dc,
                   uint32_t instanceCount, uint32_t firstInstance,
                   const uint32_t *index_data, VkIndexType index_type);
 
+/* Evaluate the pipeline's VERTEX stage for one vertex and report its
+ * framebuffer-space position (cpu_raster.c).  The GPU back-end's fullscreen
+ * route uses this to prove a draw really rasterises every pixel of the render
+ * target before it replaces the per-triangle rasterizer with a one-invocation-
+ * per-pixel kernel, so the positions reported here MUST be the ones cpu_draw
+ * would rasterise: same stage lookup, same shade_vertex + transform_vertex.
+ * Returns 0 on success, -1 when the pipeline has no usable vertex stage or the
+ * interpreter declines this vertex (the caller must then NOT take the route). */
+int cpu_vertex_screen(vk_pipeline *p, vk_draw_ctx *dc, const VkViewport *vp,
+                      uint32_t vindex, uint32_t instance,
+                      float *sx, float *sy);
+
 /* Compute dispatch entry (cpu_backend.c). */
 VkResult cpu_dispatch(vk_command_buffer *cb, vk_draw_ctx *dc,
                       uint32_t gx, uint32_t gy, uint32_t gz);

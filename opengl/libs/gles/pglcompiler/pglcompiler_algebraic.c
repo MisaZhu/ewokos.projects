@@ -116,7 +116,16 @@ lower_alu(nir_builder *b, nir_alu_instr *instr, UNUSED void *cb_data)
    case nir_op_ffma_weak: {
       nir_def *bm = nir_ssa_for_alu_src(b, instr, 1);
       nir_def *c  = nir_ssa_for_alu_src(b, instr, 2);
-      lowered = nir_fadd(b, nir_fmul(b, a, bm), c);
+      /* A backend with an unfused mad (ir3 mad.f32) keeps the explicit fma()
+       * as one instruction; the generic late fuse pass is not vendored, so a
+       * split fmul+fadd would stay split. */
+      nir_float_muladd_support ma = b->shader->options ?
+         nir_float_muladd_for_bitsize(b->shader, instr->def.bit_size) :
+         (nir_float_muladd_support)0;
+      if (ma & nir_float_muladd_support_has_fmad)
+         lowered = nir_fmad(b, a, bm, c);
+      else
+         lowered = nir_fadd(b, nir_fmul(b, a, bm), c);
       break;
    }
    case nir_op_fdiv: {
