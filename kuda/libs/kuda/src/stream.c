@@ -116,6 +116,8 @@ CUresult kuEventCreate(CUevent *phEvent, unsigned int Flags)
     if (Flags & ~(KU_EVENT_BLOCKING_SYNC | KU_EVENT_DISABLE_TIMING |
                   KU_EVENT_INTERPROCESS))
         return KUDA_ERROR_INVALID_VALUE;
+    if ((Flags & KU_EVENT_INTERPROCESS) && !(Flags & KU_EVENT_DISABLE_TIMING))
+        return KUDA_ERROR_INVALID_VALUE;
     CUevent ev = (CUevent)calloc(1, sizeof(*ev));
     if (!ev)
         return KUDA_ERROR_OUT_OF_MEMORY;

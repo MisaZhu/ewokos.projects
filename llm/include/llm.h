@@ -9,7 +9,8 @@
  * All dimensions come from GGUF metadata; an architecture table dispatches
  * the graph variants (rope layout, QK-norm, QKV bias, fused projections,
  * Gemma norm/embedding conventions, softcapping, chat template, end tokens).
- * Supported architectures: llama, mistral, qwen2, qwen3, gemma, gemma2, phi3.
+ * Supported architectures: llama, mistral, qwen2, qwen3, gemma, gemma2, phi3,
+ * gemma4, qwen35 (hybrid: gated delta net layers carry a recurrent state).
  * Quantized weights stay in ggml Q4_K/Q6_K blocks on device (on-the-fly
  * dequantizing GEMV); F32 tensors use the plain GEMV. */
 
@@ -48,7 +49,8 @@ typedef struct {
     /* speculative greedy decode: draft() writes up to max_toks tokens that
      * follow hist[n-1] (prompt + output so far) and returns how many (0 for
      * none).  They are verified in the same weight read as the token before
-     * them, so the output never depends on the draft - only the speed does. */
+     * them, so the output never depends on the draft - only the speed does.
+     * Off without the multi-column kernels unless LLM_SPEC_FORCE=1. */
     int (*draft)(void *user, const int *hist, int n, int *toks, int max_toks);
     void *draft_user;
 } llm_params;
@@ -69,17 +71,41 @@ typedef struct {
 } llm_lookup;
 int llm_draft_lookup(void *user, const int *hist, int n, int *toks, int max_toks);
 
+/* Ready-made draft source for qwen35 models with an MTP block: the block
+ * proposes the next tokens itself, each chained on its own hidden state,
+ * over the trimmed draft head when the GGUF has one (Tandem's
+ * make_draft_head.py).  draft_user is unused.  llm_has_mtp: 0 no MTP block,
+ * 1 MTP over the full vocabulary, 2 with a trimmed draft head. */
+int llm_draft_mtp(void *user, const int *hist, int n, int *toks, int max_toks);
+int llm_has_mtp(const llm_engine *e);
+
 typedef struct {
 	int prompt_tokens, gen_tokens;
 	int decode_steps;        /* forward passes timed in decode_ms */
 	double prefill_ms, decode_ms;
 	int finish;
 	int spec_drafts, spec_accepted;   /* two-token steps tried / kept */
+	int prompt_cached;   /* prompt tokens whose KV was kept, not prefilled */
 } llm_stats;
 
 /* Called for every generated token with its decoded piece (possibly empty
  * for byte-continuation tokens) and id.  Return nonzero to abort. */
 typedef int (*llm_token_cb)(const char *piece, int32_t id, void *user);
+
+/* Prompt KV reuse: a chat or agent client resends the whole conversation
+ * every request, so a prompt usually starts with the previous request's
+ * prompt and output.  Generation keeps the KV of that common prefix and
+ * prefills only the rest (llm_stats.prompt_cached).  Only KV that a fresh
+ * prefill would reproduce bit for bit is kept, so the output never depends on
+ * earlier requests.  LLM_KV_REUSE=0 turns it off; llm_step, llm_pair,
+ * llm_triple and llm_batch drop the kept prefix.
+ * qwen35 keeps its recurrent state for one position only, so it resumes at
+ * checkpoints (after Tandem's agent checkpoints): each request copies the
+ * state where its prompt diverges from the previous one and before its last
+ * token, and the next request resumes at the latest one within its common
+ * prefix, or at the state the previous request ended with when it continues
+ * all of it.  LLM_CKPT (default 4) checkpoints are kept, LLM_CKPT_MIN
+ * (default 32) tokens apart at least. */
 
 /* Multi-turn chat: render with the model template, prefill, sample.
  * Returns 0 on success, -1 on error. */
@@ -92,13 +118,20 @@ int llm_complete(llm_engine *e, const char *prompt, int add_bos,
 		 const llm_params *p, llm_token_cb cb, void *user, llm_stats *st);
 
 /* Low-level hooks for verification: one decode step / batch recompute,
- * logits written to a caller buffer of n_vocab floats. */
+ * logits written to a caller buffer of n_vocab floats.  qwen35 keeps one
+ * recurrent state rather than per-position KV: a step at pos continues from
+ * the state the steps before it left, so steps must come in position order
+ * (pos 0 starts over). */
 int llm_step(llm_engine *e, int tok, int pos, float *logits);
 /* two tokens in one weight read; logits2 holds two n_vocab rows */
 int llm_pair(llm_engine *e, int tokA, int tokB, int pos0, float *logits2);
 /* three tokens in one weight read; logits3 holds three n_vocab rows */
 int llm_triple(llm_engine *e, int tokA, int tokB, int tokC, int pos0,
                float *logits3);
+/* After llm_pair / llm_triple, keep the state after their first n tokens,
+ * as if only those had run (the rest were rejected drafts).  No-op (0) on
+ * architectures without recurrent state; -1 when n is out of range. */
+int llm_keep(llm_engine *e, int n);
 
 /* Token-id driven generation: the decode loop of llm_complete without the
  * tokenizer.  The generated ids come back through p->out_ids. */
@@ -108,5 +141,15 @@ int llm_generate_ids(llm_engine *e, const int *ids, int n_ids,
 int llm_batch(llm_engine *e, const int *toks, int T, float *logits);
 /* Double-precision reference forward (dequantizes from host-cached bytes). */
 int llm_ref_forward(llm_engine *e, const int *toks, int T, double *logits);
+
+/* MTP verification hooks (qwen35 with an MTP block; -1 otherwise).
+ * llm_mtp(e, 1): every following trunk step also runs the MTP block over
+ * its positions, as generation does when drafting by MTP.  llm_mtp_logits:
+ * the block at pos with token tok, after trunk steps through pos-1;
+ * full-vocabulary logits.  llm_ref_mtp: the same at position T-1 of toks,
+ * in double precision. */
+int llm_mtp(llm_engine *e, int on);
+int llm_mtp_logits(llm_engine *e, int tok, int pos, float *logits);
+int llm_ref_mtp(llm_engine *e, const int *toks, int T, double *logits);
 
 #endif
