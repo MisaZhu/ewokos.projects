@@ -19,7 +19,6 @@ static CUresult pack_params(const struct kuda_kernel_info *k,
         return KUDA_SUCCESS;
     if (!params || !buf || bufsize < k->param_total)
         return KUDA_ERROR_INVALID_VALUE;
-    memset(buf, 0, k->param_total);
     for (unsigned i = 0; i < k->nparams; i++) {
         const struct kuda_param *p = &k->params[i];
         if (p->size == 0)
