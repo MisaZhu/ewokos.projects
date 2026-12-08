@@ -2871,51 +2871,6 @@ static void resolve_eos(void)
     }
 }
 
-/* ---------------- prompt KV reuse ---------------- */
-
-/* A chat or agent client resends the whole conversation every request, so a
- * prompt usually starts with the previous prompt and its output, whose KV is
- * still in the cache: prefill resumes after the longest common prefix rather
- * than at position 0.  Only positions holding the KV that a fresh prefill
- * would write bit for bit are kept: the prompt prefill's own and those of
- * single-token decode steps.  A speculative multi-token step rounds
- * differently and ends the kept prefix, as does Gemma 4's prefill past its
- * last full three-token chunk.  So a request's output never depends on the
- * requests before it.  LLM_KV_REUSE=0 turns the reuse off. */
-static int *kv_ids;   /* token whose KV sits at each position */
-static int kv_n;      /* positions [0, kv_n) are kept */
-static int kv_cap;    /* prefill column count that wrote them */
-
-/* how many leading prompt positions keep their KV; prefill starts there */
-static int kv_reuse_len(const int32_t *ids, int n_ids, int cap)
-{
-    const char *s = getenv("LLM_KV_REUSE");
-    if (!kv_ids || (s && atoi(s) == 0))
-        return 0;
-    /* a different column count moves the chunk boundaries the prefix was
-     * written with, so none of it may be kept */
-    if (kv_cap != cap)
-        return 0;
-    /* the last prompt token always runs: its step yields the logits */
-    int lim = kv_n < n_ids - 1 ? kv_n : n_ids - 1;
-    int n = 0;
-    while (n < lim && kv_ids[n] == ids[n])
-        n++;
-    n -= n % cap;   /* resume where a fresh prefill starts a chunk */
-    return n;
-}
-
-static void kv_keep(const int *toks, int n, int cap)
-{
-    if (!kv_ids || n <= 0) {
-        kv_n = 0;
-        return;
-    }
-    memcpy(kv_ids, toks, (size_t)n * sizeof(int));
-    kv_n = n;
-    kv_cap = cap;
-}
-
 static int generate_ids(const int32_t *ids, int n_ids, const llm_params *p,
                         llm_token_cb cb, void *user, llm_stats *st)
 {
@@ -2933,30 +2888,15 @@ static int generate_ids(const int32_t *ids, int n_ids, const llm_params *p,
     if (!logits)
         return -1;
     int pos = 0;
-    /* Prefill column count.  A multi-column step does not round like a
-     * single-column one (selftest: pair==incr), so only positions a fresh
-     * prefill would write with the same chunking may be kept. */
-    const char *pb = getenv("LLM_PB");
-    int cap4 = pb ? atoi(pb) : 8;
-    if (cap4 < 1) cap4 = 1;
-    if (cap4 > 8) cap4 = 8;
-    int cap = 8;
-    /* Unsupported eight-column kernels fall back to rereading each weight. */
-    if (f_q4k_gemvc3 && f_q6k_gemvc3 &&
-        !(f_q4k_gemvc8r && f_q6k_gemvc8r))
-        cap = 3;
-    if (pb) cap = atoi(pb);
-    if (cap < 1) cap = 1;
-    if (cap > 8) cap = 8;
-    int cap_now = is_g4() ? cap4 : cap;
-    int reuse = kv_reuse_len(ids, n_ids, cap_now);
-    kv_n = 0;   /* the positions past the kept prefix are about to change */
-    st->prompt_cached = reuse;
     double t0 = now_ms();
     if (is_g4()) {
         /* every prompt token except the last rides a multi-token step;
          * only the final token needs the single-column logits path */
-        int i = reuse;
+        const char *pb4 = getenv("LLM_PB");
+        int cap4 = pb4 ? atoi(pb4) : 8;
+        if (cap4 < 1) cap4 = 1;
+        if (cap4 > 8) cap4 = 8;
+        int i = 0;
         while (i + 1 < n_ids) {
             int n = n_ids - 1 - i < cap4 ? n_ids - 1 - i : cap4;
             step4T(ids + i, n, i, NULL, NULL);
@@ -2964,25 +2904,31 @@ static int generate_ids(const int32_t *ids, int n_ids, const llm_params *p,
         }
         step4(ids[i], i, logits);
         pos = n_ids;
-    } else if (cap == 1) {
-        pos = reuse;
-        for (int i = reuse; i < n_ids; i++)
-            step(ids[i], pos++, i + 1 < n_ids ? NULL : logits);
     } else {
-        /* prefill position == token index */
-        int i = reuse;
-        while (i + 1 < n_ids) {
-            int n = n_ids - 1 - i < cap ? n_ids - 1 - i : cap;
-            stepT(ids + i, n, i, NULL, NULL, 0);
-            i += n;
+        const char *pb = getenv("LLM_PB");
+        int cap = 8;
+        /* Unsupported eight-column kernels fall back to rereading each weight. */
+        if (f_q4k_gemvc3 && f_q6k_gemvc3 &&
+            !(f_q4k_gemvc8r && f_q6k_gemvc8r))
+            cap = 3;
+        if (pb) cap = atoi(pb);
+        if (cap < 1) cap = 1;
+        if (cap > 8) cap = 8;
+        if (cap == 1) {
+            for (int i = 0; i < n_ids; i++)
+                step(ids[i], pos++, i + 1 < n_ids ? NULL : logits);
+        } else {
+            int i = 0;
+            while (i + 1 < n_ids) {
+                int n = n_ids - 1 - i < cap ? n_ids - 1 - i : cap;
+                stepT(ids + i, n, pos + i, NULL, NULL, 0);
+                i += n;
+            }
+            step(ids[i], pos + i, logits);
+            pos = n_ids;
         }
-        step(ids[i], i, logits);
-        pos = n_ids;
     }
     st->prefill_ms = now_ms() - t0;
-    /* positions [0, exact) hold the KV a fresh prefill writes */
-    int exact = is_g4() ? (n_ids - 1) / cap4 * cap4
-                        : (cap == 1 ? n_ids : (n_ids - 1) / cap * cap);
     /* speculative decode: a drafted next token is verified in the same weight
      * read as the token being emitted.  Greedy only - sampling needs the
      * logits. */
@@ -3132,24 +3078,11 @@ static int generate_ids(const int32_t *ids, int n_ids, const llm_params *p,
                  * the next step overwrites them */
                 pos += j + 1;
             } else {
-                /* a single-token step writes what a prefill would (never
-                 * true on Gemma 4, whose exact prefix ends in the prompt) */
-                /* a single-token step writes what a prefill would only when
-                 * the prefill itself is single-column (never true on Gemma 4,
-                 * whose exact prefix ends in the prompt) */
-                if (!is_g4() && cap == 1 && exact == pos)
-                    exact++;
                 step(tok, pos++, logits);
             }
             t_dec += now_ms() - ts;
             st->decode_steps++;
         }
-    }
-    /* KV positions [0, pos) belong to hist, except that drafts accepted but
-     * not yet emitted when generation stopped lie past nh */
-    if (hist) {
-        int keep = exact < pos ? exact : pos;
-        kv_keep(hist, keep < nh ? keep : nh, cap_now);
     }
     free(hist);
     if (st->finish != LLM_FINISH_ABORT && cb && out_len > sent)
@@ -3453,9 +3386,6 @@ llm_engine *llm_load(const char *gguf_path, const char *cubin_path, int ctx)
     }
     if (getenv("LLM_MXCHECK"))
         mx_check();
-    kv_ids = malloc((size_t)ctx_max * sizeof(int));   /* NULL: no reuse */
-    kv_n = 0;
-    kv_cap = 0;
     e_loaded = 1;
     return &E;
 }
@@ -3493,10 +3423,6 @@ void llm_free(llm_engine *e)
         tok_free(E.tok);
     gguf_close(gguf);
     gguf = NULL;
-    free(kv_ids);
-    kv_ids = NULL;
-    kv_n = 0;
-    kv_cap = 0;
     memset(&E, 0, sizeof(E));
     e_loaded = 0;
 }
@@ -3563,7 +3489,6 @@ int llm_step(llm_engine *e, int tok, int pos, float *logits)
     (void)e;
     if (pos < 0 || pos >= ctx_max)
         return -1;
-    kv_n = 0;   /* the caller now owns the cache contents */
     step(tok, pos, logits);
     return 0;
 }
@@ -3580,7 +3505,6 @@ int llm_pair(llm_engine *e, int tokA, int tokB, int pos0, float *logits2)
     (void)e;
     if (pos0 < 0 || pos0 + 1 >= ctx_max)
         return -1;
-    kv_n = 0;
     step2(tokA, tokB, pos0, NULL, logits2);
     return 0;
 }
@@ -3592,7 +3516,6 @@ int llm_triple(llm_engine *e, int tokA, int tokB, int tokC, int pos0,
     if (pos0 < 0 || pos0 + 2 >= ctx_max)
         return -1;
     int toks[3] = { tokA, tokB, tokC };
-    kv_n = 0;
     stepT(toks, 3, pos0, NULL, logits3, 1);
     return 0;
 }
@@ -3602,7 +3525,6 @@ int llm_batch(llm_engine *e, const int *toks, int T, float *logits)
     (void)e;
     if (T <= 0 || T > 8)   /* batch scratch sized for 8 positions */
         return -1;
-    kv_n = 0;
     forward_batch(toks, T, logits);
     return 0;
 }
