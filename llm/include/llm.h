@@ -98,8 +98,14 @@ typedef int (*llm_token_cb)(const char *piece, int32_t id, void *user);
  * prefills only the rest (llm_stats.prompt_cached).  Only KV that a fresh
  * prefill would reproduce bit for bit is kept, so the output never depends on
  * earlier requests.  LLM_KV_REUSE=0 turns it off; llm_step, llm_pair,
- * llm_triple and llm_batch drop the kept prefix.  Not on qwen35 yet: its
- * recurrent state exists only at the end of the previous request. */
+ * llm_triple and llm_batch drop the kept prefix.
+ * qwen35 keeps its recurrent state for one position only, so it resumes at
+ * checkpoints (after Tandem's agent checkpoints): each request copies the
+ * state where its prompt diverges from the previous one and before its last
+ * token, and the next request resumes at the latest one within its common
+ * prefix, or at the state the previous request ended with when it continues
+ * all of it.  LLM_CKPT (default 4) checkpoints are kept, LLM_CKPT_MIN
+ * (default 32) tokens apart at least. */
 
 /* Multi-turn chat: render with the model template, prefill, sample.
  * Returns 0 on success, -1 on error. */
