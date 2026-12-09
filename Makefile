@@ -25,6 +25,7 @@ DIRS = sdl2 \
 	camera \
 	browser \
 	git \
+	lighttpd \
 	nx11 \
 	re3
 
@@ -85,6 +86,10 @@ video: sdl2
 # opengl is itself ordered after imgui above, so re3: opengl keeps the graph
 # cycle-free (same idiom as blender/opencl/vulkan).
 re3: opengl
+
+# lighttpd links only system SDK archives (libwolfssl/libsocket/libz/libewoksys)
+# that the system build stages before projs runs, and its Makefile rebuilds the
+# wolfssl/socket libs on demand; it needs no ordering edge against other projects.
 
 
 $(DIRS):

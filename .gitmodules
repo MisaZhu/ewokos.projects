@@ -1,3 +1,6 @@
 [submodule "browser/libs/ewebview"]
 	path = browser/libs/ewebview
 	url = http://github.com/misazhu/ewebview
+[submodule "lighttpd/upstream"]
+	path = lighttpd/upstream
+	url = https://github.com/lighttpd/lighttpd1.4.git
