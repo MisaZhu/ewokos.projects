@@ -14,3 +14,10 @@
 #ifndef s_addr
 #define s_addr s_un.s_addr
 #endif
+
+/* Port marker for EwokOS-specific adjustments to the vendored upstream
+ * (see the clock-jump connection rebase in server.c).  Deliberately NOT
+ * __ewokos__: that macro also gates SDK header variants. */
+#ifndef LIGHTTPD_EWOKOS_PORT
+#define LIGHTTPD_EWOKOS_PORT 1
+#endif

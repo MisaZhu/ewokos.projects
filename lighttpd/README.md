@@ -10,7 +10,7 @@ SHA1 / ETag / auth hashing through wolfCrypt, so the whole binary needs no
 | Directory | Content |
 |---|---|
 | `upstream` | Upstream lighttpd source tree (tag `lighttpd-1.4.85`, zero local diff) |
-| `port/ewokos` | Hand-written `config.h`, `plugin-static.h` (24 static modules), `wolfssl/options.h` shim, `preinclude.h` (`s_addr` macro), ELF CGI demo |
+| `port/ewokos` | Hand-written `config.h`, `plugin-static.h` (24 static modules), `wolfssl/options.h` shim, `preinclude.h` (`s_addr` macro, `LIGHTTPD_EWOKOS_PORT`), ELF CGI (sysinfo/top/svcinfo), port-local `mod_status.c` (upstream copy + back-to-parent link) and `server.c` (upstream copy + clock-jump connection rebase) |
 | `etc` | `lighttpd.conf` installed to `rootfs/etc/lighttpd.conf` |
 | `www` | Sample docroot installed to `rootfs/www` |
 
@@ -43,7 +43,7 @@ Products:
   `server-key.pem` (wolfSSL test pair — replace for real use).  The key
   must be a **key-only** PEM in `ssl.privkey`: mod_wolfssl's key parser
   rejects a concatenated cert+key blob.
-- `rootfs/www/index.html`, `rootfs/www/cgi-bin/hello.cgi`
+- `rootfs/www/index.html`, `rootfs/www/cgi-bin/sysinfo.cgi`
 
 ## Runtime
 
@@ -55,7 +55,7 @@ lighttpd -D -f /etc/lighttpd.conf   # or stay in foreground
 - HTTP on :80, HTTPS on :443 (`ssl.engine`, `ssl.pemfile`).
 - Logs go to `/tmp/lighttpd-error.log` / `/tmp/lighttpd-access.log`.
 - CGI: EwokOS `execve()` has no shebang support, so CGI programs must be
-  compiled ELF binaries (see `port/ewokos/hello.cgi.c`); the config maps
+  compiled ELF binaries (see `port/ewokos/sysinfo.cgi.c`); the config maps
   `.cgi` to direct execution.
 
 ## Platform notes
@@ -98,7 +98,7 @@ lighttpd -D -f /etc/lighttpd.conf   # or stay in foreground
 Verified end-to-end on the headless `porting.qemu` image (host forwards
 8080→80, 8443→443):
 
-- HTTP static page, HTTP CGI (`hello.cgi`), HTTPS static page and
+- HTTP static page, HTTP CGI (`sysinfo.cgi`), HTTPS static page and
   HTTPS CGI all return 200 with correct bodies (TLSv1.3 handshake).
 - Repeated mixed HTTP-CGI + HTTPS request rounds stay at 200.
 - `killall lighttpd` followed by a fresh start rebinds :80/:443

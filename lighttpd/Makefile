@@ -33,24 +33,26 @@ COMMON_SRCS = \
 	src/sys-setjmp.c src/ck.c
 
 CORE_SRCS = \
-	src/server.c src/response.c src/connections.c src/h1.c \
+	src/response.c src/connections.c src/h1.c \
 	src/sock_addr_cache.c src/network.c src/network_write.c \
 	src/fdevent_impl.c src/http_range.c src/data_config.c src/configfile.c \
 	src/h2.c src/ls-hpack/lshpack.c src/algo_xxhash.c
 
 # Static modules; keep in sync with port/ewokos/plugin-static.h.
 # mod_wolfssl is the TLS module (native wolfSSL API, links SDK libwolfssl).
+# mod_status and server.c are built from port-local copies (see rules
+# below), not upstream.
 MOD_SRCS = \
 	src/mod_access.c src/mod_accesslog.c src/mod_ajp13.c src/mod_alias.c \
 	src/mod_auth.c src/mod_auth_api.c src/mod_authn_file.c src/mod_cgi.c \
 	src/mod_deflate.c src/mod_dirlisting.c src/mod_evhost.c src/mod_expire.c \
 	src/mod_extforward.c src/mod_fastcgi.c src/mod_indexfile.c \
 	src/mod_proxy.c src/mod_scgi.c src/mod_setenv.c src/mod_simple_vhost.c \
-	src/mod_sockproxy.c src/mod_staticfile.c src/mod_status.c \
+	src/mod_sockproxy.c src/mod_staticfile.c \
 	src/mod_userdir.c src/mod_wolfssl.c src/mod_wstunnel.c
 
 SRCS = $(COMMON_SRCS) $(CORE_SRCS) $(MOD_SRCS)
-OBJS = $(patsubst %.c,$(ARCH)/%.o,$(SRCS)) $(GEN)/configparser.o
+OBJS = $(patsubst %.c,$(ARCH)/%.o,$(SRCS)) $(ARCH)/src/server.o $(ARCH)/src/mod_status.o $(GEN)/configparser.o
 
 CFLAGS += -O2 -ffreestanding \
 	-DHAVE_CONFIG_H -DHAVE_VERSIONSTAMP_H -DLIGHTTPD_STATIC \
@@ -77,9 +79,11 @@ DBG_LDFLAGS = --wrap=socket --wrap=pipe --wrap=fork --wrap=execve \
 endif
 
 TASK = $(TARGET_DIR)/sbin/lighttpd
-CGI = $(TARGET_DIR)/www/cgi-bin/hello.cgi
+SYSINFO_CGI = $(TARGET_DIR)/www/cgi-bin/sysinfo.cgi
+TOP_CGI = $(TARGET_DIR)/www/cgi-bin/top.cgi
+SVCINFO_CGI = $(TARGET_DIR)/www/cgi-bin/svcinfo.cgi
 
-all: $(TASK) $(CGI) install-data
+all: $(TASK) $(SYSINFO_CGI) $(TOP_CGI) $(SVCINFO_CGI) install-data
 
 # SDK prerequisites: wolfssl/socket come from the system network libs (build
 # them on demand like projects/git does for libtinyhttpsc); libz/libewoksys
@@ -93,6 +97,18 @@ $(TASK): $(OBJS) $(BUILD_DIR)/lib/libwolfssl.a $(BUILD_DIR)/lib/libsocket.a \
 		-lwolfssl -lsocket -lz -lopenlibm $(EWOK_LIBC)
 
 $(ARCH)/%.o: $(UPSTREAM)/%.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -c -o $@ $<
+
+# Port-local mod_status: identical to upstream except a back-to-parent
+# link on the HTML status page (upstream submodule stays at zero diff).
+$(ARCH)/src/mod_status.o: $(PORT)/mod_status.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -c -o $@ $<
+
+# Port-local server.c: identical to upstream except the EwokOS clock-jump
+# connection rebase (LIGHTTPD_EWOKOS_PORT); upstream stays at zero diff.
+$(ARCH)/src/server.o: $(PORT)/server.c
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -c -o $@ $<
 
@@ -119,11 +135,26 @@ $(GEN)/versionstamp.h:
 $(ARCH)/src/server.o: $(GEN)/versionstamp.h
 $(ARCH)/src/configfile.o: $(GEN)/configparser.h
 
-# CGI demo: EwokOS execve() has no shebang support, so it is a real ELF.
-$(CGI): $(PORT)/hello.cgi.c $(BUILD_DIR)/lib/libewoksys.a
+# CGI programs: EwokOS execve() has no shebang support, so they are real ELFs.
+# sysinfo page: execs /bin/sysinfo -l (built by system/basic/bin/sysinfo).
+$(SYSINFO_CGI): $(PORT)/sysinfo.cgi.c $(PORT)/cgi_page.h $(BUILD_DIR)/lib/libewoksys.a
 	@mkdir -p $(dir $@) $(ARCH)
-	$(CC) $(CFLAGS) -c -o $(ARCH)/hello.cgi.o $(PORT)/hello.cgi.c
-	$(LD) -Ttext=100 $(ARCH)/hello.cgi.o -o $@ $(LDFLAGS) $(EWOK_LIBC)
+	$(CC) $(CFLAGS) -c -o $(ARCH)/sysinfo.cgi.o $(PORT)/sysinfo.cgi.c
+	$(LD) -Ttext=100 $(ARCH)/sysinfo.cgi.o -o $@ $(LDFLAGS) $(EWOK_LIBC)
+	chmod 755 $@
+
+# top page: execs /bin/top -l (one-shot full listing, no paging).
+$(TOP_CGI): $(PORT)/top.cgi.c $(PORT)/cgi_page.h $(BUILD_DIR)/lib/libewoksys.a
+	@mkdir -p $(dir $@) $(ARCH)
+	$(CC) $(CFLAGS) -c -o $(ARCH)/top.cgi.o $(PORT)/top.cgi.c
+	$(LD) -Ttext=100 $(ARCH)/top.cgi.o -o $@ $(LDFLAGS) $(EWOK_LIBC)
+	chmod 755 $@
+
+# svcinfo page: execs /bin/svcinfo -2 (two columns, no pagination).
+$(SVCINFO_CGI): $(PORT)/svcinfo.cgi.c $(PORT)/cgi_page.h $(BUILD_DIR)/lib/libewoksys.a
+	@mkdir -p $(dir $@) $(ARCH)
+	$(CC) $(CFLAGS) -c -o $(ARCH)/svcinfo.cgi.o $(PORT)/svcinfo.cgi.c
+	$(LD) -Ttext=100 $(ARCH)/svcinfo.cgi.o -o $@ $(LDFLAGS) $(EWOK_LIBC)
 	chmod 755 $@
 
 # Runtime data: config, docroot and a demo TLS certificate (wolfSSL test
@@ -135,14 +166,17 @@ install-data:
 	mkdir -p $(TARGET_DIR)/sbin $(TARGET_DIR)/etc/lighttpd $(TARGET_DIR)/www/cgi-bin
 	cp etc/lighttpd.conf $(TARGET_DIR)/etc/lighttpd.conf
 	cp www/index.html $(TARGET_DIR)/www/index.html
+	cp www/style.css $(TARGET_DIR)/www/style.css
 	cp $(WOLFSSL_CERTS)/server-cert.pem $(TARGET_DIR)/etc/lighttpd/server-cert.pem
 	cp $(WOLFSSL_CERTS)/server-key.pem $(TARGET_DIR)/etc/lighttpd/server-key.pem
 
 clean:
 	rm -rf $(ARCH)
-	rm -f $(TASK) $(CGI)
-	rm -f $(TARGET_DIR)/etc/lighttpd.conf $(TARGET_DIR)/www/index.html
-	rm -f $(TARGET_DIR)/www/cgi-bin/hello.cgi
+	rm -f $(TASK) $(SYSINFO_CGI) $(TOP_CGI) $(SVCINFO_CGI)
+	rm -f $(TARGET_DIR)/etc/lighttpd.conf $(TARGET_DIR)/www/index.html \
+		$(TARGET_DIR)/www/style.css
+	rm -f $(TARGET_DIR)/www/cgi-bin/sysinfo.cgi $(TARGET_DIR)/www/cgi-bin/top.cgi \
+		$(TARGET_DIR)/www/cgi-bin/svcinfo.cgi
 	rm -rf $(TARGET_DIR)/etc/lighttpd
 
 .PHONY: all clean install-data
