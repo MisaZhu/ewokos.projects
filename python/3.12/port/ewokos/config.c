@@ -91,6 +91,10 @@ extern PyObject* PyInit_termios(void);
 extern PyObject* PyInit_time(void);
 extern PyObject* PyInit_unicodedata(void);
 extern PyObject* PyInit_zlib(void);
+#ifdef WITH_TORCH
+/* projects/PyTorch: static _torch extension (libtorch.a + libkuda.a) */
+extern PyObject* PyInit__torch(void);
+#endif
 #endif /* !EWOKOS_FREEZE_HOST */
 
 struct _inittab _PyImport_Inittab[] = {
@@ -186,6 +190,9 @@ struct _inittab _PyImport_Inittab[] = {
     {"time", PyInit_time},
     {"unicodedata", PyInit_unicodedata},
     {"zlib", PyInit_zlib},
+#ifdef WITH_TORCH
+    {"_torch", PyInit__torch},
+#endif
 #endif /* !EWOKOS_FREEZE_HOST */
 
     /* Sentinel */

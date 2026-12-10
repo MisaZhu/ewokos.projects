@@ -27,7 +27,9 @@
 #include <kuda.h>
 #include <stdint.h>
 
-#define KUDA_MAX_KERNELS 64
+/* The built-in ops sim descriptor (kuda_sim_module_ops) carries 68 kernels;
+ * the cap must stay above it or kuModuleLoadData rejects the whole table. */
+#define KUDA_MAX_KERNELS 128
 #define KUDA_MAX_PARAMS  32
 #define KUDA_NAME_MAX    128
 

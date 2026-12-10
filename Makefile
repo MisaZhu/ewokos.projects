@@ -28,7 +28,8 @@ DIRS = sdl2 \
 	lighttpd \
 	nx11 \
 	re3 \
-	python
+	PyTorch \
+	Python
 
 # qt needs the Qt tree that projects/qt/build.sh produces; if it is missing for
 # the current ARCH/HW, qt's Makefile now runs build.sh automatically and then
@@ -87,6 +88,13 @@ video: sdl2
 # opengl is itself ordered after imgui above, so re3: opengl keeps the graph
 # cycle-free (same idiom as blender/opencl/vulkan).
 re3: opengl
+
+# PyTorch stages libtorch.a + torch.h into build_$(ARCH)/$(HW); Python's
+# Makefile picks them up conditionally (WITH_TORCH) and compiles the _torch
+# extension into the interpreter.  Order Python after PyTorch so the parallel
+# machine build always finds the archive staged before python links (same
+# idiom as blender: soft3d).
+Python: PyTorch
 
 # lighttpd links only system SDK archives (libwolfssl/libsocket/libz/libewoksys)
 # that the system build stages before projs runs, and its Makefile rebuilds the

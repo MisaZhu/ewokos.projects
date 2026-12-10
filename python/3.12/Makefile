@@ -16,10 +16,10 @@ PORT = port/ewokos
 GEN = $(ARCH)/gen
 HOST = host
 
-# Runtime layout: the interpreter lives in /apps/python with its stdlib in
-# /apps/python/lib/python3.12 (getpath.c finds it relative to the executable).
-# Copies in /bin fall back to the compile-time PREFIX baked into getpath.o.
-PREFIX = /apps/python
+# Runtime layout: the interpreter command lives in /bin and its stdlib in
+# /lib/python3.12, which getpath.c finds relative to the executable
+# (/bin/../lib/python3.12/os.py landmark).
+PREFIX = /
 VERSION = 3.12
 
 # Host tools: _freeze_module is built with the host compiler from the same
@@ -97,15 +97,35 @@ GETPATH_DEFS = -DPYTHONPATH='""' -DPREFIX='"$(PREFIX)"' \
 	-DEXEC_PREFIX='"$(PREFIX)"' -DVERSION='"$(VERSION)"' -DVPATH='""' \
 	-DPLATLIBDIR='"lib"' -DPYTHONFRAMEWORK='""'
 
-TASK = $(TARGET_DIR)$(PREFIX)/bin/python$(VERSION)
-STDLIB = $(TARGET_DIR)$(PREFIX)/lib/python$(VERSION)
+# --- optional _torch builtin (projects/PyTorch) -----------------------------
+# When libtorch.a is staged, compile the _torch extension into the binary
+# (no dlopen in this port) and register it in port/ewokos/config.c via
+# WITH_TORCH.  Without libtorch.a the build is exactly the plain interpreter.
+# No header dep tracking: after torch.h changes remove
+# $(ARCH)/obj/port/torchmodule.o manually.
+# Pin the default goal: the torchmodule.o rule below would otherwise become
+# the first explicit target and hijack a bare `make` (never linking $(TASK)).
+.DEFAULT_GOAL := all
+ifneq ($(wildcard $(BUILD_DIR)/lib/libtorch.a),)
+PY_CFLAGS += -DWITH_TORCH
+TARGET_OBJS += $(ARCH)/obj/port/torchmodule.o
+TORCH_LIBS = -ltorch -lkuda
+
+$(ARCH)/obj/port/torchmodule.o: ../../PyTorch/module/torchmodule.c
+	@mkdir -p $(dir $@)
+	$(CC) $(PY_CFLAGS) -c -o $@ $<
+endif
+
+TASK = $(TARGET_DIR)/bin/python$(VERSION)
+STDLIB = $(TARGET_DIR)/lib/python$(VERSION)
 
 .PHONY: all clean install-lib
 all: $(TASK) install-lib
 
 $(TASK): $(TARGET_OBJS)
+	@mkdir -p $(dir $@)
 	$(LD) -Ttext=100 $(TARGET_OBJS) -o $@ -L$(BUILD_DIR)/lib \
-		--start-group -lewoksys -lc -lgloss -lz -lopenlibm -lsocket --end-group
+		--start-group -lewoksys -lc -lgloss -lz -lopenlibm -lsocket $(TORCH_LIBS) --end-group
 
 $(ARCH)/obj/%.o: $(UPSTREAM)/%.c
 	@mkdir -p $(dir $@)
@@ -177,6 +197,10 @@ FROZEN_PAIRS = \
 
 FROZEN_HEADERS = $(foreach p,$(FROZEN_PAIRS),$(UPSTREAM)/Python/frozen_modules/$(word 1,$(subst :, ,$(p))).h)
 
+# frozen.c #includes every generated frozen header; after a clean there are
+# no .d files yet, so the dependency must be explicit (parallel-make race).
+$(ARCH)/obj/Python/frozen.o: $(FROZEN_HEADERS)
+
 # getpath.c includes "../Python/frozen_modules/getpath.h" relative to itself,
 # so the headers are generated in-tree (kept out of git via info/exclude).
 $(UPSTREAM)/Python/frozen_modules/%.h: $(HOST)/_freeze_module
@@ -207,7 +231,6 @@ install-lib: $(TASK)
 	printf 'Static build: extension modules are builtin, nothing loads here.\n' \
 		> $(STDLIB)/lib-dynload/README.txt
 	printf 'Site packages directory.\n' > $(STDLIB)/site-packages/README.txt
-	mkdir -p $(TARGET_DIR)/bin
 	cp $(TASK) $(TARGET_DIR)/bin/python3
 	cp $(TASK) $(TARGET_DIR)/bin/python
 
@@ -215,4 +238,5 @@ clean:
 	rm -rf $(ARCH) $(HOST)
 	rm -f $(FROZEN_HEADERS)
 	rm -f $(TASK) $(TARGET_DIR)/bin/python3 $(TARGET_DIR)/bin/python
-	rm -rf $(TARGET_DIR)$(PREFIX)/lib/python$(VERSION)
+	rm -rf $(TARGET_DIR)/lib/python$(VERSION)
+	rm -rf $(TARGET_DIR)/apps/python
