@@ -200,6 +200,19 @@ void torch_tensor_release(torch_tensor *t)
 
 torch_tensor *torch_tensor_clone(const torch_tensor *t)
 {
+    if (torch_dtype_is_quant(t->dtype)) {
+        /* opaque weight blob: copy the raw super-blocks, not elements */
+        int64_t n = torch_tensor_numel(t);
+        size_t nb = torch_quant_nbytes(t->dtype, n);
+        void *buf = malloc(nb ? nb : 1);
+        if (!buf) {
+            torch_set_error("out of memory (quant clone)");
+            return NULL;
+        }
+        memcpy(buf, torch_tensor_data(t), nb);
+        return torch_from_blob(t->dtype, t->device, t->ndim, t->shape,
+                               buf, nb, free, NULL);
+    }
     torch_tensor *c = torch_tensor_new(t->dtype, t->device, t->ndim, t->shape);
     if (!c)
         return NULL;
@@ -224,6 +237,11 @@ torch_tensor *torch_tensor_to(const torch_tensor *t, torch_device dev)
     if (t->device == dev) {
         torch_tensor_retain((torch_tensor *)t);
         return (torch_tensor *)t;
+    }
+    if (torch_dtype_is_quant(t->dtype)) {
+        /* host-master weight blob: retag the device, share the storage */
+        return torch_tensor_view(t->dtype, dev, t->ndim, t->shape,
+                                 t->strides, t->offset, t->storage);
     }
     torch_tensor *c = torch_tensor_clone(t);
     if (c)
@@ -329,7 +347,9 @@ torch_tensor *torch_from_blob(torch_dtype dt, torch_device dev, int ndim,
     int64_t n = 1;
     for (int i = 0; i < ndim; i++)
         n *= shape[i];
-    if ((size_t)n * torch_dtype_size(dt) > nbytes) {
+    size_t need = torch_dtype_is_quant(dt) ? torch_quant_nbytes(dt, n)
+                                           : (size_t)n * torch_dtype_size(dt);
+    if (need > nbytes) {
         torch_set_error("from_blob: buffer too small");
         return NULL;
     }
@@ -625,6 +645,10 @@ torch_tensor *torch_cat(torch_tensor *const *ts, int n, int dim)
 
 int torch_fill_(torch_tensor *t, double value)
 {
+    if (torch_dtype_is_quant(t->dtype)) {
+        torch_set_error("fill_: quantized weights are opaque");
+        return -1;
+    }
     int64_t n = torch_tensor_numel(t);
     if (torch_tensor_is_contiguous(t)) {
         if (t->dtype == TORCH_I64) {
@@ -661,6 +685,10 @@ int torch_zero_(torch_tensor *t)
 
 int torch_copy_(torch_tensor *dst, const torch_tensor *src)
 {
+    if (torch_dtype_is_quant(dst->dtype) || torch_dtype_is_quant(src->dtype)) {
+        torch_set_error("copy_: quantized weights are opaque");
+        return -1;
+    }
     /* broadcast src onto dst's shape */
     if (src->ndim > dst->ndim) {
         torch_set_error("copy_: cannot broadcast to fewer dims");

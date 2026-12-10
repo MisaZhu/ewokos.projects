@@ -5,7 +5,8 @@ vendored), following the `projects/kuda` / `projects/llm` precedent:
 a clearly promised subset, everything else fails honestly. Compute is a
 portable C core (**libtorch.a**) with per-op dispatch to KUDA kernels;
 the Python surface is a static `_torch` CPython extension plus a
-pure-Python `torch` package.
+pure-Python `torch` package. `projects/vLLM` builds its vLLM-compatible
+serving engine on top of this subset.
 
 ## Promise surface
 
@@ -24,6 +25,10 @@ pure-Python `torch` package.
   `torch.nn.functional` mirrors the free functions.
 - **Devices**: `"cpu"` and `"kuda"`; `"cuda"` is an alias for kuda.
   `torch.cuda.is_available()` reports the KUDA backend.
+- **Quantized weights**: `torch.q4_k` / `torch.q6_k` weights-only dtypes —
+  raw ggml Q4_K/Q6_K super-blocks wrapped via `frombuffer(raw, dtype=...)`,
+  opaque to elementwise ops; `linear` consumes them (KUDA
+  `q4k_gemv`/`q6k_gemv`), `t.dequantize()` expands them to fp32.
 - **Persistence**: `torch.save/torch.load` round-trip tensors and
   `state_dict`s (see deviations).
 
@@ -32,7 +37,7 @@ pure-Python `torch` package.
 | Area | Upstream | This subset |
 |---|---|---|
 | autograd | full tape | none: `requires_grad` is a settable flag, `backward()` raises `RuntimeError`, `grad` is `None`, `no_grad()` is a no-op |
-| dtype | many | float32 + int64 only; no dtype inference (`tensor([1,2])` is float32); int64 supports creation/item/tolist/comparison, no arithmetic |
+| dtype | many | float32 + int64 compute, plus weights-only q4_k/q6_k blobs (linear + dequantize only); no dtype inference (`tensor([1,2])` is float32); int64 supports creation/item/tolist/comparison, no arithmetic |
 | device | CUDA/... | `"cpu"`/`"kuda"` (`"cuda"` aliases kuda); tensors always have a host master copy, `.to(device)` retags + clones |
 | save/load | pickle zip | **npz subset** (uncompressed zip of `.npy`, `<f4`/`<i8`, C order, no numpy needed); upstream pickle files are NOT readable |
 | RNG | MT19937/Philox | xorshift64* + Box-Muller; `manual_seed` reproducible within this subset only |
@@ -56,6 +61,7 @@ On `device="kuda"` each covered op runs as upload → kernel → download
 | matmul 2D×2D | `gemm` |
 | matmul 2D×1D | `gemv` |
 | linear (1D/2D input) | `gemv` / `gemm` (+bias) |
+| linear (q4_k/q6_k weight) | `q4k_gemv` / `q6k_gemv` |
 | softmax (last dim) | `softmax` |
 | layer_norm | `layernorm` |
 | rms_norm | `rmsnorm` |
@@ -84,7 +90,7 @@ a weak empty descriptor, so libtorch.a compiles the ops C twins
 | `libs/torch` | libtorch.a: `tensor.c` (lifecycle/views), `cpu_ops.c` (portable ops), `kuda_dev.c` (ctx/module/memory), `dispatch.c` (op→kernel table) |
 | `module/torchmodule.c` | `_torch` CPython extension (static builtin) |
 | `torch/` | pure-Python package: `__init__.py`, `functional.py`, `nn.py`, `_io.py` (npz) |
-| `tests/test_torch.c` | 71-assertion known-value C selftest incl. CPU↔KUDA equivalence |
+| `tests/test_torch.c` | 83-assertion known-value C selftest incl. CPU↔KUDA + quantized-linear equivalence |
 | `scripts/run_host_selftest.sh` | host selftest through the KUDA CPU sim |
 | `examples/mlp.py` | fixed-weight MLP + LayerNorm vs hand-computed reference |
 | `../data/test/pytorch/` | guest Python test suite (`test_torch.py`, 23 tests) + `run_all.py` |

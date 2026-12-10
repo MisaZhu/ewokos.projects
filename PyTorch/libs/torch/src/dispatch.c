@@ -76,6 +76,10 @@ done:
 static torch_tensor *binary(const torch_tensor *a, const torch_tensor *b,
                             int op, const char *kname)
 {
+    if (torch_dtype_is_quant(a->dtype) || torch_dtype_is_quant(b->dtype)) {
+        torch_set_error("elementwise ops reject quantized weights");
+        return NULL;
+    }
     if (a->dtype == TORCH_I64 && b->dtype == TORCH_I64 && op < OP_EQ) {
         torch_set_error("int64 arithmetic is not supported in this subset");
         return NULL;
@@ -336,9 +340,92 @@ torch_tensor *torch_dot(const torch_tensor *a, const torch_tensor *b)
     return m;
 }
 
+/* y[M,N] = x[M,K] @ W[N,K]^T with W in raw Q4_K / Q6_K blocks.  The KUDA
+ * kernels are gemv-only (one x column per launch), so a multi-row x is
+ * served by looping the launch over rows with offset device pointers;
+ * the weight blocks are uploaded once.  K must be a multiple of 256. */
+static torch_tensor *kuda_quant_linear(const torch_tensor *x,
+                                       const torch_tensor *w,
+                                       const torch_tensor *bias)
+{
+    int N = (int)w->shape[0], K = (int)w->shape[1];
+    if (K % 256 != 0)
+        return NULL;                       /* kernel contract; caller falls back */
+    torch_tensor *xc = torch_tensor_contiguous(x);
+    if (!xc)
+        return NULL;
+    int64_t M = torch_tensor_numel(x) / K;
+    int64_t shape[TORCH_MAX_DIMS];
+    for (int i = 0; i < x->ndim; i++)
+        shape[i] = x->shape[i];
+    shape[x->ndim - 1] = N;
+    torch_tensor *out = torch_tensor_new(TORCH_F32, TORCH_KUDA, x->ndim, shape);
+    const char *kname = w->dtype == TORCH_Q4_K ? "q4k_gemv" : "q6k_gemv";
+    size_t wbytes = torch_quant_nbytes(w->dtype, (int64_t)N * K);
+    torch_dptr dw = 0, dx = 0, dy = 0;
+    int rc = -1;
+    if (!out)
+        goto done;
+    if (torch_kuda_upload(torch_tensor_data(w), wbytes, &dw) != 0 ||
+        torch_kuda_upload(torch_tensor_data(xc), (size_t)M * K * 4, &dx) != 0 ||
+        torch_kuda_alloc((size_t)M * N * 4, &dy) != 0)
+        goto done;
+    for (int64_t m = 0; m < M; m++) {
+        torch_dptr dxm = dx + (torch_dptr)m * K * 4;
+        torch_dptr dym = dy + (torch_dptr)m * N * 4;
+        void *p[] = { &dw, &dxm, &dym, &N, &K };
+        if (torch_kuda_launch(kname, grid1d(N), BLOCK, p) != 0)
+            goto done;
+    }
+    if (torch_kuda_download(torch_tensor_data(out), dy,
+                            (size_t)M * N * 4) != 0)
+        goto done;
+    rc = 0;
+done:
+    torch_kuda_release(dw);
+    torch_kuda_release(dx);
+    torch_kuda_release(dy);
+    torch_tensor_release(xc);
+    if (rc != 0) {
+        torch_tensor_release(out);
+        return NULL;
+    }
+    if (bias) {
+        torch_tensor *biased = torch_add(out, bias);
+        torch_tensor_release(out);
+        return biased;
+    }
+    return out;
+}
+
 torch_tensor *torch_linear(const torch_tensor *x, const torch_tensor *w,
                            const torch_tensor *bias)
 {
+    if (torch_dtype_is_quant(w->dtype)) {
+        if (x->dtype != TORCH_F32 || (bias && bias->dtype != TORCH_F32)) {
+            torch_set_error("linear: quantized weight needs float32 input");
+            return NULL;
+        }
+        int N = (int)w->shape[0], K = (int)w->shape[1];
+        if (w->ndim == 2 && x->ndim >= 1 &&
+            x->shape[x->ndim - 1] == K &&
+            (!bias || (bias->ndim == 1 && bias->shape[0] == N))) {
+            if (kuda_live()) {
+                torch_tensor *r = kuda_quant_linear(x, w, bias);
+                if (r)
+                    return r;
+            }
+            /* CPU fallback: expand the blocks, then the fp32 linear */
+            torch_tensor *wf = torch_dequantize(w, TORCH_CPU);
+            if (!wf)
+                return NULL;
+            torch_tensor *r = torch_cpu_linear(x, wf, bias);
+            torch_tensor_release(wf);
+            return r;
+        }
+        torch_set_error("linear: quantized weight shape mismatch");
+        return NULL;
+    }
     if (x->dtype != TORCH_F32 || w->dtype != TORCH_F32 ||
         (bias && bias->dtype != TORCH_F32)) {
         torch_set_error("linear requires float32");
@@ -387,28 +474,42 @@ torch_tensor *torch_linear(const torch_tensor *x, const torch_tensor *w,
 
 /* --- reductions ---------------------------------------------------------- */
 
+static torch_tensor *reduce(const torch_tensor *t, int dim, int keepdim,
+                            int op)
+{
+    if (torch_dtype_is_quant(t->dtype)) {
+        torch_set_error("reductions reject quantized weights");
+        return NULL;
+    }
+    return torch_cpu_reduce(t, dim, keepdim, op);
+}
+
 torch_tensor *torch_sum(const torch_tensor *t, int dim, int keepdim)
 {
-    return torch_cpu_reduce(t, dim, keepdim, RED_SUM);
+    return reduce(t, dim, keepdim, RED_SUM);
 }
 
 torch_tensor *torch_mean(const torch_tensor *t, int dim, int keepdim)
 {
-    return torch_cpu_reduce(t, dim, keepdim, RED_MEAN);
+    return reduce(t, dim, keepdim, RED_MEAN);
 }
 
 torch_tensor *torch_max(const torch_tensor *t, int dim, int keepdim)
 {
-    return torch_cpu_reduce(t, dim, keepdim, RED_MAX);
+    return reduce(t, dim, keepdim, RED_MAX);
 }
 
 torch_tensor *torch_min(const torch_tensor *t, int dim, int keepdim)
 {
-    return torch_cpu_reduce(t, dim, keepdim, RED_MIN);
+    return reduce(t, dim, keepdim, RED_MIN);
 }
 
 torch_tensor *torch_argmax(const torch_tensor *t, int dim, int keepdim)
 {
+    if (torch_dtype_is_quant(t->dtype)) {
+        torch_set_error("reductions reject quantized weights");
+        return NULL;
+    }
     /* whole-tensor argmax on KUDA: read back 4 bytes instead of the vector */
     if (dim < 0 && kuda_ok(t) && kuda_live()) {
         torch_tensor *c = torch_tensor_contiguous(t);

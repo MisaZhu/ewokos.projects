@@ -4,8 +4,10 @@ SYS_DIR = $(ewokos)/system
 BUILD_DIR = $(SYS_DIR)/build_$(ARCH)/$(HW)
 TARGET_DIR = $(BUILD_DIR)
 
-# own headers first, then the staged tree (kuda.h staged by projects/kuda)
-CFLAGS += -I../../include -Isrc -I $(TARGET_DIR)/include
+# own headers first (prepend: the global CFLAGS already carries -I of the
+# staged tree, whose torch.h may be stale), then the staged tree (kuda.h
+# staged by projects/kuda)
+CFLAGS := -I../../include -Isrc $(CFLAGS)
 
 OBJS = $(patsubst src/%.c,$(ARCH)/src/%.o,$(wildcard src/*.c))
 

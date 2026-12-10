@@ -433,6 +433,97 @@ static void test_kuda_equivalence(void)
     torch_tensor_release(ktr);
 }
 
+/* --- weights-only Q4_K / Q6_K ------------------------------------------- */
+
+/* Build a [N,K] quantized weight from deterministic raw super-blocks.  The
+ * block bytes are arbitrary but valid; correctness is checked against the
+ * dequantized fp32 expansion of the very same blocks. */
+static torch_tensor *mkquant(torch_dtype dt, int N, int K, torch_device dev,
+                             unsigned seed)
+{
+    int64_t n = (int64_t)N * K;
+    size_t nb = torch_quant_nbytes(dt, n);
+    size_t blk = dt == TORCH_Q4_K ? 144 : 210;
+    uint8_t *buf = malloc(nb);
+    if (!buf) {
+        printf("alloc failed (quant)\n");
+        exit(2);
+    }
+    int blocks = (int)(n / 256);
+    for (int b = 0; b < blocks; b++) {
+        uint8_t *p = buf + (size_t)b * blk;
+        for (size_t i = 0; i < blk; i++)
+            p[i] = (uint8_t)((seed + b * 7 + i * 3) & 0xFF);
+        if (dt == TORCH_Q4_K) {
+            p[0] = 0x00; p[1] = 0x38;   /* d = 0.5 (f16) */
+            p[2] = 0x00; p[3] = 0x34;   /* dmin = 0.25 */
+        } else {
+            p[208] = 0x00; p[209] = 0x38; /* d = 0.5 */
+        }
+    }
+    int64_t shape[2] = { N, K };
+    return torch_from_blob(dt, dev, 2, shape, buf, nb, free, NULL);
+}
+
+static void test_quantized(void)
+{
+    const int N = 3, K = 256, M = 2;
+    float X[512];
+    for (int i = 0; i < M * K; i++)
+        X[i] = (float)((i % 7) - 3) * 0.1f;
+    torch_tensor *x = mkf(2, (int64_t[]){M, K}, X, TORCH_CPU);
+    float Bb[3] = { 0.5f, -0.25f, 1.0f };
+    torch_tensor *bias = mkf(1, (int64_t[]){N}, Bb, TORCH_CPU);
+
+    torch_dtype dts[2] = { TORCH_Q4_K, TORCH_Q6_K };
+    for (int t = 0; t < 2; t++) {
+        torch_dtype dt = dts[t];
+        torch_tensor *wq = mkquant(dt, N, K, TORCH_CPU, 11 + t);
+        torch_tensor *wf = torch_dequantize(wq, TORCH_CPU);
+        CHECK(wf && wf->dtype == TORCH_F32 &&
+              wf->shape[0] == N && wf->shape[1] == K);
+
+        /* CPU fallback (dequantize + fp32 linear) matches the expansion */
+        torch_tensor *ref = torch_linear(x, wf, bias);
+        torch_tensor *qcpu = torch_linear(x, wq, bias);
+        cmp_tensors(ref, qcpu, 1e-4f, dt == TORCH_Q4_K ? "q4k cpu" : "q6k cpu");
+
+        /* elementwise / reduction ops reject the opaque weight */
+        CHECK(torch_add(wq, wq) == NULL);
+        CHECK(torch_sum(wq, -1, 0) == NULL);
+
+        if (torch_kuda_available()) {
+            torch_tensor *kx = to_kuda(x);
+            torch_tensor *kwq = torch_tensor_to(wq, TORCH_KUDA);
+            torch_tensor *kb = to_kuda(bias);
+            torch_tensor *qk = torch_linear(kx, kwq, kb);
+            cmp_tensors(ref, qk, 1e-3f,
+                        dt == TORCH_Q4_K ? "q4k kuda" : "q6k kuda");
+            /* 1-D input (single token) also dispatches */
+            torch_tensor *x1 = mkf(1, (int64_t[]){K}, X, TORCH_CPU);
+            torch_tensor *kx1 = to_kuda(x1);
+            torch_tensor *ref1 = torch_linear(x1, wf, bias);
+            torch_tensor *qk1 = torch_linear(kx1, kwq, kb);
+            cmp_tensors(ref1, qk1, 1e-3f,
+                        dt == TORCH_Q4_K ? "q4k kuda 1d" : "q6k kuda 1d");
+            torch_tensor_release(kx);
+            torch_tensor_release(kwq);
+            torch_tensor_release(kb);
+            torch_tensor_release(qk);
+            torch_tensor_release(x1);
+            torch_tensor_release(kx1);
+            torch_tensor_release(ref1);
+            torch_tensor_release(qk1);
+        }
+        torch_tensor_release(wq);
+        torch_tensor_release(wf);
+        torch_tensor_release(ref);
+        torch_tensor_release(qcpu);
+    }
+    torch_tensor_release(x);
+    torch_tensor_release(bias);
+}
+
 int main(void)
 {
     test_tensor_basics();
@@ -442,6 +533,7 @@ int main(void)
     test_reductions_cat();
     test_unary_rng();
     test_kuda_equivalence();
+    test_quantized();
     printf("torch selftest: %d passed, %d failed\n", passed, failed);
     return failed ? 1 : 0;
 }

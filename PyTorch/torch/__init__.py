@@ -5,7 +5,8 @@ dispatch to KUDA, everything else runs in portable C.  See
 projects/PyTorch/README.md for the full promise/deviation table.
 
 Deviations from upstream torch worth knowing up front:
-- dtype: float32 and int64 only; no dtype inference (default float32).
+- dtype: float32 and int64 compute; weights-only q4_k/q6_k quantized blobs
+  (linear + dequantize only); no dtype inference (default float32).
 - device: "cpu" and "kuda" ("cuda" is an alias for kuda).
 - no autograd: backward() raises RuntimeError.
 - single-threaded; set_num_threads() is accepted but ignored.
@@ -24,6 +25,10 @@ float32 = _torch.float32
 float = float32          # alias; float64 is NOT supported
 int64 = _torch.int64
 long = int64
+# weights-only quantized dtypes (raw ggml Q4_K / Q6_K super-blocks); opaque
+# to elementwise ops, consumed by linear() and expanded by dequantize().
+q4_k = _torch.q4_k
+q6_k = _torch.q6_k
 
 device = _torch.device
 

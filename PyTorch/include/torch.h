@@ -7,6 +7,13 @@
  * gelu/silu/argmax_f32).  Anything else on a KUDA tensor runs on the CPU
  * against the host master copy (documented hybrid, never silent).
  *
+ * Weights-only quantized dtypes TORCH_Q4_K / TORCH_Q6_K hold raw ggml
+ * super-blocks (256 weights per 144 / 210 bytes) in row-major [N, K]
+ * shape.  They are opaque: only torch_linear (KUDA q4k_gemv / q6k_gemv,
+ * K must be a multiple of 256) and torch_dequantize consume them; every
+ * elementwise / reduction / in-place op rejects them.  .to(device) only
+ * retags the host blob, .to(float32) / torch_dequantize expands to fp32.
+ *
  * Storage model: every tensor keeps its data in host memory; `device`
  * selects where ops execute.  A KUDA op uploads contiguous inputs, launches,
  * and downloads the result.  .to(device) therefore only retags + copies.
@@ -27,7 +34,9 @@ extern "C" {
 
 #define TORCH_MAX_DIMS 8
 
-typedef enum { TORCH_F32 = 0, TORCH_I64 = 1 } torch_dtype;
+typedef enum {
+    TORCH_F32 = 0, TORCH_I64 = 1, TORCH_Q4_K = 2, TORCH_Q6_K = 3
+} torch_dtype;
 typedef enum { TORCH_CPU = 0, TORCH_KUDA = 1 } torch_device;
 
 /* Opaque device pointer (CUdeviceptr) so this header stays KUDA-free. */
@@ -55,6 +64,12 @@ typedef struct torch_tensor {
 const char *torch_last_error(void);
 void torch_set_error(const char *fmt, ...);
 size_t torch_dtype_size(torch_dtype dt);
+
+/* weights-only quantized dtypes (raw ggml blocks, opaque to element ops) */
+int torch_dtype_is_quant(torch_dtype dt);
+size_t torch_quant_nbytes(torch_dtype dt, int64_t n); /* raw block bytes */
+/* expand a quantized weight to a fresh fp32 tensor on dev (same shape) */
+torch_tensor *torch_dequantize(const torch_tensor *t, torch_device dev);
 
 /* lifecycle */
 torch_tensor *torch_tensor_new(torch_dtype dt, torch_device dev,

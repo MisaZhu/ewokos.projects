@@ -116,6 +116,21 @@ $(ARCH)/obj/port/torchmodule.o: ../../PyTorch/module/torchmodule.c
 	$(CC) $(PY_CFLAGS) -c -o $@ $<
 endif
 
+# --- optional _vllm builtin (projects/vLLM) --------------------------------
+# Same idiom as WITH_TORCH: when projects/llm's libllmgguf.a is staged,
+# compile the _vllm bridge (GGUF + tokenizer) into the binary and register
+# it in port/ewokos/config.c via WITH_VLLM.  gguf.h/tok.h are staged into
+# $(BUILD_DIR)/include by the llm libs, already on the include path.
+ifneq ($(wildcard $(BUILD_DIR)/lib/libllmgguf.a),)
+PY_CFLAGS += -DWITH_VLLM
+TARGET_OBJS += $(ARCH)/obj/port/vllmmodule.o
+VLLM_LIBS = -lllmgguf -lllmtok
+
+$(ARCH)/obj/port/vllmmodule.o: ../../vLLM/module/vllmmodule.c
+	@mkdir -p $(dir $@)
+	$(CC) $(PY_CFLAGS) -c -o $@ $<
+endif
+
 TASK = $(TARGET_DIR)/bin/python$(VERSION)
 STDLIB = $(TARGET_DIR)/lib/python$(VERSION)
 
@@ -125,7 +140,7 @@ all: $(TASK) install-lib
 $(TASK): $(TARGET_OBJS)
 	@mkdir -p $(dir $@)
 	$(LD) -Ttext=100 $(TARGET_OBJS) -o $@ -L$(BUILD_DIR)/lib \
-		--start-group -lewoksys -lc -lgloss -lz -lopenlibm -lsocket $(TORCH_LIBS) --end-group
+		--start-group -lewoksys -lc -lgloss -lz -lopenlibm -lsocket $(TORCH_LIBS) $(VLLM_LIBS) --end-group
 
 $(ARCH)/obj/%.o: $(UPSTREAM)/%.c
 	@mkdir -p $(dir $@)
