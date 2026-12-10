@@ -22,6 +22,10 @@ ifeq ($(HW),8gen3)
 GPU_LIBS = -lkudabsp -lg2dclient -u kuda_backend_bsp -u kuda_sim_module_ops
 KUDA_BSP_LIB = $(BUILD_DIR)/lib/libkudabsp.a
 endif
+ifeq ($(HW),k3)
+GPU_LIBS = -lkudabsp
+KUDA_BSP_LIB = $(BUILD_DIR)/lib/libkudabsp.a
+endif
 
 all: $(TASK)
 
@@ -40,6 +44,11 @@ ifeq ($(HW),orin.nano)
 .PHONY: $(KUDA_LIB) $(KUDA_BSP_LIB)
 $(KUDA_LIB) $(KUDA_BSP_LIB):
 	$(MAKE) -C $(EWOKOS_ROOT_DIR)/hardwares/nvidia/orin.nano/system/libs/kuda HW=$(HW) ARCH=$(ARCH)
+endif
+ifeq ($(HW),k3)
+.PHONY: $(KUDA_LIB) $(KUDA_BSP_LIB)
+$(KUDA_LIB) $(KUDA_BSP_LIB):
+	$(MAKE) -C $(EWOKOS_ROOT_DIR)/hardwares/spacemit.k3/system/libs/kuda HW=$(HW) ARCH=$(ARCH)
 endif
 
 $(TASK): $(TASK_OBJS) $(KUDA_LIB) $(KUDA_BSP_LIB) llm_libs $(SDK_DIR)/lib/libewoksys.a

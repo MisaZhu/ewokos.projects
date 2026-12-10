@@ -1285,6 +1285,7 @@ static void resolve_cubin(const char *arg, char *path, size_t cap)
     size_t alen = strlen(arg);
     if ((alen > 6 && strcmp(arg + alen - 6, ".cubin") == 0) ||
         (alen > 7 && strcmp(arg + alen - 7, ".fatbin") == 0) ||
+        (alen > 5 && strcmp(arg + alen - 5, ".a100") == 0) ||
         (alen > 4 && strcmp(arg + alen - 4, ".q8b") == 0))
         snprintf(path, cap, "%s", arg);
     else

@@ -10,6 +10,8 @@
 #endif
 #include <stdint.h>
 #include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -29,6 +31,9 @@ __global__ void rmsnorm(const float *x, const float *gamma, float *y,
     for (int j = 0; j < cols; j++)
         ss += xr[j] * xr[j];
     float inv = 1.0f / sqrtf(ss / (float)cols + eps);
+    if (row == 0 && getenv("LLM_DBG"))
+        printf("DBG rmsnorm ss=%.6g cols=%d eps=%.6g inv=%.6g xr0=%.6g\n",
+               ss, cols, eps, inv, xr[0]);
     for (int j = 0; j < cols; j++)
         yr[j] = gamma[j] * xr[j] * inv;
 }
