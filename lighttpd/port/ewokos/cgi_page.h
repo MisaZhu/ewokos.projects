@@ -3,8 +3,8 @@
  * (sysinfo/top/svcinfo), matching www/index.html's desktop look.
  * Both pull the same stylesheet (/style.css, installed by install-data);
  * this header only emits the markup skeleton around the tool listing:
- * menu bar, a terminal-style window (title bar + dark pre body) and a
- * taskbar with the way back to the desktop.
+ * menu bar, a top taskbar with the way back to the desktop, and a
+ * terminal-style window (title bar + dark pre body).
  *
  * Usage: cgi_head(...) -> fflush(stdout) -> fork/exec the tool with
  * stdout inherited -> waitpid -> cgi_tail(...).  The fflush between
@@ -33,7 +33,14 @@ static void cgi_head(const char* title, const char* app, const char* cmd) {
            "<span class=\"badge live\">LIVE · 3s</span>"
            "<a class=\"backlink\" href=\"/\">Desktop</a>"
            "</div>\n", app);
-    printf("<div class=\"desktop wide\"><div class=\"window\">"
+    printf("<div class=\"desktop wide\">"
+           "<div class=\"taskbar\">"
+           "<a class=\"startbtn\" href=\"/\">EwokOS</a>"
+           "<span class=\"task\">%s · auto-refresh 3s</span>"
+           "<span class=\"spacer\"></span>"
+           "<span class=\"hint\">served by lighttpd · TLS by wolfSSL</span>"
+           "</div>\n", cmd);
+    printf("<div class=\"window\">"
            "<div class=\"titlebar\">"
            "<span class=\"dots\"><span class=\"dot r\"></span><span class=\"dot y\"></span>"
            "<span class=\"dot g\"></span></span>"
@@ -44,14 +51,8 @@ static void cgi_head(const char* title, const char* app, const char* cmd) {
            "<div class=\"winbody term\"><pre class=\"listing\">\n", title, cmd);
 }
 
-static void cgi_tail(const char* cmd) {
-    printf("</pre></div></div>"
-           "<div class=\"taskbar\">"
-           "<a class=\"startbtn\" href=\"/\">EwokOS</a>"
-           "<span class=\"task\">%s · auto-refresh 3s</span>"
-           "<span class=\"spacer\"></span>"
-           "<span class=\"hint\">served by lighttpd · TLS by wolfSSL</span>"
-           "</div></div></body></html>\n", cmd);
+static void cgi_tail(void) {
+    printf("</pre></div></div></div></body></html>\n");
 }
 
 #endif /* CGI_PAGE_H */

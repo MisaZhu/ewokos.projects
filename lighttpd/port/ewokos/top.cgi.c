@@ -31,7 +31,7 @@ int main(void) {
         printf("fork failed\n");
     }
 
-    cgi_tail("/bin/top -l");
+    cgi_tail();
     fflush(stdout);
     return 0;
 }

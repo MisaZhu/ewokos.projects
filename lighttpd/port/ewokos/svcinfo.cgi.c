@@ -31,7 +31,7 @@ int main(void) {
         printf("fork failed\n");
     }
 
-    cgi_tail("/bin/svcinfo -2");
+    cgi_tail();
     fflush(stdout);
     return 0;
 }

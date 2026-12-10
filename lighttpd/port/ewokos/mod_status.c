@@ -2,7 +2,7 @@
  * Port-local copy of upstream src/mod_status.c (upstream stays at zero
  * local diff).  Port change: the HTML status page is wrapped in the same
  * EwokOS web-desktop chrome as www/index.html and the listing CGIs --
- * menu bar, a titled window and a taskbar -- and pulls the shared
+ * menu bar, a top taskbar and a titled window -- and pulls the shared
  * /style.css instead of the upstream inline <style>.  The sort script,
  * refresh handling and all statistics logic are untouched.
  */
@@ -407,7 +407,14 @@ static handler_t mod_status_handle_server_status_html(server *srv, request_st * 
 				 "<span class=\"badge\">mod_status</span>"
 				 "<a class=\"backlink\" href=\"/\">Desktop</a>"
 				 "</div>\n"
-				 "<div class=\"desktop wide\"><div class=\"window\">"
+				 "<div class=\"desktop wide\">"
+				 "<div class=\"taskbar\">"
+				 "<a class=\"startbtn\" href=\"/\">EwokOS</a>"
+				 "<span class=\"task\">mod_status · /server-status</span>"
+				 "<span class=\"spacer\"></span>"
+				 "<span class=\"hint\">served by lighttpd · TLS by wolfSSL</span>"
+				 "</div>"
+				 "<div class=\"window\">"
 				 "<div class=\"titlebar\">"
 				 "<span class=\"dots\"><span class=\"dot r\"></span><span class=\"dot y\"></span>"
 				 "<span class=\"dot g\"></span></span>"
@@ -579,13 +586,7 @@ static handler_t mod_status_handle_server_status_html(server *srv, request_st * 
 
 	http_chunk_append_mem(r, CONST_STR_LEN(
 		      "</table>\n"
-		      "</div></div>"
-		      "<div class=\"taskbar\">"
-		      "<a class=\"startbtn\" href=\"/\">EwokOS</a>"
-		      "<span class=\"task\">mod_status · /server-status</span>"
-		      "<span class=\"spacer\"></span>"
-		      "<span class=\"hint\">served by lighttpd · TLS by wolfSSL</span>"
-		      "</div></div></body></html>\n"
+		      "</div></div></div></body></html>\n"
 		      ));
 
 	http_header_response_set(r, HTTP_HEADER_CONTENT_TYPE, CONST_STR_LEN("Content-Type"), CONST_STR_LEN("text/html"));
