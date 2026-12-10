@@ -377,8 +377,9 @@
 /* #undef HAVE_SETGROUPS */
 /* #undef HAVE_INITGROUPS */
 /* #undef HAVE_GETLOGIN */
-/* #undef HAVE_GETPWENT */
-/* #undef HAVE_GETGRENT */
+/* libc parses /etc/passwd and /etc/group with the full *ent family */
+#define HAVE_GETPWENT 1
+#define HAVE_GETGRENT 1
 /* #undef HAVE_GETSPENT */
 /* #undef HAVE_GETSPNAM */
 /* #undef HAVE_SHADOW_H */
