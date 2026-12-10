@@ -82,8 +82,9 @@ TASK = $(TARGET_DIR)/sbin/lighttpd
 SYSINFO_CGI = $(TARGET_DIR)/www/cgi-bin/sysinfo.cgi
 TOP_CGI = $(TARGET_DIR)/www/cgi-bin/top.cgi
 SVCINFO_CGI = $(TARGET_DIR)/www/cgi-bin/svcinfo.cgi
+TERM_CGI = $(TARGET_DIR)/www/cgi-bin/term.cgi
 
-all: $(TASK) $(SYSINFO_CGI) $(TOP_CGI) $(SVCINFO_CGI) install-data
+all: $(TASK) $(SYSINFO_CGI) $(TOP_CGI) $(SVCINFO_CGI) $(TERM_CGI) install-data
 
 # SDK prerequisites: wolfssl/socket come from the system network libs (build
 # them on demand like projects/git does for libtinyhttpsc); libz/libewoksys
@@ -136,8 +137,9 @@ $(ARCH)/src/server.o: $(GEN)/versionstamp.h
 $(ARCH)/src/configfile.o: $(GEN)/configparser.h
 
 # CGI programs: EwokOS execve() has no shebang support, so they are real ELFs.
-# sysinfo page: execs /bin/sysinfo -l (built by system/basic/bin/sysinfo).
-$(SYSINFO_CGI): $(PORT)/sysinfo.cgi.c $(PORT)/cgi_page.h $(BUILD_DIR)/lib/libewoksys.a
+# sysinfo page: serves www/sysinfo.html; ?j=1 execs /bin/sysinfo -j (JSON
+# feed for the console-layout dashboard, built by system/basic/bin/sysinfo).
+$(SYSINFO_CGI): $(PORT)/sysinfo.cgi.c $(BUILD_DIR)/lib/libewoksys.a
 	@mkdir -p $(dir $@) $(ARCH)
 	$(CC) $(CFLAGS) -c -o $(ARCH)/sysinfo.cgi.o $(PORT)/sysinfo.cgi.c
 	$(LD) -Ttext=100 $(ARCH)/sysinfo.cgi.o -o $@ $(LDFLAGS) $(EWOK_LIBC)
@@ -150,11 +152,19 @@ $(TOP_CGI): $(PORT)/top.cgi.c $(PORT)/cgi_page.h $(BUILD_DIR)/lib/libewoksys.a
 	$(LD) -Ttext=100 $(ARCH)/top.cgi.o -o $@ $(LDFLAGS) $(EWOK_LIBC)
 	chmod 755 $@
 
-# svcinfo page: execs /bin/svcinfo -2 (two columns, no pagination).
-$(SVCINFO_CGI): $(PORT)/svcinfo.cgi.c $(PORT)/cgi_page.h $(BUILD_DIR)/lib/libewoksys.a
+# svcinfo page: serves www/svcinfo.html; ?j=1 execs /bin/svcinfo -j.
+$(SVCINFO_CGI): $(PORT)/svcinfo.cgi.c $(BUILD_DIR)/lib/libewoksys.a
 	@mkdir -p $(dir $@) $(ARCH)
 	$(CC) $(CFLAGS) -c -o $(ARCH)/svcinfo.cgi.o $(PORT)/svcinfo.cgi.c
 	$(LD) -Ttext=100 $(ARCH)/svcinfo.cgi.o -o $@ $(LDFLAGS) $(EWOK_LIBC)
+	chmod 755 $@
+
+# web terminal backend: sessiond auth + per-request /bin/shell -c with a
+# session-file cwd (see port/ewokos/term.cgi.c and www/term.html).
+$(TERM_CGI): $(PORT)/term.cgi.c $(BUILD_DIR)/lib/libewoksys.a
+	@mkdir -p $(dir $@) $(ARCH)
+	$(CC) $(CFLAGS) -c -o $(ARCH)/term.cgi.o $(PORT)/term.cgi.c
+	$(LD) -Ttext=100 $(ARCH)/term.cgi.o -o $@ $(LDFLAGS) $(EWOK_LIBC)
 	chmod 755 $@
 
 # Runtime data: config, docroot and a demo TLS certificate (wolfSSL test
@@ -167,16 +177,20 @@ install-data:
 	cp etc/lighttpd.conf $(TARGET_DIR)/etc/lighttpd.conf
 	cp www/index.html $(TARGET_DIR)/www/index.html
 	cp www/style.css $(TARGET_DIR)/www/style.css
+	cp www/term.html $(TARGET_DIR)/www/term.html
+	cp www/sysinfo.html $(TARGET_DIR)/www/sysinfo.html
+	cp www/svcinfo.html $(TARGET_DIR)/www/svcinfo.html
 	cp $(WOLFSSL_CERTS)/server-cert.pem $(TARGET_DIR)/etc/lighttpd/server-cert.pem
 	cp $(WOLFSSL_CERTS)/server-key.pem $(TARGET_DIR)/etc/lighttpd/server-key.pem
 
 clean:
 	rm -rf $(ARCH)
-	rm -f $(TASK) $(SYSINFO_CGI) $(TOP_CGI) $(SVCINFO_CGI)
+	rm -f $(TASK) $(SYSINFO_CGI) $(TOP_CGI) $(SVCINFO_CGI) $(TERM_CGI)
 	rm -f $(TARGET_DIR)/etc/lighttpd.conf $(TARGET_DIR)/www/index.html \
-		$(TARGET_DIR)/www/style.css
+		$(TARGET_DIR)/www/style.css $(TARGET_DIR)/www/term.html \
+		$(TARGET_DIR)/www/sysinfo.html $(TARGET_DIR)/www/svcinfo.html
 	rm -f $(TARGET_DIR)/www/cgi-bin/sysinfo.cgi $(TARGET_DIR)/www/cgi-bin/top.cgi \
-		$(TARGET_DIR)/www/cgi-bin/svcinfo.cgi
+		$(TARGET_DIR)/www/cgi-bin/svcinfo.cgi $(TARGET_DIR)/www/cgi-bin/term.cgi
 	rm -rf $(TARGET_DIR)/etc/lighttpd
 
 .PHONY: all clean install-data
