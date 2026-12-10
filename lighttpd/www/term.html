@@ -131,14 +131,14 @@
         <button type="submit" id="loginbtn">Login</button>
         <p class="loginerr" id="loginerr"></p>
         <p class="loginhint">Same accounts as the console / SSH. Commands run
-        one-shot on the device; full-screen apps (sysinfo, svcinfo) open their
-        live console view — q/ESC returns, <b>-l/-2/-j</b> stay plain text.</p>
+        one-shot on the device; full-screen apps (sysinfo, svcinfo, top) open
+        their live console view — q/ESC returns, <b>-l/-2/-j</b> stay plain text.</p>
       </form>
     </div>
 
     <div class="livebar" id="livebar">
       <span class="tag" id="livetag">sysinfo</span>
-      <span>console layout · 1s refresh · keys work</span>
+      <span id="livehint">console layout · 1s refresh · keys work</span>
       <button class="exit" id="liveexit" type="button">q / ESC · back to shell</button>
     </div>
 
@@ -226,19 +226,24 @@
 
   /* ---- live console view for full-screen apps ---- */
 
-  var LIVE_APPS = { sysinfo: '/cgi-bin/sysinfo.cgi', svcinfo: '/cgi-bin/svcinfo.cgi' };
+  var LIVE_APPS = { sysinfo: '/cgi-bin/sysinfo.cgi', svcinfo: '/cgi-bin/svcinfo.cgi',
+                    top: '/cgi-bin/top.cgi' };
   var liveWant = '', liveRetry = 0;
   function liveTarget(line) {
     if (/[;|>&]/.test(line)) return null;   /* pipelines stay on the pipe */
     var m = line.match(/^(\S+)([\s\S]*)$/);
     if (!m || !LIVE_APPS[m[1]]) return null;
     if (/(^|\s)-(l|2|j)(\s|$)/.test(m[2])) return null;  /* text modes stay */
-    return { app: m[1], url: LIVE_APPS[m[1]] };
+    var url = LIVE_APPS[m[1]];
+    if (m[1] === 'top' && /(^|\s)-t(\s|$)/.test(m[2])) url += '?t=1';
+    return { app: m[1], url: url };
   }
   function enterLive(live) {
     win.classList.add('live');
+    var rate = live.app === 'top' ? '2s' : '1s';  /* console default delays */
     $('livetag').textContent = live.app;
-    $('taskchip').textContent = 'live · ' + live.app + ' · 1s refresh';
+    $('livehint').textContent = 'console layout · ' + rate + ' refresh · keys work';
+    $('taskchip').textContent = 'live · ' + live.app + ' · ' + rate + ' refresh';
     liveWant = live.url; liveRetry = 0;
     frame.src = live.url;
   }
@@ -355,7 +360,7 @@
     append('EwokOS web console — ' + S.user + ' signed in.\n', 'ok');
     append('cwd ' + S.cwd + ' · commands run on the device · Ctrl+L clears, ' +
            'Up/Down history, exit logs out.\n', 'dim');
-    append('sysinfo / svcinfo open their live console view · q/ESC back.\n\n', 'dim');
+    append('sysinfo / svcinfo / top open their live console view · q/ESC back.\n\n', 'dim');
   }
 
   /* ---- login / logout ---- */

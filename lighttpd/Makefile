@@ -145,8 +145,9 @@ $(SYSINFO_CGI): $(PORT)/sysinfo.cgi.c $(BUILD_DIR)/lib/libewoksys.a
 	$(LD) -Ttext=100 $(ARCH)/sysinfo.cgi.o -o $@ $(LDFLAGS) $(EWOK_LIBC)
 	chmod 755 $@
 
-# top page: execs /bin/top -l (one-shot full listing, no paging).
-$(TOP_CGI): $(PORT)/top.cgi.c $(PORT)/cgi_page.h $(BUILD_DIR)/lib/libewoksys.a
+# top page: serves www/top.html; ?j=1 execs /bin/top -j (add &t=1 for the
+# thread view), the JSON feed for the console-layout process dashboard.
+$(TOP_CGI): $(PORT)/top.cgi.c $(BUILD_DIR)/lib/libewoksys.a
 	@mkdir -p $(dir $@) $(ARCH)
 	$(CC) $(CFLAGS) -c -o $(ARCH)/top.cgi.o $(PORT)/top.cgi.c
 	$(LD) -Ttext=100 $(ARCH)/top.cgi.o -o $@ $(LDFLAGS) $(EWOK_LIBC)
@@ -180,6 +181,7 @@ install-data:
 	cp www/term.html $(TARGET_DIR)/www/term.html
 	cp www/sysinfo.html $(TARGET_DIR)/www/sysinfo.html
 	cp www/svcinfo.html $(TARGET_DIR)/www/svcinfo.html
+	cp www/top.html $(TARGET_DIR)/www/top.html
 	cp $(WOLFSSL_CERTS)/server-cert.pem $(TARGET_DIR)/etc/lighttpd/server-cert.pem
 	cp $(WOLFSSL_CERTS)/server-key.pem $(TARGET_DIR)/etc/lighttpd/server-key.pem
 
@@ -188,7 +190,8 @@ clean:
 	rm -f $(TASK) $(SYSINFO_CGI) $(TOP_CGI) $(SVCINFO_CGI) $(TERM_CGI)
 	rm -f $(TARGET_DIR)/etc/lighttpd.conf $(TARGET_DIR)/www/index.html \
 		$(TARGET_DIR)/www/style.css $(TARGET_DIR)/www/term.html \
-		$(TARGET_DIR)/www/sysinfo.html $(TARGET_DIR)/www/svcinfo.html
+		$(TARGET_DIR)/www/sysinfo.html $(TARGET_DIR)/www/svcinfo.html \
+		$(TARGET_DIR)/www/top.html
 	rm -f $(TARGET_DIR)/www/cgi-bin/sysinfo.cgi $(TARGET_DIR)/www/cgi-bin/top.cgi \
 		$(TARGET_DIR)/www/cgi-bin/svcinfo.cgi $(TARGET_DIR)/www/cgi-bin/term.cgi
 	rm -rf $(TARGET_DIR)/etc/lighttpd

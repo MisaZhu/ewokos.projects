@@ -35,8 +35,10 @@
   .panel.mem { border-right: 1px solid #3c5a54; padding-right: 12px; }
   .panel.cpu { padding-left: 13px; }
   .prow { white-space: pre; }
+  .brow { padding-left: 1ch; }   /* console draws the bar at x=1 */
   .lbl { display: inline-block; width: 14ch; color: #9fd0c6; }
   .panel.cpu .lbl { width: 7ch; }
+  .panel.cpu .bar { margin-left: 1ch; }
   .val { color: #eaf5f0; font-variant-numeric: tabular-nums; }
   .bar { color: #6b8f87; letter-spacing: 0; }
   .bar .fill { color: #eaf5f0; }
@@ -109,13 +111,12 @@
         <div class="panel mem">
           <div class="prow hdr"> MEMORY</div>
           <div class="prow bold"><span class="lbl"> used</span><span class="val" id="mem-used">—</span></div>
-          <div class="prow"><span class="lbl"></span><span class="bar" id="mem-bar"></span></div>
+          <div class="prow brow"><span class="bar" id="mem-bar"></span></div>
           <div class="prow"><span class="lbl"> kernel</span><span class="val" id="mem-core">—</span></div>
           <div class="prow"><span class="lbl"> heap</span><span class="val" id="mem-heap">—</span></div>
           <div class="prow"><span class="lbl">   kmalloc</span><span class="val" id="mem-kmalloc">—</span></div>
           <div class="prow"><span class="lbl">   dma</span><span class="val" id="mem-dma">—</span></div>
           <div class="prow"><span class="lbl">   shm</span><span class="val" id="mem-shm">—</span></div>
-          <div class="prow"><span class="lbl"> firmware</span><span class="val" id="mem-fw">—</span></div>
           <div class="prow"><span class="lbl"> free</span><span class="val" id="mem-free">—</span></div>
         </div>
         <div class="panel cpu">
@@ -132,8 +133,8 @@
         <div class="prow"><span class="lbl"> allocable</span><span class="val" id="map-alloc">—</span></div>
         <div class="prow"><span class="lbl"> dma_base</span><span class="val" id="map-dma">—</span></div>
         <div class="prow"><span class="lbl"> mmio_base</span><span class="val" id="map-mmio">—</span></div>
+        <div class="prow" id="row-firmware" hidden><span class="lbl"> fw-owned</span><span class="val" id="map-firmware"></span></div>
         <div class="prow" id="row-reserved" hidden><span class="lbl"> reserved</span><span class="val" id="map-reserved"></span></div>
-        <div class="prow" id="row-gap" hidden><span class="lbl"> hand-off</span><span class="val" id="map-gap"></span></div>
       </div>
 
       <div class="foot" id="foot"> phy —  usable —  managed —  (1s refresh)</div>
@@ -147,11 +148,31 @@
 (function () {
   'use strict';
   var FEED = '/cgi-bin/sysinfo.cgi?j=1';
-  var BAR_W = 32;               /* memory bar width in chars */
+  var lastData = null, probe = null;
   var prevSvc = null, svcRate = 0;
   var timer = null;
 
   var $ = function (id) { return document.getElementById(id); };
+  var dash = $('dash');
+
+  /* the console draws the memory bar colw-3 chars wide, colw being half
+     the terminal width, so the bar stretches with the window; mirror
+     that by measuring the panel in char widths, not a fixed 32 */
+  function charWidth() {
+    if (!probe) {
+      probe = document.createElement('span');
+      probe.style.cssText = 'position:absolute;visibility:hidden;white-space:pre;';
+      probe.textContent = '0000000000';
+      dash.appendChild(probe);
+    }
+    return probe.getBoundingClientRect().width / 10 || 7.5;
+  }
+  function memBarWidth() {
+    var panel = document.querySelector('.panel.mem');
+    var pad = parseFloat(getComputedStyle(panel).paddingRight) || 0;
+    var cols = Math.floor((panel.clientWidth - pad) / charWidth());
+    return Math.max(8, cols - 3);
+  }
 
   /* same descriptions as the curses view */
   function memDesc(n) {
@@ -188,6 +209,7 @@
   function addr(h) { return '0x' + h; }
 
   function render(d) {
+    lastData = d;
     var m = d.mem, mp = d.map;
     var mpct = pct(m.used, m.managed);
 
@@ -203,14 +225,13 @@
       '  svc ' + cntDesc(d.svc_total) + ' (+' + cntDesc(svcRate) + '/s)';
 
     $('mem-used').textContent = memDesc(m.used) + '/' + memDesc(m.managed) + ' (' + mpct + '%)';
-    $('mem-bar').innerHTML = barHtml(BAR_W, mpct);
+    $('mem-bar').innerHTML = barHtml(memBarWidth(), mpct);
     $('mem-core').textContent = memDesc(m.core);
     $('mem-heap').textContent = memDesc(m.heap_used) + '/' + memDesc(m.heap_total);
     $('mem-kmalloc').textContent = memDesc(m.kmalloc_used) + '/' + memDesc(m.kmalloc_cap);
     $('mem-dma').textContent = memDesc(m.dma_used) + '/' + memDesc(m.dma_size) +
       ' (' + pct(m.dma_used, m.dma_size) + '%)';
     $('mem-shm').textContent = memDesc(m.shm);
-    $('mem-fw').textContent = memDesc(m.firmware);
     $('mem-free').textContent = memDesc(m.free);
 
     /* per-core busy bars, 10 chars wide like the console */
@@ -232,13 +253,19 @@
       ' (free ' + memDesc(m.free_alloc) + '/' + memDesc(m.heap_total) + ')';
     $('map-dma').textContent = 'phy ' + addr(mp.dma_phy) + ' V ' + addr(mp.dma_v);
     $('map-mmio').textContent = 'phy ' + addr(mp.mmio_phy) + ' V ' + addr(mp.mmio_v);
+    /* firmware-owned holes are not OS memory: described in the map,
+       never listed in the used/free breakdown (mirrors the console) */
+    $('row-firmware').hidden = !(m.firmware > 0);
+    if (m.firmware > 0) {
+      var holes = m.firmware > m.gap ? m.firmware - m.gap : 0;
+      $('map-firmware').textContent = memDesc(m.firmware) + ' (hand-off ' +
+        memDesc(m.gap) + ' + fw holes ' + memDesc(holes) + '; not OS memory)';
+    }
     $('row-reserved').hidden = !(m.reserved > 0);
     if (m.reserved > 0)
       $('map-reserved').textContent = addr(mp.alloc_top) + ' ~ ' + addr(mp.reserved_end) +
         ' (' + memDesc(m.reserved) + ')';
-    $('row-gap').hidden = !(m.gap > 0);
-    if (m.gap > 0)
-      $('map-gap').textContent = memDesc(m.gap) + ' below core (firmware, not kernel)';
+    /* hand-off gap detail already folded into the fw-owned row above */
 
     $('foot').textContent = ' phy ' + memDesc(m.phy_total) + '  usable ' + memDesc(m.usable) +
       '  managed ' + memDesc(m.managed) + '  (1s refresh)';
@@ -265,6 +292,9 @@
     };
     xhr.send();
   }
+  window.addEventListener('resize', function () {
+    if (lastData) render(lastData);
+  });
   tick();
 })();
 </script>
