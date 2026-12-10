@@ -27,7 +27,8 @@ DIRS = sdl2 \
 	git \
 	lighttpd \
 	nx11 \
-	re3
+	re3 \
+	python
 
 # qt needs the Qt tree that projects/qt/build.sh produces; if it is missing for
 # the current ARCH/HW, qt's Makefile now runs build.sh automatically and then
