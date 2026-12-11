@@ -1313,10 +1313,30 @@ static void k_rope(CUdeviceptr x, int rows, int heads, int pos0)
         /* interleaved pairs; llama3 scaling divides pair j by ff[j]
          * (all-ones buffer when the model has no rope_freqs tensor) */
         CUdeviceptr ff = E.has_rope_freqs ? w_rope_freqs.ptr : d_ff_ones;
+        if (getenv("LLM_DBG")) {
+            static int rope_dbg = 0;
+            if (!rope_dbg) {
+                rope_dbg = 1;
+                float ffh[8];
+                kuMemcpyDtoH(ffh, ff, 8 * 4);
+                printf("DBG rope PAIR hasfreq=%d cols=%d base=%g ff[0..3]=%g %g %g %g\n",
+                       E.has_rope_freqs, cols, base, ffh[0], ffh[1], ffh[2], ffh[3]);
+            }
+        }
         void *p[7] = { &x, &rows, &cols, &heads, &pos0, &base, &ff };
         launch1d(f_rope, rows * (cols / 2), 64, p);
     } else if (E.has_rope_freqs) {
         CUdeviceptr ff = w_rope_freqs.ptr;
+        if (getenv("LLM_DBG")) {
+            static int rope_dbg = 0;
+            if (!rope_dbg) {
+                rope_dbg = 1;
+                float ffh[8];
+                kuMemcpyDtoH(ffh, ff, 8 * 4);
+                printf("DBG rope cols=%d base=%g ff[0..3]=%g %g %g %g\n",
+                       cols, base, ffh[0], ffh[1], ffh[2], ffh[3]);
+            }
+        }
         void *p[7] = { &x, &rows, &cols, &heads, &pos0, &base, &ff };
         launch1d(f_rope, rows * (cols / 2), 64, p);
     } else {
@@ -1687,6 +1707,22 @@ static void post_final_softcap(float *logits)
 static void step4(int tok, int pos, float *logits);
 static void step35(int tok, int pos, float *logits);
 
+static void dbg_nan(const char *tag, CUdeviceptr p, int n) {
+    if (!getenv("LLM_DBG")) return;
+    float *h = malloc((size_t)n * 4);
+    if (!h) return;
+    kuMemcpyDtoH(h, p, (size_t)n * 4);
+    int nnan = 0, ninf = 0; double mx = 0;
+    for (int i = 0; i < n; i++) {
+        if (isnan(h[i])) nnan++;
+        else if (isinf(h[i])) ninf++;
+        else if (fabs(h[i]) > mx) mx = fabs(h[i]);
+    }
+    printf("DBG chk %-10s n=%d nan=%d inf=%d absmax=%.4g [0]=%.4g\n",
+           tag, n, nnan, ninf, mx, h[0]);
+    free(h);
+}
+
 static void step(int tok, int pos, float *logits)
 {
     if (is_g4()) {
@@ -1700,6 +1736,7 @@ static void step(int tok, int pos, float *logits)
     int E_ = cfg->n_embd, FF = cfg->n_ff;
     int QD = cfg->n_head * cfg->head_dim, KD = cfg->n_head_kv * cfg->head_dim;
     emb_row(tok, dx);
+    dbg_nan("emb", dx, E_);
     if (ad->embd_scale)
         k_mul(dx, d_escale, dx, E_);
     CUdeviceptr xs = dx;
@@ -1712,6 +1749,8 @@ static void step(int tok, int pos, float *logits)
      * FFN norm inside the layer, the next layer's (or the output) norm at
      * its end.  Only the first attention norm stands alone. */
     k_rms(xs, w_attn_norm[0].ptr, dxn, 1, E_);
+    dbg_nan("gamma0", w_attn_norm[0].ptr, E_);
+    dbg_nan("rms0", dxn, E_);
     for (int l = 0; l < cfg->n_layers; l++) {
         CUdeviceptr dk = dK + ((size_t)l * kv_layer_stride() +
                                (size_t)pos * KD) * 4;
@@ -1763,9 +1802,12 @@ static void step(int tok, int pos, float *logits)
         }
         if (!rope_done)
             k_rope_qk(dq, dk, pos);
+        if (l == 0) { dbg_nan("qkv", dq, QD); dbg_nan("rope", dq, QD); }
         k_gqa(dq, dK + (size_t)l * kv_layer_stride() * 4,
               dV + (size_t)l * kv_layer_stride() * 4, dao, pos + 1);
+        if (l == 0) dbg_nan("gqa", dao, QD);
         w_gemv(&w_o[l], dao, dao2, E_, QD);
+        if (l == 0) dbg_nan("o_proj", dao2, E_);
         if (ad->post_norms)
             k_rms(dao2, w_attn_post_norm[l].ptr, dao2, 1, E_);
         int ffg = (FF + 15) / 16;
@@ -1785,6 +1827,7 @@ static void step(int tok, int pos, float *logits)
             launch1d(ffn_an, warps * 32, warps == 128 ? 512 : 256, p);
         } else {
             k_add_rms(xs, dao2, dx2, w_ffn_norm[l].ptr, dxn2, E_);
+            if (l == 0) dbg_nan("ffn_norm", dxn2, E_);
             if (ad->fused_gate_up) {
                 w_gemv(&w_gate_up[l], dxn2, dgu, 2 * FF, E_);
                 k_silu_mul(dgu, dgu + (size_t)FF * 4, dhid, FF);
@@ -1793,10 +1836,13 @@ static void step(int tok, int pos, float *logits)
                 CUdeviceptr yg[2] = { dgate, dup };
                 int ng[2] = { FF, FF };
                 w_gemv_n(wg, yg, ng, 2, dxn2, E_, -1);
+                if (l == 0) dbg_nan("gate", dgate, FF);
                 k_silu_mul(dgate, dup, dhid, FF);
             }
+            if (l == 0) dbg_nan("silu_mul", dhid, FF);
         }
         w_gemv(&w_down[l], dhid, dff, E_, FF);
+        if (l == 0) dbg_nan("down", dff, E_);
         if (ad->post_norms)
             k_rms(dff, w_ffn_post_norm[l].ptr, dff, 1, E_);
         CUdeviceptr xo = (l & 1) ? dxb : dxa;
@@ -1817,7 +1863,58 @@ static void step(int tok, int pos, float *logits)
     if (!logits)
         return;
     const weight *head = w_output.ti ? &w_output : &w_emb;
+    if (getenv("LLM_DBG")) {
+        static int hid_step = 0;
+        int E = cfg->n_embd;
+        float *h = malloc((size_t)E * 4);
+        if (h) {
+            kuCtxSynchronize();
+            usleep(2000);
+            kuMemcpyDtoH(h, dxn, (size_t)E * 4);
+            double nrm = 0; int nnan = 0, ninf = 0;
+            for (int i = 0; i < E; i++) {
+                if (isnan(h[i])) nnan++;
+                else if (isinf(h[i])) ninf++;
+                else nrm += (double)h[i] * h[i];
+            }
+            printf("DBG hid step=%d E=%d dxn[0..3]=%.4g %.4g %.4g %.4g norm=%.5g nan=%d inf=%d\n",
+                   hid_step++, E, h[0], h[1], h[2], h[3], sqrt(nrm), nnan, ninf);
+            free(h);
+        }
+    }
     w_gemv(head, dxn, dlogits, cfg->n_vocab, E_);
+    if (getenv("LLM_DBG")) {
+        static int dbg_step = 0;
+        int nv = cfg->n_vocab;
+        float *lg = malloc((size_t)nv * 4);
+        if (lg) {
+            int topi[5];
+            kuMemcpyDtoH(lg, dlogits, (size_t)nv * 4);
+            float mx = -1e30f, mn = 1e30f; int mi = 0;
+            double sum = 0;
+            for (int i = 0; i < nv; i++) {
+                if (lg[i] > mx) { mx = lg[i]; mi = i; }
+                if (lg[i] < mn) mn = lg[i];
+                sum += lg[i];
+            }
+            printf("DBG step=%d top0=%d max=%g min=%g mean=%g\n",
+                   dbg_step, mi, mx, mn, sum / nv);
+            if (dbg_step == 0) {
+                for (int k = 0; k < 5; k++) {
+                    int bi = -1; float bv = -1e30f;
+                    for (int i = 0; i < nv; i++) {
+                        int used = 0;
+                        for (int j = 0; j < k; j++) if (topi[j] == i) used = 1;
+                        if (!used && lg[i] > bv) { bv = lg[i]; bi = i; }
+                    }
+                    topi[k] = bi;
+                    printf("DBG top%d tok=%d logit=%g\n", k, bi, bv);
+                }
+            }
+            dbg_step++;
+            free(lg);
+        }
+    }
     if (gpu_greedy) {
         /* the optional final softcap is cap*tanh(logit/cap): monotone, so the
          * device argmax over the raw logits picks the same token */
@@ -4517,6 +4614,9 @@ llm_engine *llm_load(const char *gguf_path, const char *cubin_path, int ctx)
         return NULL;
     }
     E.gguf = gguf;
+    if (getenv("LLM_DBG"))
+        printf("DBG gguf data_offset=%llu n_tensors=%u\n",
+               (unsigned long long)gguf->data_offset, gguf->n_tensors);
     const char *arch = gguf_str(gguf, "general.architecture");
     ad = NULL;
     if (arch)
