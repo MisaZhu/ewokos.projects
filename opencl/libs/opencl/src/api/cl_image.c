@@ -101,8 +101,10 @@ cl_int clGetSupportedImageFormats(cl_context context, cl_mem_flags flags,
     (void)flags;
     if (!context)
         return CL_INVALID_CONTEXT;
-    /* clCreateImage does not support image arrays. */
-    if (image_type == CL_MEM_OBJECT_IMAGE1D_ARRAY || image_type == CL_MEM_OBJECT_IMAGE2D_ARRAY) {
+    /* clCreateImage supports standalone 1D, 2D and 3D images. */
+    if (image_type == CL_MEM_OBJECT_IMAGE1D_BUFFER ||
+        image_type == CL_MEM_OBJECT_IMAGE1D_ARRAY ||
+        image_type == CL_MEM_OBJECT_IMAGE2D_ARRAY) {
         if (num_image_formats)
             *num_image_formats = 0;
         return CL_SUCCESS;
