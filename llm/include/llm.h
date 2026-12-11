@@ -88,8 +88,9 @@ typedef struct {
 	int prompt_cached;   /* prompt tokens whose KV was kept, not prefilled */
 } llm_stats;
 
-/* Delivers decoded text and its token id. The piece may be empty while text
- * is buffered for stop matching. Return nonzero to abort. */
+/* Delivers decoded text that may span tokens or be empty. The id identifies
+ * the token that triggered delivery, or is -1 for a flush after the generation
+ * loop. Return nonzero to abort. */
 typedef int (*llm_token_cb)(const char *piece, int32_t id, void *user);
 
 /* Prompt KV reuse: a chat or agent client resends the whole conversation
