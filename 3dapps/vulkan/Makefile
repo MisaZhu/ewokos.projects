@@ -14,7 +14,7 @@
 #              plumbing + gterminal engine); the native font-engine port
 #              uploads a coverage texture, verbatim Buffer B/Image tabs run
 #              as the SPIR-V fragment shader, fullscreen-triangle VS -> present
-#   vktuner  - the Vulkan twin of projects/opengl/apps/tuner, built for a
+#   vktuner  - the Vulkan twin of projects/3dapps/opengl/tuner, built for a
 #              head-to-head Vulkan-vs-OpenGL measurement: the SAME Shadertoy
 #              cs2GWD Image pass (res/image.glsl, SHA-256 verified) as the
 #              SPIR-V fragment shader, the SAME Dear ImGui stats HUD and the

@@ -2,7 +2,7 @@
  * teapot_data.h -- the canonical public-domain Utah teapot dataset (the same
  * numbers used by glutSolidTeapot): 306 control points and 32 bicubic Bezier
  * patches, each patch listing 16 control-point indices (1-based) in row-major
- * 4x4 order.  Copied verbatim from projects/opengl/apps/teapot/teapot.cpp so
+ * 4x4 order.  Copied verbatim from projects/3dapps/opengl/teapot/teapot.cpp so
  * the Vulkan port tessellates an identical mesh.
  */
 #ifndef TEAPOT_DATA_H

@@ -1,6 +1,6 @@
 /*
  * vkteapot.c - the classic Newell Utah teapot rendered through the EwokOS
- * Vulkan software device, the Vulkan twin of projects/opengl/apps/teapot.
+ * Vulkan software device, the Vulkan twin of projects/3dapps/opengl/teapot.
  *
  * The teapot is 32 bicubic Bezier patches over 306 control points, tessellated
  * once at start-up into a smooth triangle list (10x10 quads per patch -> 19200
@@ -172,7 +172,7 @@ static void VKAPI_CALL teapot_present(void *user, const void *pixels,
 
 /* ------------------------------------------------------------------ *
  * Minimal matrix helpers (row-vector convention, column-major storage,
- * identical to projects/opengl/apps/teapot so the teapot is oriented
+ * identical to projects/3dapps/opengl/teapot so the teapot is oriented
  * and lit the same way).  The 16-float arrays are uploaded verbatim as
  * the std140 column-major uMVP the vertex shader multiplies.
  * ------------------------------------------------------------------ */
@@ -444,7 +444,7 @@ static void norm3(const float *v, float *o)
 }
 
 /* Per-vertex two-sided Blinn-Phong in eye space against a positional light,
- * reproducing projects/opengl/apps/teapot's compute_colors exactly. */
+ * reproducing projects/3dapps/opengl/teapot's compute_colors exactly. */
 static void compute_colors(const float *model_view, const float *normal_matrix,
                            const float *light_eye)
 {
@@ -1304,7 +1304,7 @@ static void update_fps(void)
 
 /* ------------------------------------------------------------------ *
  * Dear ImGui overlay: the FPS / GPU-vs-CPU readout is a small draggable
- * ImGui window drawn on top of the teapot, mirroring projects/opengl/apps/
+ * ImGui window drawn on top of the teapot, mirroring projects/3dapps/opengl/
  * teapot.  Here ImGui renders through its Vulkan backend into the SAME render
  * pass and command buffer as the scene, so the overlay is presented by the very
  * same swapchain blit.  xwin mouse/keyboard events are forwarded to it so the

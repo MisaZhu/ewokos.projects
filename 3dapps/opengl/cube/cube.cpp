@@ -1,5 +1,5 @@
 /*
- * Rotating-color cube demo for EwokOS (projects/opengl/apps/cube)
+ * Rotating-color cube demo for EwokOS (projects/3dapps/opengl/cube)
  *
  * A self-contained GLES2/EGL sample: a cube whose six faces carry different
  * colours spins about two axes, shaded by a fixed directional light.  The

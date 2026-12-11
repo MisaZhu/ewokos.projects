@@ -1,7 +1,7 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
 /*
- * vktuner - the Vulkan twin of projects/opengl/apps/tuner (Shadertoy cs2GWD,
+ * vktuner - the Vulkan twin of projects/3dapps/opengl/tuner (Shadertoy cs2GWD,
  * "20221105_inercia intended one" by 0b5vr).
  *
  * res/image.glsl is the VERBATIM Image tab of the reference shader, byte-for-byte

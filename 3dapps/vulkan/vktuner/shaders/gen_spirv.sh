@@ -50,7 +50,7 @@ src = pathlib.Path('res/image.glsl').read_text()
 assert hashlib.sha256(src.encode()).hexdigest() == SOURCE_SHA256, 'Reference source changed'
 
 # the OpenGL tuner's own optimize(), so both apps run one and the same rewrite
-tool = pathlib.Path('../../../opengl/apps/tuner/tools/shader.py')
+tool = pathlib.Path('../../opengl/tuner/tools/shader.py')
 assert tool.is_file(), 'OpenGL tuner tools/shader.py not found: %s' % tool
 spec = importlib.util.spec_from_file_location('tuner_shader', tool)
 tuner_shader = importlib.util.module_from_spec(spec)

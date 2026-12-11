@@ -18,13 +18,13 @@ Installed to `system/build_$(ARCH)/$(HW)/rootfs/apps/opengl/cube`.
 
 ## Dependencies
 
-Built as part of `projects/opengl/apps` (the parent Makefile orders
-`apps` after `libs`). Headers and static libraries come from the shared
-SDK tree:
+Built as part of `projects/3dapps/opengl`. Headers and static libraries come
+from the shared SDK tree:
 
 - `opengl/libs` — `libEGL.a` / `libGLESv2.a` (portablegl engine)
-- `projects/imgui` — `libimgui_gles.a` (ordered before opengl by
-  `projects/Makefile`)
+- `projects/imgui` — `libimgui_gles.a`
+
+`projects/Makefile` orders `3dapps` after both `opengl` and `imgui`.
 
 Link order: `libimgui_gles -> libEGL -> libGLESv2`; the app never names
 portablegl / pglcompiler directly (already merged into libGLESv2.a).

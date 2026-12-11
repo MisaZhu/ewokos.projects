@@ -1,5 +1,5 @@
 /*
-  Reference pass for projects/vulkan/apps/vkmatrix, kept verbatim for
+  Reference pass for projects/3dapps/vulkan/vkmatrix, kept verbatim for
   provenance (the native port lives in ../matrix.c).
 
   "Inside the Matrix" by And390 - https://www.shadertoy.com/view/4t3BWl

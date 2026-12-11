@@ -1,5 +1,5 @@
 /*
- * vktuner.cpp - the Vulkan twin of projects/opengl/apps/tuner.
+ * vktuner.cpp - the Vulkan twin of projects/3dapps/opengl/tuner.
  *
  * Shadertoy cs2GWD, "20221105_inercia intended one" by 0b5vr.  The Image pass
  * (res/image.glsl) is byte-for-byte the OpenGL tuner's copy -- shaders/gen_spirv.sh
@@ -155,7 +155,7 @@ static int g_last_shm;
 static uint32_t pos_nverts;       /* vertices staged in T.pos */
 static PFN_vkGetPipelineGpuActiveEWOK_t pfn_pipeline_gpu_active;
 
-/* argv / frame state -- mirrors projects/opengl/apps/tuner/tuner.cpp */
+/* argv / frame state -- mirrors projects/3dapps/opengl/tuner/tuner.cpp */
 static int width = 800, height = 450;
 static bool windowed, fpslog, cpu_raster, reference_shader;
 static int dump_at, frames, result;

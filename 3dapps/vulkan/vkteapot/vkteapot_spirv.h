@@ -14,7 +14,7 @@
  *       void main(){ fragColor=vColor; }
  *
  * Per-vertex Blinn-Phong lighting is done on the CPU (compute_colors) exactly as
- * in projects/opengl/apps/teapot, so the vertex stage is a pure transform+copy
+ * in projects/3dapps/opengl/teapot, so the vertex stage is a pure transform+copy
  * passthrough and the fragment stage just forwards the interpolated colour.
  */
 #ifndef VKTEAPOT_SPIRV_H

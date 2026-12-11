@@ -26,7 +26,7 @@ endif
 
 all: $(TASK)
 
-# vktuner is the Vulkan twin of projects/opengl/apps/tuner: the SAME Shadertoy
+# vktuner is the Vulkan twin of projects/3dapps/opengl/tuner: the SAME Shadertoy
 # cs2GWD Image pass (res/image.glsl, SHA-256 verified by shaders/gen_spirv.sh
 # against the digest the OpenGL app's tools/shader.py asserts) runs as the
 # SPIR-V fragment shader of an EwokOS Vulkan graphics pipeline, with the SAME

@@ -31,7 +31,7 @@ PYTHON ?= python3
 HOST_CC ?= cc
 HOST_CFLAGS ?= -std=c11 -O2 -ffp-contract=off
 HOST_OUT ?= .host/shader-test
-GLSL_DIR = ../../libs/gles/src/glsl
+GLSL_DIR = $(PROJS_ROOT_DIR)/opengl/libs/gles/src/glsl
 GLSL_SOURCES = $(addprefix $(GLSL_DIR)/,glsl_lex.c glsl_parse.c glsl_program.c glsl_exec.c)
 GLSL_HEADERS = $(wildcard $(GLSL_DIR)/*.h $(GLSL_DIR)/*.inc)
 
