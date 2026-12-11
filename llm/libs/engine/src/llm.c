@@ -4205,18 +4205,17 @@ static int generate_ids(const int32_t *ids, int n_ids, const llm_params *p,
         spec_on = 0;
     int pend[4], npend = 0;   /* tokens already verified, not yet emitted */
 
-    /* Accumulate output for stop matching. Hold back enough bytes that no
-     * prefix of a stop spanning tokens reaches the callback. */
+    /* Keep the bytes from sent onward pending for stop matching. */
     size_t out_cap = 4096, out_len = 0, sent = 0;
     char *out = malloc(out_cap);
     out[0] = 0;
-    size_t max_stop = 0;
+    int has_stop = 0;
     for (int i = 0; i < p->n_stop; i++) {
-        size_t l = strlen(p->stop[i]);
-        if (l > max_stop)
-            max_stop = l;
+        if (*p->stop[i]) {
+            has_stop = 1;
+            break;
+        }
     }
-    size_t holdback = max_stop ? max_stop - 1 : 0;
     int first_piece = 1;
     st->finish = LLM_FINISH_LENGTH;
     double t_dec = 0;
@@ -4254,6 +4253,9 @@ static int generate_ids(const int32_t *ids, int n_ids, const llm_params *p,
             pl--;
         }
         first_piece = 0;
+        /* Buffer the visible part of each piece for the C-string callback. */
+        if (has_stop && pl > 0)
+            pl = (int)strlen(emit);
         if (out_len + (size_t)pl + 1 > out_cap) {
             while (out_len + (size_t)pl + 1 > out_cap)
                 out_cap *= 2;
@@ -4263,38 +4265,61 @@ static int generate_ids(const int32_t *ids, int n_ids, const llm_params *p,
         out_len += (size_t)pl;
         out[out_len] = 0;
         st->gen_tokens++;
-        if (max_stop) {
-            const char *stop = NULL;
+        const char *stop = NULL;
+        size_t safe = out_len;
+        if (has_stop) {
+            size_t pending = out_len - sent;
             for (int i = 0; i < p->n_stop; i++) {
-                const char *hit = strstr(out, p->stop[i]);
-                if (hit && (!stop || hit < stop))
-                    stop = hit;
+                const char *s = p->stop[i];
+                if (!*s)
+                    continue;
+                const char *hit = strstr(out + sent, s);
+                if (hit) {
+                    if (!stop || hit < stop)
+                        stop = hit;
+                    continue;
+                }
+                /* Only suffixes that are proper stop prefixes must wait. */
+                size_t tail = strlen(s) - 1;
+                if (tail > pending)
+                    tail = pending;
+                for (; tail > out_len - safe; tail--) {
+                    if (memcmp(out + out_len - tail, s, tail) == 0) {
+                        safe = out_len - tail;
+                        break;
+                    }
+                }
             }
             if (stop) {
                 out_len = (size_t)(stop - out);
                 out[out_len] = 0;
-                if (cb && out_len > sent)
-                    cb(out + sent, tok, user);
-                sent = out_len;
+                safe = out_len;
                 st->finish = LLM_FINISH_STOP;
-                break;
+            } else if (safe > sent) {
+                /* Keep a UTF-8 character pending if the cutoff splits it. */
+                size_t start = safe - 1;
+                while (start > sent && ((unsigned char)out[start] & 0xc0) == 0x80)
+                    start--;
+                unsigned char lead = (unsigned char)out[start];
+                size_t width = lead < 0xc0 ? 1 : lead < 0xe0 ? 2 :
+                               lead < 0xf0 ? 3 : 4;
+                if (safe - start < width)
+                    safe = start;
             }
         }
-        size_t safe = out_len > holdback ? out_len - holdback : 0;
-        /* Move a buffered cutoff to the start of its UTF-8 code point. */
-        while (safe > sent && ((unsigned char)out[safe] & 0xc0) == 0x80)
-            safe--;
         if (cb && safe > sent) {
             char save = out[safe];
             out[safe] = 0;
             int ab = cb(out + sent, tok, user);
             out[safe] = save;
-            sent = safe;
             if (ab) {
                 st->finish = LLM_FINISH_ABORT;
                 break;
             }
         }
+        sent = safe;
+        if (stop)
+            break;
         if (t + 1 < max_new) {
             if (prof_on) {
                 prof_ms[P_ARG] += ts1 - ts0;
@@ -4359,8 +4384,9 @@ static int generate_ids(const int32_t *ids, int n_ids, const llm_params *p,
     if (is_q35())
         q35_live = hist && exact == pos && pos <= nh ? pos : -1;
     free(hist);
-    if (st->finish != LLM_FINISH_ABORT && cb && out_len > sent)
-        cb(out + sent, -1, user);
+    if (st->finish != LLM_FINISH_ABORT && cb && out_len > sent &&
+        cb(out + sent, -1, user))
+        st->finish = LLM_FINISH_ABORT;
     st->decode_ms = t_dec;
     free(out);
     free(logits);
