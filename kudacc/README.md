@@ -53,6 +53,39 @@ Numerical on-device parity is hardware-gated (no Adreno model in QEMU; the
 q8b board has no host ssh route, the GA10B path runs via `projects/llm` on
 Orin Nano). `check-ops` proves the compilation pipeline + loader contracts.
 
+### Where things land — host tool, not the device rootfs
+
+`kudacc` is built and run **on the host** (macOS/Linux). It is a host tool
+like the other `Makefile.host` flows, deliberately kept **out of**
+`projects/Makefile`'s `DIRS`: it never enters the ARCH/HW target menu, the
+cross-compiled build-all, or the device rootfs / SDK staging tree
+(`system/build_<ARCH>/<HW>/`). **There is no `kudacc` command to look for in
+the rootfs.**
+
+- **The commands build into `projects/kudacc/bin/`**: `kudacc` (driver),
+  `kudacc-nv`, `kudacc-qc`, plus the `test_*` / `verify_*` / `ops_coverage`
+  helpers. That whole `bin/` directory is **gitignored** — local build
+  output, not committed. The driver locates its two backends *next to itself*
+  (`exe_dir(argv[0])`), so `kudacc`, `kudacc-nv`, `kudacc-qc` must stay
+  together in `bin/`.
+- **Build and invoke from the host:**
+
+  ```sh
+  make -C projects kudacc        # or: make -C projects/kudacc
+  projects/kudacc/bin/kudacc --target all -o ops.kfatbin ops.cu
+  ```
+
+- **The compiled GPU images are data, not rootfs executables.** They go to
+  the `-o` path (default: `<input-base>.kfatbin` in the current directory).
+  `-keep` also leaves the `.i/.kmeta/.glsl/.cubin/.q8b` intermediates in the
+  current directory; without it they live in a private `/tmp/kudacc.XXXXXX`
+  that is removed on exit. `make check-ops` writes its artifacts to
+  `projects/kudacc/bin/ops-check/`; `build_kfatbin.sh` regenerates the
+  shipping `projects/kuda/cubin/ops.kfatbin`.
+- **On the device**, `libkuda`'s `kfatbin_select` picks the entry matching
+  the active backend arch from that image and feeds the existing
+  `module_load_image` path. The image is consumed as data at load time.
+
 ## Usage
 
 ```sh

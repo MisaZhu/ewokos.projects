@@ -109,6 +109,16 @@ Python: vLLM
 # that the system build stages before projs runs, and its Makefile rebuilds the
 # wolfssl/socket libs on demand; it needs no ordering edge against other projects.
 
+# kudacc is a HOST tool -- the in-house nvcc-compatible CUDA device compiler
+# (host clang/gcc; see projects/kudacc/Makefile, "not part of the EwokOS target
+# image").  It is deliberately kept OUT of DIRS so it never appears in the
+# ARCH/HW selection menu (list_dirs), the cross-compiled build-all, or the
+# target clean loop.  Build it explicitly with `make -C projects kudacc`
+# (equivalently `make -C projects/kudacc`); `make -C projects/kudacc test`
+# runs the host suites.
+kudacc:
+	@$(MAKE) -C kudacc
+
 
 $(DIRS):
 	@$(MAKE) -C $@
@@ -120,7 +130,7 @@ $(DIRS):
 list_dirs:
 	@echo $(DIRS)
 
-.PHONY: all clean list_dirs $(DIRS)
+.PHONY: all clean list_dirs kudacc $(DIRS)
 
 clean:	
 	@for dir in $(DIRS); do \
