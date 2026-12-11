@@ -2,8 +2,10 @@
  *
  * Hand-written replacement for the makesetup-generated Modules/config.c
  * (upstream config.c.in + Setup.stdlib.in).  Every extension listed here is
- * compiled into the interpreter by ../Makefile; there is no dynamic loading
- * on EwokOS (HAVE_DYNAMIC_LOADING is off in pyconfig.h).
+ * compiled into the interpreter by ../Makefile.  _json/_csv/array/binascii/
+ * _bisect/_heapq/_statistics are deliberately NOT listed: ../Makefile builds
+ * them as runtime .so plugins in lib-dynload (DYN_EXT_SRCS), loaded through
+ * EwokOS libdl (HAVE_DYNAMIC_LOADING in pyconfig.h).
  *
  * The host-side _freeze_module tool compiles this same file with
  * -DEWOKOS_FREEZE_HOST so it links against the core only.
@@ -28,7 +30,6 @@ extern PyObject* PyInit__string(void);
 /* --- statically linked extension modules -------------------------------- */
 extern PyObject* PyInit__abc(void);
 extern PyObject* PyInit__asyncio(void);
-extern PyObject* PyInit__bisect(void);
 extern PyObject* PyInit__blake2(void);
 extern PyObject* PyInit__codecs(void);
 extern PyObject* PyInit__codecs_cn(void);
@@ -39,13 +40,10 @@ extern PyObject* PyInit__codecs_kr(void);
 extern PyObject* PyInit__codecs_tw(void);
 extern PyObject* PyInit__collections(void);
 extern PyObject* PyInit__contextvars(void);
-extern PyObject* PyInit__csv(void);
 extern PyObject* PyInit__datetime(void);
 extern PyObject* PyInit__elementtree(void);
 extern PyObject* PyInit__functools(void);
-extern PyObject* PyInit__heapq(void);
 extern PyObject* PyInit__io(void);
-extern PyObject* PyInit__json(void);
 extern PyObject* PyInit__locale(void);
 extern PyObject* PyInit__lsprof(void);
 extern PyObject* PyInit__md5(void);
@@ -63,7 +61,6 @@ extern PyObject* PyInit__signal(void);
 extern PyObject* PyInit__socket(void);
 extern PyObject* PyInit__sre(void);
 extern PyObject* PyInit__stat(void);
-extern PyObject* PyInit__statistics(void);
 extern PyObject* PyInit__struct(void);
 extern PyObject* PyInit__symtable(void);
 extern PyObject* PyInit__thread(void);
@@ -71,9 +68,7 @@ extern PyObject* PyInit__tracemalloc(void);
 extern PyObject* PyInit__typing(void);
 extern PyObject* PyInit__weakref(void);
 extern PyObject* PyInit__zoneinfo(void);
-extern PyObject* PyInit_array(void);
 extern PyObject* PyInit_atexit(void);
-extern PyObject* PyInit_binascii(void);
 extern PyObject* PyInit_cmath(void);
 extern PyObject* PyInit_errno(void);
 extern PyObject* PyInit_faulthandler(void);
@@ -91,10 +86,6 @@ extern PyObject* PyInit_termios(void);
 extern PyObject* PyInit_time(void);
 extern PyObject* PyInit_unicodedata(void);
 extern PyObject* PyInit_zlib(void);
-#ifdef WITH_TORCH
-/* projects/PyTorch: static _torch extension (libtorch.a + libkuda.a) */
-extern PyObject* PyInit__torch(void);
-#endif
 #ifdef WITH_VLLM
 /* projects/vLLM: static _vllm bridge (libllmgguf.a + libllmtok.a) */
 extern PyObject* PyInit__vllm(void);
@@ -131,7 +122,6 @@ struct _inittab _PyImport_Inittab[] = {
 #ifndef EWOKOS_FREEZE_HOST
     {"_abc", PyInit__abc},
     {"_asyncio", PyInit__asyncio},
-    {"_bisect", PyInit__bisect},
     {"_blake2", PyInit__blake2},
     {"_codecs", PyInit__codecs},
     {"_codecs_cn", PyInit__codecs_cn},
@@ -142,13 +132,10 @@ struct _inittab _PyImport_Inittab[] = {
     {"_codecs_tw", PyInit__codecs_tw},
     {"_collections", PyInit__collections},
     {"_contextvars", PyInit__contextvars},
-    {"_csv", PyInit__csv},
     {"_datetime", PyInit__datetime},
     {"_elementtree", PyInit__elementtree},
     {"_functools", PyInit__functools},
-    {"_heapq", PyInit__heapq},
     {"_io", PyInit__io},
-    {"_json", PyInit__json},
     {"_locale", PyInit__locale},
     {"_lsprof", PyInit__lsprof},
     {"_md5", PyInit__md5},
@@ -166,7 +153,6 @@ struct _inittab _PyImport_Inittab[] = {
     {"_socket", PyInit__socket},
     {"_sre", PyInit__sre},
     {"_stat", PyInit__stat},
-    {"_statistics", PyInit__statistics},
     {"_struct", PyInit__struct},
     {"_symtable", PyInit__symtable},
     {"_thread", PyInit__thread},
@@ -174,9 +160,7 @@ struct _inittab _PyImport_Inittab[] = {
     {"_typing", PyInit__typing},
     {"_weakref", PyInit__weakref},
     {"_zoneinfo", PyInit__zoneinfo},
-    {"array", PyInit_array},
     {"atexit", PyInit_atexit},
-    {"binascii", PyInit_binascii},
     {"cmath", PyInit_cmath},
     {"errno", PyInit_errno},
     {"faulthandler", PyInit_faulthandler},
@@ -194,9 +178,6 @@ struct _inittab _PyImport_Inittab[] = {
     {"time", PyInit_time},
     {"unicodedata", PyInit_unicodedata},
     {"zlib", PyInit_zlib},
-#ifdef WITH_TORCH
-    {"_torch", PyInit__torch},
-#endif
 #ifdef WITH_VLLM
     {"_vllm", PyInit__vllm},
 #endif

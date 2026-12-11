@@ -1,10 +1,12 @@
-"""Native (C) extension coverage for the static EwokOS build.
+"""Native (C) extension coverage for the EwokOS build.
 
 Every extension in projects/python/3.12/Makefile's EXT_SRCS is linked into
-the interpreter (no dlopen on EwokOS), so each must appear in
-sys.builtin_module_names.  The functional tests exercise the C paths the
-pure-Python stdlib wrappers delegate to, plus the POSIX-facing modules
-(fcntl/mmap/pwd/grp/resource/termios/signal) against EwokOS libc.
+the interpreter, so each must appear in sys.builtin_module_names.
+_json/_csv/array/binascii/_bisect/_heapq/_statistics are the exception: they
+are shipped as runtime .so plugins (see test_stdlib_dynload.py); the
+functional tests below still exercise them, now through the dlopen path.
+The POSIX-facing modules (fcntl/mmap/pwd/grp/resource/termios/signal) run
+against EwokOS libc.
 """
 import array
 import io
@@ -14,17 +16,19 @@ import tempfile
 import unittest
 
 # Mirrors EXT_SRCS + cjkcodecs + _sre/_io; core builtins (sys/gc/marshal)
-# are always present and not listed.
+# are always present and not listed.  The DYN_EXT_SRCS modules (_json, _csv,
+# array, binascii, _bisect, _heapq, _statistics) are runtime .so plugins and
+# are covered by test_stdlib_dynload.py instead.
 NATIVE_MODULES = (
-    "_abc", "_asyncio", "_bisect", "_blake2", "_codecs",
+    "_abc", "_asyncio", "_blake2", "_codecs",
     "_codecs_cn", "_codecs_hk", "_codecs_iso2022", "_codecs_jp",
-    "_codecs_kr", "_codecs_tw", "_collections", "_contextvars", "_csv",
-    "_datetime", "_elementtree", "_functools", "_heapq", "_io", "_json",
+    "_codecs_kr", "_codecs_tw", "_collections", "_contextvars",
+    "_datetime", "_elementtree", "_functools", "_io",
     "_locale", "_lsprof", "_md5", "_multibytecodec", "_opcode", "_operator",
     "_pickle", "_posixsubprocess", "_queue", "_random", "_sha1", "_sha2",
-    "_sha3", "_socket", "_sre", "_stat", "_statistics", "_struct",
+    "_sha3", "_socket", "_sre", "_stat", "_struct",
     "_symtable", "_thread", "_tracemalloc", "_typing", "_weakref",
-    "_zoneinfo", "array", "atexit", "binascii", "cmath", "errno",
+    "_zoneinfo", "atexit", "cmath", "errno",
     "faulthandler", "fcntl", "grp", "itertools", "math", "mmap", "posix",
     "pwd", "pyexpat", "resource", "select", "_signal", "termios", "time",
     "unicodedata", "zlib",

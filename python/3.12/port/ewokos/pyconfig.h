@@ -123,10 +123,25 @@
 #define PY_COERCE_C_LOCALE 1
 #define HAVE_COMPUTED_GOTOS 1
 #define PY_BUILTIN_HASHLIB_HASHES "md5,sha1,sha256,sha512,sha3,blake2"
-/* no shared libpython, no runtime extension loading: everything is static */
+/* No shared libpython: the interpreter stays a static ET_EXEC.  Runtime
+ * extension loading IS supported through EwokOS libdl (system/basic/libs/dl):
+ * .so extensions resolve their undefined Py* symbols against the export table
+ * port/ewokos/main.c publishes with dl_host_publish_table() before startup. */
 /* #undef Py_ENABLE_SHARED */
-/* #undef HAVE_DYNAMIC_LOADING */
-/* #undef HAVE_DLOPEN */
+#define HAVE_DYNAMIC_LOADING 1
+#define HAVE_DLOPEN 1
+/* EwokOS <dlfcn.h> defines these as macros; RTLD_LAZY is accepted but binding
+ * is always eager (see the header), which is what RTLD_NOW asks for anyway. */
+#define HAVE_DECL_RTLD_LAZY 1
+#define HAVE_DECL_RTLD_NOW 1
+#define HAVE_DECL_RTLD_GLOBAL 1
+#define HAVE_DECL_RTLD_LOCAL 1
+#define HAVE_DECL_RTLD_NODELETE 1
+#define HAVE_DECL_RTLD_NOLOAD 1
+/* non-debug build: sys.abiflags is the empty string (sysmodule.c gates the
+ * attribute on this macro, and sysconfig builds the _sysconfigdata module
+ * name from it) */
+#define ABIFLAGS ""
 /* #undef Py_DEBUG */
 /* #undef Py_TRACE_REFS */
 /* #undef Py_GIL_DISABLED */

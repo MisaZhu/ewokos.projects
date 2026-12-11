@@ -1,10 +1,11 @@
 /*
  * torchmodule.c - CPython extension `_torch` for the EwokOS PyTorch subset.
  *
- * Static builtin (the python3.12 port has no dlopen): registered in
- * port/ewokos/config.c under WITH_TORCH.  Thin binding over libtorch.a;
- * nested-list handling and the nn/functional API live in the pure-Python
- * torch package installed alongside.
+ * Dlopen'd extension: built as _torch.<SOABI>.so into lib-dynload by the
+ * python3.12 port (projects/Python/3.12/Makefile, TORCH_ENABLED).  Thin
+ * binding over libtorch.a/libkuda.a; libc/libm/Py* references resolve against
+ * the host export tables at load time.  Nested-list handling and the
+ * nn/functional API live in the pure-Python torch package installed alongside.
  */
 #include <Python.h>
 #include "structmember.h"
