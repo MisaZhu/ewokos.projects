@@ -74,7 +74,7 @@ struct kmeta_kernel {
     uint16_t grid_dim_present;       /* kernel reads gridDim -> u_gdim{xyz}    */
     uint16_t null_mask_present;      /* q8b_null_mask uniform emitted          */
     uint16_t uses_shuffle;           /* warp shuffle -> shared emulation       */
-    uint16_t reserved0;
+    uint16_t block_dim_present;      /* kernel reads blockDim -> u_bdim{xyz}   */
     uint16_t pointer_ordinals[KMETA_MAX_SSBO];
     struct kmeta_param params[KMETA_MAX_PARAMS];
 };

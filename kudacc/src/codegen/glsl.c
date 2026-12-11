@@ -43,6 +43,10 @@
 #include <string.h>
 
 #define LOCAL_SIZE_DEFAULT_X 128
+/* Warp-shuffle emulation exchanges through `shared float shfl[]`, indexed by
+ * the local invocation id.  blockDim is a runtime value (cb0[0x00]), so the
+ * scratch must cover the largest legal block, not the baked local_size_x. */
+#define SHFL_SCRATCH_MAX 1024
 #define MAX_SHARED 32
 
 /* control-flow uniformity levels: shuffle emulation exchanges through
@@ -69,9 +73,10 @@ typedef struct {
     int           ssbo_elem[KMETA_MAX_SSBO];  /* binding -> KMETA_ELEM_*       */
     int           local_size[3];
     int           grid_dim_present;
+    int           block_dim_present;
     int           null_mask_present;
     int           uses_shuffle;
-    int           shfl_scratch;   /* shared float shfl[local_size_x] emitted  */
+    int           shfl_scratch;   /* shared float shfl[SHFL_SCRATCH_MAX] emitted */
     int           nifguard;       /* enclosing non-uniform if depth (shuffle) */
     int           sym_unif[KFE_MAX_SYMS];   /* symbol -> UNIF_* level         */
     int           sym_tidx[KFE_MAX_SYMS];   /* symbol aliases threadIdx.x     */
@@ -924,7 +929,14 @@ static int ecvar(gctx *c, kfe_expr *e)
     switch (e->cuda_builtin) {
     case KFE_CVAR_THREAD_IDX: gf(c, "gl_LocalInvocationID"); return 0;
     case KFE_CVAR_BLOCK_IDX:  gf(c, "gl_WorkGroupID"); return 0;
-    case KFE_CVAR_BLOCK_DIM:  gf(c, "gl_WorkGroupSize"); return 0;
+    case KFE_CVAR_BLOCK_DIM:
+        /* Runtime blockDim: the launcher writes the requested CTA shape into
+         * cb0[0x00], so blockDim must be a uniform the nv backend lowers to a
+         * cb0 read -- gl_WorkGroupSize is constant-folded to the baked
+         * local_size_x and miscomputes any launch with block != local_size. */
+        c->block_dim_present = 1;
+        gf(c, "uvec3(u_bdimx, u_bdimy, u_bdimz)");
+        return 0;
     case KFE_CVAR_GRID_DIM:
         c->grid_dim_present = 1;
         gf(c, "uvec3(u_gdimx, u_gdimy, u_gdimz)");
@@ -2514,7 +2526,7 @@ char *kudacc_glsl_kernel(kfe_program *prog, kfe_function *kernel,
             kfe_type et = c.shared_type[i]; et.pointer = 0;
             sh += (uint32_t)(type_bytes(&et) * c.shared_len[i]);
         }
-        if (c.shfl_scratch) sh += (uint32_t)(4 * c.local_size[0]);
+        if (c.shfl_scratch) sh += (uint32_t)(4 * SHFL_SCRATCH_MAX);
         meta->shared_size = sh;
     }
 
@@ -2540,6 +2552,7 @@ char *kudacc_glsl_kernel(kfe_program *prog, kfe_function *kernel,
         gf(&c, "uniform %s p%d;\n", tn, i);
     }
     gf(&c, "uniform uint u_gdimx;\nuniform uint u_gdimy;\nuniform uint u_gdimz;\n"
+           "uniform uint u_bdimx;\nuniform uint u_bdimy;\nuniform uint u_bdimz;\n"
            "uniform uint u_null_mask;\n\n");
 
     /* shared globals */
@@ -2551,7 +2564,7 @@ char *kudacc_glsl_kernel(kfe_program *prog, kfe_function *kernel,
     }
     if (c.nshared) gf(&c, "\n");
     if (c.shfl_scratch)
-        gf(&c, "shared float shfl[%d];\n\n", c.local_size[0]);
+        gf(&c, "shared float shfl[%d];\n\n", SHFL_SCRATCH_MAX);
 
     /* --- main() --- */
     gf(&c, "void main()\n{\n");
@@ -2565,6 +2578,7 @@ char *kudacc_glsl_kernel(kfe_program *prog, kfe_function *kernel,
     gf(&c, "}\n");
 
     meta->grid_dim_present = (uint16_t)c.grid_dim_present;
+    meta->block_dim_present = (uint16_t)c.block_dim_present;
     meta->null_mask_present = (uint16_t)c.null_mask_present;
     meta->uses_shuffle = (uint16_t)c.uses_shuffle;
 

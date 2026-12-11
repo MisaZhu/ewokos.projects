@@ -113,6 +113,39 @@ static void lower_grid_dim(nir_shader *nir, const uint32_t byte[3])
     }
 }
 
+/* Rewrite u_bdim{xyz} uniform loads to load_workgroup_size components (the
+ * QMD CTA thread dimensions in cb0[0x00]).  The backend's
+ * nir_lower_compute_system_values() folds load_workgroup_size to a constant
+ * unless info.workgroup_size_variable is set, so mark it here. */
+static void lower_block_dim(nir_shader *nir, const uint32_t byte[3])
+{
+    nir->info.workgroup_size_variable = true;
+    nir_foreach_function_impl(impl, nir) {
+        nir_builder b = nir_builder_create(impl);
+        nir_foreach_block(block, impl) {
+            nir_foreach_instr_safe(instr, block) {
+                if (instr->type != nir_instr_type_intrinsic)
+                    continue;
+                nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+                if (intr->intrinsic != nir_intrinsic_load_uniform ||
+                    intr->def.num_components != 1)
+                    continue;
+                uint32_t off = nir_intrinsic_base(intr);
+                for (int i = 0; i < 3; i++) {
+                    if (byte[i] == UINT32_MAX || off != byte[i])
+                        continue;
+                    b.cursor = nir_before_instr(instr);
+                    nir_def *bdim = nir_load_workgroup_size(&b);
+                    nir_def *comp = nir_channel(&b, bdim, i);
+                    nir_def_rewrite_uses(&intr->def, comp);
+                    nir_instr_remove(instr);
+                    break;
+                }
+            }
+        }
+    }
+}
+
 int main(int argc, char **argv)
 {
     const char *inpath = NULL, *outpath = NULL;
@@ -175,6 +208,13 @@ int main(int argc, char **argv)
             gdim[1] = unif_byte(&st, "u_gdimy");
             gdim[2] = unif_byte(&st, "u_gdimz");
             lower_grid_dim(cs, gdim);
+        }
+        uint32_t bdim[3] = { UINT32_MAX, UINT32_MAX, UINT32_MAX };
+        if (r.block_dim_present) {
+            bdim[0] = unif_byte(&st, "u_bdimx");
+            bdim[1] = unif_byte(&st, "u_bdimy");
+            bdim[2] = unif_byte(&st, "u_bdimz");
+            lower_block_dim(cs, bdim);
         }
 
         struct nv_be_result be;
