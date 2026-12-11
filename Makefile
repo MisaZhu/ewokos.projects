@@ -26,6 +26,7 @@ DIRS = sdl2 \
 	browser \
 	git \
 	lighttpd \
+	bash \
 	nx11 \
 	re3 \
 	PyTorch \
