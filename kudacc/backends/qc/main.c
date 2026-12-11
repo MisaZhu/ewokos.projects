@@ -24,6 +24,16 @@
  * already fills from the dispatch grid (adreno_3d.c).  No runtime uniform
  * wiring and no record-format change are needed: the q8b image stays v1.
  *
+ * blockDim: codegen emits u_bdimx/y/z uniforms.  They are rewritten to
+ * load_workgroup_size as well, but WITHOUT info.workgroup_size_variable, so
+ * nir_lower_compute_system_values() folds them to the shader's declared
+ * local_size.  That is the correct value here: the q8b blob carries a fixed
+ * local_size (adreno_backend.c rejects a variable-size variant) and the q8b
+ * launcher reshapes every dispatch to rec->local_size, so the constant is
+ * exactly the workgroup size the hardware runs with -- the same value
+ * gl_WorkGroupSize produced before.  The u_bdim slots stay reserved in the
+ * uniform blob, like u_gdim's.
+ *
  * SPDX-License-Identifier: MIT
  */
 #include <stdio.h>
@@ -102,6 +112,38 @@ static void lower_grid_dim(nir_shader *nir, const uint32_t byte[3])
                     b.cursor = nir_before_instr(instr);
                     nir_def *grid = nir_load_num_workgroups(&b);
                     nir_def *comp = nir_channel(&b, grid, i);
+                    nir_def_rewrite_uses(&intr->def, comp);
+                    nir_instr_remove(instr);
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/* Rewrite u_bdim{xyz} uniform loads to load_workgroup_size components, which
+ * nir_lower_compute_system_values() folds to the declared local_size because
+ * info.workgroup_size_variable stays false (see the header comment).  Runs on
+ * the linked NIR before the backend clones it, like lower_grid_dim. */
+static void lower_block_dim(nir_shader *nir, const uint32_t byte[3])
+{
+    nir_foreach_function_impl(impl, nir) {
+        nir_builder b = nir_builder_create(impl);
+        nir_foreach_block(block, impl) {
+            nir_foreach_instr_safe(instr, block) {
+                if (instr->type != nir_instr_type_intrinsic)
+                    continue;
+                nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+                if (intr->intrinsic != nir_intrinsic_load_uniform ||
+                    intr->def.num_components != 1)
+                    continue;
+                uint32_t off = nir_intrinsic_base(intr);
+                for (int i = 0; i < 3; i++) {
+                    if (byte[i] == UINT32_MAX || off != byte[i])
+                        continue;
+                    b.cursor = nir_before_instr(instr);
+                    nir_def *bdim = nir_load_workgroup_size(&b);
+                    nir_def *comp = nir_channel(&b, bdim, i);
                     nir_def_rewrite_uses(&intr->def, comp);
                     nir_instr_remove(instr);
                     break;
@@ -198,6 +240,15 @@ int main(int argc, char **argv)
                 gdim[i] = (dw == UINT32_MAX) ? UINT32_MAX : dw * 4u;
             }
             lower_grid_dim(cs, gdim);
+        }
+        uint32_t bdim[3] = { UINT32_MAX, UINT32_MAX, UINT32_MAX };
+        if (r.block_dim_present) {
+            const char *bn[3] = { "u_bdimx", "u_bdimy", "u_bdimz" };
+            for (int i = 0; i < 3; i++) {
+                uint32_t dw = unif_dword(&st, bn[i]);
+                bdim[i] = (dw == UINT32_MAX) ? UINT32_MAX : dw * 4u;
+            }
+            lower_block_dim(cs, bdim);
         }
 
         struct adreno_be_result be;
@@ -297,19 +348,27 @@ int main(int argc, char **argv)
         rec->cbank0_size = rec->param_total + rec->uniform_dwords * 4u;
 
         /* Every reflected uniform must be accounted for: a scalar param, the
-         * null mask, or a gridDim component (rewritten to driver params, so
-         * present in the frontend reflection but never packed by the launch). */
+         * null mask, or a gridDim/blockDim component (rewritten to driver
+         * params / the declared local_size, so present in the frontend
+         * reflection but never packed by the launch). */
         uint32_t ngdim = 0;
         if (r.grid_dim_present) {
             if (unif_dword(&st, "u_gdimx") != UINT32_MAX) ngdim++;
             if (unif_dword(&st, "u_gdimy") != UINT32_MAX) ngdim++;
             if (unif_dword(&st, "u_gdimz") != UINT32_MAX) ngdim++;
         }
+        uint32_t nbdim = 0;
+        if (r.block_dim_present) {
+            if (unif_dword(&st, "u_bdimx") != UINT32_MAX) nbdim++;
+            if (unif_dword(&st, "u_bdimy") != UINT32_MAX) nbdim++;
+            if (unif_dword(&st, "u_bdimz") != UINT32_MAX) nbdim++;
+        }
         if (st.num_uniform_bindings !=
-                rec->scalar_count + rec->null_mask_present + ngdim)
+                rec->scalar_count + rec->null_mask_present + ngdim + nbdim)
             die("%s: unexpected uniform reflection (%u bindings, %u scalars, "
-                "%u null_mask, %u gridDim)", r.name, st.num_uniform_bindings,
-                rec->scalar_count, rec->null_mask_present, ngdim);
+                "%u null_mask, %u gridDim, %u blockDim)", r.name,
+                st.num_uniform_bindings, rec->scalar_count,
+                rec->null_mask_present, ngdim, nbdim);
         if (rec->rows_per_group && r.rows_per_group > 0xffffu)
             die("%s: rows_per_group out of range", r.name);
 
