@@ -4105,6 +4105,50 @@ static int q35_resume(const int32_t *ids, int n_ids, int cap)
     return best;
 }
 
+typedef struct {
+    const char *text;
+    size_t len, matched;
+    size_t *fallback;
+} stop_match;
+
+static size_t stop_advance(const stop_match *stop, size_t matched, char byte)
+{
+    while (matched && stop->text[matched] != byte)
+        matched = stop->fallback[matched - 1];
+    return matched + (stop->text[matched] == byte);
+}
+
+static void stops_free(stop_match *stops, int count)
+{
+    for (int i = 0; i < count; i++)
+        free(stops[i].fallback);
+    free(stops);
+}
+
+static stop_match *stops_init(const llm_params *p)
+{
+    stop_match *stops = calloc((size_t)p->n_stop, sizeof(*stops));
+    if (!stops)
+        return NULL;
+    for (int i = 0; i < p->n_stop; i++) {
+        stop_match *stop = &stops[i];
+        stop->text = p->stop[i];
+        stop->len = strlen(stop->text);
+        if (!stop->len)
+            continue;
+        /* KMP fallback lengths let overlaps reuse earlier comparisons. */
+        stop->fallback = calloc(stop->len, sizeof(*stop->fallback));
+        if (!stop->fallback) {
+            stops_free(stops, p->n_stop);
+            return NULL;
+        }
+        for (size_t j = 1; j < stop->len; j++)
+            stop->fallback[j] = stop_advance(stop, stop->fallback[j - 1],
+                                             stop->text[j]);
+    }
+    return stops;
+}
+
 static int generate_ids(const int32_t *ids, int n_ids, const llm_params *p,
                         llm_token_cb cb, void *user, llm_stats *st)
 {
@@ -4121,6 +4165,17 @@ static int generate_ids(const int32_t *ids, int n_ids, const llm_params *p,
     float *logits = malloc((size_t)cfg->n_vocab * 4);
     if (!logits)
         return -1;
+    stop_match *stops = NULL;
+    for (int i = 0; i < p->n_stop; i++) {
+        if (*p->stop[i]) {
+            stops = stops_init(p);
+            if (!stops) {
+                free(logits);
+                return -1;
+            }
+            break;
+        }
+    }
     int pos = 0;
     /* Prefill column count.  A multi-column step does not round like a
      * single-column one (selftest: pair==incr), so only positions a fresh
@@ -4209,13 +4264,6 @@ static int generate_ids(const int32_t *ids, int n_ids, const llm_params *p,
     size_t out_cap = 4096, out_len = 0, sent = 0;
     char *out = malloc(out_cap);
     out[0] = 0;
-    int has_stop = 0;
-    for (int i = 0; i < p->n_stop; i++) {
-        if (*p->stop[i]) {
-            has_stop = 1;
-            break;
-        }
-    }
     int first_piece = 1;
     st->finish = LLM_FINISH_LENGTH;
     double t_dec = 0;
@@ -4254,48 +4302,47 @@ static int generate_ids(const int32_t *ids, int n_ids, const llm_params *p,
         }
         first_piece = 0;
         /* Buffer the visible part of each piece for the C-string callback. */
-        if (has_stop && pl > 0)
+        if (stops && pl > 0)
             pl = (int)strlen(emit);
         if (out_len + (size_t)pl + 1 > out_cap) {
             while (out_len + (size_t)pl + 1 > out_cap)
                 out_cap *= 2;
             out = realloc(out, out_cap);
         }
+        size_t piece_start = out_len;
         memcpy(out + out_len, emit, (size_t)pl);
         out_len += (size_t)pl;
         out[out_len] = 0;
         st->gen_tokens++;
-        const char *stop = NULL;
         size_t safe = out_len;
-        if (has_stop) {
-            size_t pending = out_len - sent;
+        if (stops) {
+            size_t holdback = 0;
             for (int i = 0; i < p->n_stop; i++) {
-                const char *s = p->stop[i];
-                if (!*s)
+                stop_match *stop = &stops[i];
+                if (!stop->len)
                     continue;
-                const char *hit = strstr(out + sent, s);
-                if (hit) {
-                    if (!stop || hit < stop)
-                        stop = hit;
-                    continue;
-                }
-                /* Only suffixes that are proper stop prefixes must wait. */
-                size_t tail = strlen(s) - 1;
-                if (tail > pending)
-                    tail = pending;
-                for (; tail > out_len - safe; tail--) {
-                    if (memcmp(out + out_len - tail, s, tail) == 0) {
-                        safe = out_len - tail;
+                size_t matched = stop->matched;
+                for (size_t j = piece_start; j < out_len; j++) {
+                    matched = stop_advance(stop, matched, out[j]);
+                    if (matched == stop->len) {
+                        size_t start = j + 1 - matched;
+                        if (start < safe)
+                            safe = start;
                         break;
                     }
                 }
+                stop->matched = matched;
+                if (matched > holdback)
+                    holdback = matched;
             }
-            if (stop) {
-                out_len = (size_t)(stop - out);
+            if (safe < out_len) {
+                out_len = safe;
                 out[out_len] = 0;
-                safe = out_len;
                 st->finish = LLM_FINISH_STOP;
-            } else if (safe > sent) {
+            } else {
+                safe = out_len - holdback;
+            }
+            if (st->finish != LLM_FINISH_STOP && safe > sent) {
                 /* Keep a UTF-8 character pending if the cutoff splits it. */
                 size_t start = safe - 1;
                 while (start > sent && ((unsigned char)out[start] & 0xc0) == 0x80)
@@ -4307,7 +4354,8 @@ static int generate_ids(const int32_t *ids, int n_ids, const llm_params *p,
                     safe = start;
             }
         }
-        if (cb && safe > sent) {
+        /* An empty piece lets the callback cancel while text is pending. */
+        if (cb && out_len > sent) {
             char save = out[safe];
             out[safe] = 0;
             int ab = cb(out + sent, tok, user);
@@ -4318,7 +4366,7 @@ static int generate_ids(const int32_t *ids, int n_ids, const llm_params *p,
             }
         }
         sent = safe;
-        if (stop)
+        if (st->finish == LLM_FINISH_STOP)
             break;
         if (t + 1 < max_new) {
             if (prof_on) {
@@ -4390,6 +4438,8 @@ static int generate_ids(const int32_t *ids, int n_ids, const llm_params *p,
     st->decode_ms = t_dec;
     free(out);
     free(logits);
+    if (stops)
+        stops_free(stops, p->n_stop);
     q35_mtp_on = q35_mtp_user;
     if (prof_on)
         prof_report();
