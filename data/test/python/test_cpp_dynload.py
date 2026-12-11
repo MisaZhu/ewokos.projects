@@ -17,7 +17,9 @@ indirectly rather than by inspecting ELF:
     served by the host's multi-task libewoksys implementation.
 
 Everything is guest-only: the .so is an EwokOS aarch64 object and the host
-CPython has no _ewokcpp at all.
+CPython has no _ewokcpp at all.  The demo is an opt-in build (it needs the
+one-off PIC libstdc++ from port/ewokos/build_pic_stdcpp.sh); when it was not
+staged the whole suite skips instead of failing.
 """
 import importlib
 import importlib.machinery
@@ -31,12 +33,19 @@ ON_HOST = sys.platform in ("darwin", "linux", "win32")
 
 CPP = "_ewokcpp"
 
+# find_spec locates the .so without importing it; None means the optional
+# demo was not built into this image.
+CPP_AVAILABLE = not ON_HOST and importlib.util.find_spec(CPP) is not None
+NEED_CPP = unittest.skipUnless(
+    CPP_AVAILABLE, "_ewokcpp not built (PIC libstdc++ not staged)")
+
 
 def cppmod():
     return importlib.import_module(CPP)
 
 
 @unittest.skipIf(ON_HOST, "EwokOS guest only")
+@NEED_CPP
 class TestCppSoLoading(unittest.TestCase):
     """The C++ extension must arrive through the same libdl chain as the C ones."""
 
@@ -73,6 +82,7 @@ class TestCppSoLoading(unittest.TestCase):
 
 
 @unittest.skipIf(ON_HOST, "EwokOS guest only")
+@NEED_CPP
 class TestCppExceptions(unittest.TestCase):
     """Throwing inside the .so must unwind, not terminate."""
 
@@ -114,6 +124,7 @@ class TestCppExceptions(unittest.TestCase):
 
 
 @unittest.skipIf(ON_HOST, "EwokOS guest only")
+@NEED_CPP
 class TestCppRtti(unittest.TestCase):
     def test_typeid_reports_dynamic_type(self):
         mod = cppmod()
@@ -139,6 +150,7 @@ class TestCppRtti(unittest.TestCase):
 
 
 @unittest.skipIf(ON_HOST, "EwokOS guest only")
+@NEED_CPP
 class TestCppStl(unittest.TestCase):
     def test_roundtrip_sorts_joins_and_maps(self):
         sorted_list, joined, map_size = cppmod().stl_roundtrip([5, -2, 9, 0, 3])
@@ -163,6 +175,7 @@ class TestCppStl(unittest.TestCase):
 
 
 @unittest.skipIf(ON_HOST, "EwokOS guest only")
+@NEED_CPP
 class TestCppThreadLocal(unittest.TestCase):
     """thread_local must be per-task, both from C++ pthreads and Python threads."""
 
@@ -205,6 +218,7 @@ class TestCppThreadLocal(unittest.TestCase):
 
 
 @unittest.skipIf(ON_HOST, "EwokOS guest only")
+@NEED_CPP
 class TestCppMutex(unittest.TestCase):
     def test_counter_is_exact(self):
         mod = cppmod()

@@ -291,6 +291,18 @@ CPP_SOS = $(STDLIB)/lib-dynload/_ewokcpp.$(SOABI_TAG).so
 # for libdl to find - the .so would load but every throw would terminate.
 PIC_STDCXX = $(PORT)/prebuilt/libstdc++.a
 
+# The C++ demo is opt-in, same idiom as TORCH_ENABLED: a plain interpreter
+# build must never require the one-off GCC-source PIC libstdc++ build (the
+# interpreter itself links the toolchain's non-PIC libsupc++, which is fine
+# for a static ET_EXEC).  With the archive staged the demo joins `all`;
+# without it `all` skips the demo and only an explicit .so request hits the
+# provisioning recipe below.
+ifneq ($(wildcard $(PIC_STDCXX)),)
+CPP_TARGETS = $(CPP_SOS)
+else
+$(info Python: $(PIC_STDCXX) not staged - skipping the _ewokcpp C++ demo (optional, see $(PORT)/build_pic_stdcpp.sh))
+endif
+
 $(PIC_STDCXX):
 	@echo "ERROR: $@ is missing. It is a one-off host build, not a make product:" >&2
 	@echo "  git clone --depth 1 --branch releases/gcc-13.3.0 --single-branch https://github.com/gcc-mirror/gcc.git .tmp/gcc133" >&2
@@ -368,7 +380,7 @@ $(TORCH_SO): $(ARCH)/dynobj/port/torchmodule.o $(BUILD_DIR)/lib/libtorch.a $(BUI
 endif
 
 .PHONY: all clean install-lib
-all: $(TASK) install-lib $(DEMO_SOS) $(STDLIB_SOS) $(CPP_SOS) $(TORCH_SO)
+all: $(TASK) install-lib $(DEMO_SOS) $(STDLIB_SOS) $(CPP_TARGETS) $(TORCH_SO)
 
 $(TASK): $(TARGET_OBJS) $(BUILD_DIR)/lib/libdl.a $(EH_FRAME_BEGIN_OBJ) $(EH_FRAME_END_OBJ)
 	@mkdir -p $(dir $@)
@@ -475,7 +487,7 @@ install-lib: $(TASK)
 	mkdir -p $(STDLIB)/lib-dynload $(STDLIB)/site-packages
 	# The sd image packer copies files only, so empty dirs vanish; the
 	# getpath lib-dynload landmark needs a file to survive into the guest.
-	printf 'Runtime-loaded extension modules (.so) live here: the _ewokdemo/_ewoklegacy test pair, the C++ demo _ewokcpp, the stdlib extensions _json, _csv, array, binascii, _bisect, _heapq and _statistics, and _torch (when libtorch.a is staged).\n' \
+	printf 'Runtime-loaded extension modules (.so) live here: the _ewokdemo/_ewoklegacy test pair, the stdlib extensions _json, _csv, array, binascii, _bisect, _heapq and _statistics, the C++ demo _ewokcpp (when the PIC libstdc++ is staged) and _torch (when libtorch.a is staged).\n' \
 		> $(STDLIB)/lib-dynload/README.txt
 	printf 'Site packages directory.\n' > $(STDLIB)/site-packages/README.txt
 	# sysconfig._init_posix imports _sysconfigdata_<abiflags>_<platform>_<multiarch>;

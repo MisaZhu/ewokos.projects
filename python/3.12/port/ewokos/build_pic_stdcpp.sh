@@ -32,7 +32,9 @@
 # toolchain's non-PIC copy and the .so link dies with "dangerous relocation".
 # prebuilt/ is outside both $(ARCH) (wiped by make clean) and the system build
 # tree, and *.a is gitignored, so the archive survives rebuilds but is never
-# committed - a fresh checkout runs this script once.
+# committed.  The archive is OPTIONAL: without it the Python build skips the
+# _ewokcpp C++ demo (and its test suite skips on the guest); run this script
+# once to opt the demo in.
 #
 # Runtime sharing: the merged libstdc++.a also contains the libsupc++ members
 # (__cxa_*, typeinfo machinery, operator new/delete). Those are STRIPPED from
