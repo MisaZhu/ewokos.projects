@@ -98,9 +98,15 @@ cl_int clGetSupportedImageFormats(cl_context context, cl_mem_flags flags,
 {
     cl_uint count = 0;
     size_t o, t;
-    (void)flags; (void)image_type;
+    (void)flags;
     if (!context)
         return CL_INVALID_CONTEXT;
+    /* clCreateImage does not support image arrays. */
+    if (image_type == CL_MEM_OBJECT_IMAGE1D_ARRAY || image_type == CL_MEM_OBJECT_IMAGE2D_ARRAY) {
+        if (num_image_formats)
+            *num_image_formats = 0;
+        return CL_SUCCESS;
+    }
     for (o = 0; o < sizeof(image_orders) / sizeof(image_orders[0]); o++) {
         for (t = 0; t < sizeof(image_types) / sizeof(image_types[0]); t++) {
             if (!advertised_format(image_orders[o].order, &image_types[t]))

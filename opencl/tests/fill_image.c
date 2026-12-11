@@ -133,7 +133,23 @@ static void expect_pixel(cl_context ctx, cl_command_queue queue, cl_image_format
 static void check_formats(cl_context ctx, cl_command_queue queue)
 {
     const char rgba[] = "rgba";
+    const cl_mem_object_type array_types[] = {
+        CL_MEM_OBJECT_IMAGE1D_ARRAY, CL_MEM_OBJECT_IMAGE2D_ARRAY,
+    };
     cl_uint num_formats = 0, returned = 0, expected_formats = 0;
+
+    for (size_t i = 0; i < COUNT(array_types); i++) {
+        cl_uint count = 1, written = 1;
+        cl_image_format format = { 0, 0 };
+        CHECK(clGetSupportedImageFormats(ctx, CL_MEM_READ_WRITE, array_types[i], 0, NULL, &count));
+        CHECK(clGetSupportedImageFormats(ctx, CL_MEM_READ_WRITE, array_types[i], 1, &format, &written));
+        if (count || written || format.image_channel_order || format.image_channel_data_type) {
+            fprintf(stderr, "Unsupported array type 0x%x advertised %u formats (%u returned)\n",
+                    (unsigned int)array_types[i], count, written);
+            exit(EXIT_FAILURE);
+        }
+    }
+
     CHECK(clGetSupportedImageFormats(ctx, CL_MEM_READ_WRITE, CL_MEM_OBJECT_IMAGE2D,
                                      0, NULL, &num_formats));
     cl_image_format *listed = calloc(num_formats, sizeof(*listed));
