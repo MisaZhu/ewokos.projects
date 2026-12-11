@@ -113,6 +113,10 @@ struct kuda_launch_cfg {
 
 struct kuda_backend {
     const char *name;
+    /* Binary-image arch tag this backend consumes (cubin SM, Q8B_KUDA_ARCH,
+     * ...; 0 = descriptor-only backend).  The core uses it to pick the
+     * matching entry out of a kfatbin container. */
+    int image_arch;
     /* Number of devices present (0 when the driver node is absent). */
     int (*probe)(void);
     CUresult (*device_name)(CUdevice dev, char *name, int len);

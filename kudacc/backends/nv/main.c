@@ -1,0 +1,265 @@
+/*
+ * kudacc-nv - kudacc backend executable: kmeta sidecar -> sm_87 cubin.
+ *
+ * Compiles each kernel's embedded GLSL ES 3.10 compute shader through the
+ * shared pglcompiler frontend + the GA10B nvcompiler backend, then packs all
+ * kernels into one multi-kernel cubin (nv_cubin_build_multi) that the ga10b
+ * module loader + libkuda consume unchanged.
+ *
+ * Parameter placement mirrors what the SASS reads (nv_meta.h cb0 layout):
+ *   scalar arg  -> cb0[NV_UNIFORM_BASE_OFF + dword*4]  (uniform reflection)
+ *   pointer arg -> cb0[NV_SSBO_BASE_OFF + linked*8]    (SSBO base VA)
+ * The linked SSBO index differs from the declared binding: the frontend
+ * renumbers blocks, so every binding is remapped through pglc_fe_ssbo_binding.
+ * KPARAM_INFO offsets are absolute cb0 offsets with param_base 0, so the
+ * existing cuLaunchKernel pack path (launch.c -> cubin_pack_params -> cb0)
+ * writes each argument exactly where the kernel reads it.
+ *
+ * gridDim: codegen emits u_gdimx/y/z uniforms (the q8b backend needs them);
+ * here they are rewritten to load_num_workgroups, which the backend reads
+ * from the QMD grid fields at c[0][0x0c] - no runtime uniform wiring needed.
+ *
+ * SPDX-License-Identifier: MIT
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdarg.h>
+
+#include "kmeta.h"
+#include "pglcompiler_frontend.h"
+#include "nv_backend.h"
+#include "nv_cubin.h"
+#include "nv_meta.h"
+
+#include "compiler/nir/nir.h"
+#include "compiler/nir/nir_builder.h"
+
+static void die(const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    fprintf(stderr, "kudacc-nv: ");
+    vfprintf(stderr, fmt, ap);
+    fprintf(stderr, "\n");
+    va_end(ap);
+    exit(1);
+}
+
+static uint8_t *read_file(const char *path, size_t *n)
+{
+    FILE *f = fopen(path, "rb");
+    if (!f) die("cannot open %s", path);
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (sz < 0) die("cannot size %s", path);
+    uint8_t *p = (uint8_t *)malloc((size_t)sz + 1);
+    if (!p) die("out of memory");
+    if (fread(p, 1, (size_t)sz, f) != (size_t)sz) die("short read %s", path);
+    fclose(f);
+    p[sz] = 0;
+    *n = (size_t)sz;
+    return p;
+}
+
+/* uniform reflection lookup: dense byte offset of a named scalar uniform,
+ * or UINT32_MAX when the kernel never reads it */
+static uint32_t unif_byte(const struct pglc_stage *st, const char *name)
+{
+    for (uint32_t i = 0; i < st->num_uniform_bindings; i++)
+        if (!strcmp(st->uniform_bindings[i].name, name))
+            return st->uniform_bindings[i].dword_offset * 4u;
+    return UINT32_MAX;
+}
+
+/* linked SSBO index carrying a declared binding, or -1 */
+static int linked_index(const struct pglc_fe_shaders *sh, uint32_t binding)
+{
+    uint32_t n = pglc_fe_num_ssbos(sh);
+    for (uint32_t i = 0; i < n; i++)
+        if (pglc_fe_ssbo_binding(sh, i) == binding)
+            return (int)i;
+    return -1;
+}
+
+/* Rewrite u_gdim{xyz} uniform loads to load_num_workgroups components (the
+ * QMD grid fields).  Runs on the linked NIR before the backend clones it. */
+static void lower_grid_dim(nir_shader *nir, const uint32_t byte[3])
+{
+    nir_foreach_function_impl(impl, nir) {
+        nir_builder b = nir_builder_create(impl);
+        nir_foreach_block(block, impl) {
+            nir_foreach_instr_safe(instr, block) {
+                if (instr->type != nir_instr_type_intrinsic)
+                    continue;
+                nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+                if (intr->intrinsic != nir_intrinsic_load_uniform ||
+                    intr->def.num_components != 1)
+                    continue;
+                uint32_t off = nir_intrinsic_base(intr);
+                for (int i = 0; i < 3; i++) {
+                    if (byte[i] == UINT32_MAX || off != byte[i])
+                        continue;
+                    b.cursor = nir_before_instr(instr);
+                    nir_def *grid = nir_load_num_workgroups(&b);
+                    nir_def *comp = nir_channel(&b, grid, i);
+                    nir_def_rewrite_uses(&intr->def, comp);
+                    nir_instr_remove(instr);
+                    break;
+                }
+            }
+        }
+    }
+}
+
+int main(int argc, char **argv)
+{
+    const char *inpath = NULL, *outpath = NULL;
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "-o") && i + 1 < argc) outpath = argv[++i];
+        else if (!inpath) inpath = argv[i];
+        else die("unexpected argument %s", argv[i]);
+    }
+    if (!inpath || !outpath)
+        die("usage: kudacc-nv <sidecar.kmeta> -o <out.cubin>");
+
+    size_t sc_n = 0;
+    uint8_t *sc = read_file(inpath, &sc_n);
+    struct kmeta_header h;
+    if (sc_n < sizeof h) die("truncated sidecar");
+    memcpy(&h, sc, sizeof h);
+    if (h.magic != KMETA_MAGIC || h.version != KMETA_VERSION)
+        die("bad sidecar magic/version");
+    if (h.total_bytes != sc_n ||
+        sc_n < sizeof h + (size_t)h.kernel_count * sizeof(struct kmeta_kernel))
+        die("sidecar size mismatch");
+    if (h.kernel_count == 0) die("no kernels in sidecar");
+    const uint8_t *payload = sc + sizeof h +
+        (size_t)h.kernel_count * sizeof(struct kmeta_kernel);
+
+    struct nv_cubin_kernel *ks =
+        (struct nv_cubin_kernel *)calloc(h.kernel_count, sizeof(*ks));
+    struct nv_cubin_param *params =
+        (struct nv_cubin_param *)calloc((size_t)h.kernel_count * KMETA_MAX_PARAMS,
+                                       sizeof(*params));
+    if (!ks || !params) die("out of memory");
+    uint8_t cb0[NV_CB0_SIZE];
+    memset(cb0, 0, sizeof(cb0));
+
+    for (uint32_t ki = 0; ki < h.kernel_count; ki++) {
+        const struct kmeta_kernel *rp = (const struct kmeta_kernel *)
+            (sc + sizeof h + (size_t)ki * sizeof(struct kmeta_kernel));
+        struct kmeta_kernel r;
+        memcpy(&r, rp, sizeof r);
+        char *src = (char *)malloc((size_t)r.glsl_bytes + 1);
+        if (!src) die("out of memory");
+        memcpy(src, payload + r.glsl_offset, r.glsl_bytes);
+        src[r.glsl_bytes] = 0;
+
+        char log[4096] = {0};
+        struct pglc_fe_shaders *sh = NULL;
+        if (!pglc_fe_compile_compute(src, nv_be_nir_options(), &sh,
+                                     log, sizeof(log)))
+            die("%s: frontend: %s", r.name, log);
+        nir_shader *cs = pglc_fe_nir(sh, PGLC_STAGE_COMPUTE);
+        if (!cs) die("%s: no compute NIR", r.name);
+
+        struct pglc_stage st;
+        memset(&st, 0, sizeof(st));
+        pglc_fe_build_uniform_bindings(cs, &st);
+
+        uint32_t gdim[3] = { UINT32_MAX, UINT32_MAX, UINT32_MAX };
+        if (r.grid_dim_present) {
+            gdim[0] = unif_byte(&st, "u_gdimx");
+            gdim[1] = unif_byte(&st, "u_gdimy");
+            gdim[2] = unif_byte(&st, "u_gdimz");
+            lower_grid_dim(cs, gdim);
+        }
+
+        struct nv_be_result be;
+        memset(&be, 0, sizeof(be));
+        if (!nv_be_compile_compute(cs, &be, NV_MAX_SSBO, log, sizeof(log)))
+            die("%s: backend: %s", r.name, log);
+
+        /* KPARAM_INFO: absolute cb0 offsets (param_base 0).  Args the
+         * kernel never reads (e.g. `(void)param;`) are dead-stripped by
+         * the linker; they still get a spare cb0 slot so the launcher
+         * can pack every argument at its recorded offset. */
+        struct nv_cubin_param *kp = params + (size_t)ki * KMETA_MAX_PARAMS;
+        uint32_t end = 0, spare = 0;
+        for (uint32_t i = 0; i < st.num_uniform_bindings; i++) {
+            uint32_t e = (st.uniform_bindings[i].dword_offset +
+                          st.uniform_bindings[i].num_components) * 4u;
+            if (e > spare) spare = e;
+        }
+        uint32_t spare_ssbo = pglc_fe_num_ssbos(sh);
+        for (uint32_t pi = 0; pi < r.nparams; pi++) {
+            const struct kmeta_param *p = &r.params[pi];
+            uint32_t off;
+            if (p->kind == KMETA_ARG_POINTER) {
+                int li = linked_index(sh, p->binding);
+                if (li < 0) {
+                    if (spare_ssbo >= NV_MAX_SSBO)
+                        die("%s: no spare SSBO slot for unused arg %u",
+                            r.name, p->ordinal);
+                    li = (int)spare_ssbo++;
+                }
+                off = NV_SSBO_BASE_OFF + (uint32_t)li * 8u;
+            } else {
+                char nm[24];
+                snprintf(nm, sizeof nm, "p%u", p->ordinal);
+                uint32_t b = unif_byte(&st, nm);
+                if (b == UINT32_MAX) {
+                    b = spare;
+                    spare += (p->size + 3u) & ~3u;
+                }
+                off = NV_UNIFORM_BASE_OFF + b;
+                if (off + p->size > NV_SSBO_BASE_OFF)
+                    die("%s: uniform space exhausted at arg %u",
+                        r.name, p->ordinal);
+            }
+            kp[pi].ordinal = p->ordinal;
+            kp[pi].offset = (uint16_t)off;
+            kp[pi].size = p->size;
+            if (off + p->size > end) end = off + p->size;
+        }
+
+        ks[ki].name = rp->name;   /* sidecar buffer lives until exit */
+        ks[ki].sass = be.bin;
+        ks[ki].sass_words = be.bin_words;
+        ks[ki].meta = be.meta;
+        ks[ki].meta.param_base = 0;
+        ks[ki].meta.param_bytes = (end + 3u) & ~3u;
+        ks[ki].params = kp;
+        ks[ki].nparams = r.nparams;
+        ks[ki].cbank0 = cb0;
+        ks[ki].cbank0_size = NV_CB0_SIZE;
+
+        free(st.uniform_bindings);
+        pglc_fe_shaders_free(sh);
+        free(src);
+        /* be.bin ownership moves into ks[ki]; free the rest of be */
+        be.bin = NULL;
+        nv_be_result_free(&be);
+    }
+
+    uint32_t cap = nv_cubin_build_multi(ks, h.kernel_count, NULL, 0);
+    if (!cap) die("cubin size query failed");
+    uint8_t *out = (uint8_t *)malloc(cap);
+    if (!out) die("out of memory");
+    uint32_t n = nv_cubin_build_multi(ks, h.kernel_count, out, cap);
+    if (!n) die("cubin build failed");
+    FILE *f = fopen(outpath, "wb");
+    if (!f) die("cannot create %s", outpath);
+    if (fwrite(out, 1, n, f) != n) die("short write %s", outpath);
+    fclose(f);
+
+    for (uint32_t ki = 0; ki < h.kernel_count; ki++)
+        free((void *)ks[ki].sass);
+    free(ks);
+    free(params);
+    free(out);
+    free(sc);
+    return 0;
+}

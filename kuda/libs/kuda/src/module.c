@@ -9,6 +9,7 @@
  * packing path is identical.
  */
 #include "internal.h"
+#include "kfatbin.h"
 #include <kuda_sim.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -108,6 +109,25 @@ static CUresult module_load_data(CUmodule *module, const void *image,
         memcpy(&magic, image, sizeof(magic)); /* caller buffer may be unaligned */
     if (magic == KUDA_SIM_MODULE_MAGIC)
         return module_load_sim(module, ctx, (const struct kuda_sim_module *)image);
+
+    /* kfatbin: pick the entry for this backend's arch, then load the extracted
+     * payload through the normal binary-image path. */
+    if (kfatbin_probe(image, size_hint < 12 ? size_hint : 12)) {
+        size_t total = kfatbin_image_size(image);
+        if (total == 0 || (size_hint != (size_t)-1 && total > size_hint))
+            return KUDA_ERROR_INVALID_IMAGE;
+        const uint8_t *payload;
+        size_t payload_size;
+        int rc = ctx->be->image_arch ?
+            kfatbin_select(image, total, ctx->be->image_arch,
+                           &payload, &payload_size) : KFATBIN_ERR_NO_BINARY;
+        if (rc == KFATBIN_ERR_IMAGE)
+            return KUDA_ERROR_INVALID_IMAGE;
+        if (rc != KFATBIN_OK)
+            return KUDA_ERROR_NO_BINARY_FOR_GPU;
+        image = payload;
+        size_hint = payload_size;
+    }
 
     CUmodule mod = (CUmodule)calloc(1, sizeof(*mod));
     if (!mod)

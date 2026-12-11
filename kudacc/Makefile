@@ -1,0 +1,152 @@
+# kudacc - host-built nvcc-compatible device compiler (not part of the
+# EwokOS target image; host clang/gcc only, like the other Makefile.host
+# flows).  `make` builds bin/kudacc + bin/kudacc-nv + bin/kudacc-qc;
+# `make test` runs the host suites.  The driver spawns the backends from
+# its own directory.
+
+CC       ?= cc
+CFLAGS   ?= -std=c99 -O2 -Wall
+KUDA_SRC  = ../kuda/libs/kuda/src
+CPPFLAGS  = -Isrc -Isrc/kfe -I$(KUDA_SRC)
+
+# nv backend: shared pglcompiler frontend + GA10B nvcompiler, built with the
+# nvcompiler host-oracle recipe (same archives its tests/host flow uses).
+HOST_CC  ?= clang
+HOST_CXX ?= clang++
+ROOT      = $(abspath ../..)
+NVCOMP    = $(ROOT)/hardwares/nvidia/orin.nano/system/libs/nvcompiler
+FE        = $(ROOT)/projects/opengl/libs/gles/pglcompiler
+NVOUT     = $(CURDIR)/bin/nv-host
+NVINC     = -I$(FE)/include -I$(FE)/mesa/include -I$(FE)/mesa/src \
+ -I$(FE)/mesa/src/compiler -I$(FE)/mesa/src/compiler/glsl \
+ -I$(FE)/mesa/src/compiler/nir -I$(FE)/mesa/src/mesa \
+ -I$(FE)/mesa/src/mesa/main -I$(FE)/mesa/src/util \
+ -I$(NVCOMP) -I$(NVCOMP)/port \
+ -I$(ROOT)/hardwares/nvidia/orin.nano/system/libs/ga10b/include \
+ -I$(NVCOMP)/tests/host/host_inc \
+ -I$(ROOT)/system/gui/libs/g2dclient/include \
+ -I$(ROOT)/system/basic/libc/libewoksys/ewoksys/include
+NVFLAGS   = $(NVINC) -include $(NVCOMP)/tests/host/host_config.h \
+ -O2 -DNDEBUG -D_GNU_SOURCE -w
+
+KFE_SRC  = src/kfe/kfe_lex.c src/kfe/kfe_parse.c src/kfe/kfe_types.c \
+           src/kfe/kfe_builtins.c
+GEN_SRC  = src/codegen/glsl.c
+PACK_SRC = src/kfatbin_pack.c
+
+# qc backend: shared pglcompiler frontend + Adreno A690 adrenocompiler, built
+# with the q8b kuda host-oracle recipe (hardwares/qcom/8gen3/system/libs/kuda/
+# tools/Makefile.host): the same archives + host_config.h/host_support.c its
+# generate.c flow uses.  Emits one q8b image (q8b_kuda_header + records + a6xx
+# adreno_prog_blob_t payloads) driven by the kmeta sidecar.
+QCOMP   = $(ROOT)/hardwares/qcom/8gen3/system/libs
+QBE     = $(QCOMP)/adrenocompiler
+QADRENO = $(QCOMP)/adreno
+QKUDA   = $(QCOMP)/kuda
+QCOUT   = $(CURDIR)/bin/qc-host
+QCINC   = -I$(FE)/include -I$(FE)/mesa/include -I$(FE)/mesa/src \
+ -I$(FE)/mesa/src/compiler -I$(FE)/mesa/src/compiler/glsl \
+ -I$(FE)/mesa/src/compiler/nir -I$(FE)/mesa/src/mesa \
+ -I$(FE)/mesa/src/mesa/main -I$(FE)/mesa/src/util \
+ -I$(QBE) -I$(QBE)/mesa/src -I$(QBE)/mesa/src/freedreno \
+ -I$(QBE)/mesa/src/freedreno/ir3 -I$(QBE)/mesa/src/freedreno/common \
+ -I$(QBE)/mesa/src/freedreno/isa -I$(QBE)/mesa/src/freedreno/registers/gen \
+ -I$(QBE)/mesa/src/freedreno/registers/adreno -I$(QBE)/mesa/src/compiler/isaspec \
+ -I$(QADRENO)/include -I$(QKUDA)/include \
+ -I$(ROOT)/system/basic/libc/libewoksys/ewoksys/include
+QCFLAGS = $(QCINC) -include $(QADRENO)/shaders/host_config.h \
+ -O2 -DNDEBUG -D_GNU_SOURCE -w
+
+.PHONY: all test check-ops clean
+
+all: bin/kudacc bin/kudacc-nv bin/kudacc-qc
+
+bin/kudacc: src/driver.c $(KFE_SRC) $(GEN_SRC) $(PACK_SRC) \
+            src/kfe/kfe.h src/codegen/glsl.h src/kmeta.h src/kfatbin_pack.h
+	mkdir -p bin
+	$(CC) $(CFLAGS) $(CPPFLAGS) -o $@ src/driver.c $(KFE_SRC) $(GEN_SRC) $(PACK_SRC)
+
+bin/kudacc-nv: backends/nv/main.c src/kmeta.h \
+               $(NVCOMP)/nv_backend.c $(NVCOMP)/nv_sass.c \
+               $(NVCOMP)/nv_cubin.c $(NVCOMP)/nv_tex.c
+	mkdir -p bin
+	$(MAKE) -C $(NVCOMP) -f tests/host/Makefile.host compiler OUT=$(NVOUT)
+	$(HOST_CC) $(NVFLAGS) -std=gnu11 -c $(NVCOMP)/tests/host/host_support.c \
+	    -o $(NVOUT)/host_support.o
+	$(HOST_CXX) $(NVFLAGS) -std=gnu++17 -Isrc backends/nv/main.c \
+	    $(NVOUT)/host_support.o \
+	    $(NVOUT)/libbackend.a $(NVOUT)/libfrontend.a $(NVOUT)/libbackend.a \
+	    -pthread -lm -o $@
+
+bin/kudacc-qc: backends/qc/main.c src/kmeta.h
+	mkdir -p bin
+	$(MAKE) -C $(FE) -f Makefile -f $(QADRENO)/shaders/host_deps.mk \
+	 HOST_SHADER_DIR=$(QADRENO)/shaders ARCH=aarch64 HW=qcom8gen3 PGL_G3D=yes \
+	 PGL_G3D_COMPILER_DIR=$(QBE) OBJDIR=$(QCOUT)/frontend BUILD_DIR=$(QCOUT) \
+	 LIB=$(QCOUT)/libfrontend.a EWOKOS_GLUE_C= \
+	 CC=$(HOST_CC) CXX=$(HOST_CXX) AR=ar \
+	 CFLAGS='$(QCFLAGS) -std=gnu11' CXXFLAGS='$(QCFLAGS) -std=gnu++17'
+	$(MAKE) -C $(QBE) -f Makefile -f $(QADRENO)/shaders/host_deps.mk \
+	 HOST_SHADER_DIR=$(QADRENO)/shaders ARCH=aarch64 HW=qcom8gen3 PGLC_FE_DIR=$(FE) \
+	 OBJDIR=$(QCOUT)/backend LIB=$(QCOUT)/libbackend.a \
+	 CC=$(HOST_CC) CXX=$(HOST_CXX) AR=ar \
+	 CFLAGS='$(QCFLAGS) -std=gnu11' CXXFLAGS='$(QCFLAGS) -std=gnu++17'
+	$(HOST_CC) $(QCFLAGS) -std=gnu11 -c $(QADRENO)/shaders/host_support.c \
+	 -o $(QCOUT)/host_support.o
+	$(HOST_CXX) $(QCFLAGS) -std=gnu++17 -Isrc backends/qc/main.c \
+	 $(QCOUT)/host_support.o \
+	 $(QCOUT)/libbackend.a $(QCOUT)/libfrontend.a $(QCOUT)/libbackend.a \
+	 -pthread -lm -o $@
+
+bin/test_kfe: tests/test_kfe.c $(KFE_SRC)
+	mkdir -p bin
+	$(CC) $(CFLAGS) $(CPPFLAGS) -o $@ tests/test_kfe.c $(KFE_SRC)
+
+bin/test_scope: tests/test_scope.c $(KFE_SRC)
+	mkdir -p bin
+	$(CC) $(CFLAGS) $(CPPFLAGS) -o $@ tests/test_scope.c $(KFE_SRC)
+
+bin/test_codegen: tests/test_codegen.c $(KFE_SRC) $(GEN_SRC)
+	mkdir -p bin
+	$(CC) $(CFLAGS) $(CPPFLAGS) -o $@ tests/test_codegen.c $(KFE_SRC) $(GEN_SRC)
+
+bin/test_pack: tests/test_pack.c $(PACK_SRC) $(KUDA_SRC)/kfatbin.c $(KUDA_SRC)/fatbin.c
+	mkdir -p bin
+	$(CC) $(CFLAGS) $(CPPFLAGS) -o $@ tests/test_pack.c $(PACK_SRC) \
+	    $(KUDA_SRC)/kfatbin.c $(KUDA_SRC)/fatbin.c
+
+bin/ops_coverage: tests/ops_coverage.c $(KFE_SRC) $(GEN_SRC)
+	mkdir -p bin
+	$(CC) $(CFLAGS) $(CPPFLAGS) -o $@ tests/ops_coverage.c $(KFE_SRC) $(GEN_SRC)
+
+# Host artifact verifiers: parse a kudacc cubin with the real kuda cubin_parse
+# (verify_multi) / validate a q8b image against the qcom8gen3 loader contract
+# (verify_q8b).  Both cross-check kernel names against the kmeta sidecar.
+bin/verify_multi: tests/verify_multi.c $(KUDA_SRC)/cubin.c src/kmeta.h
+	mkdir -p bin
+	$(CC) $(CFLAGS) $(CPPFLAGS) -o $@ tests/verify_multi.c $(KUDA_SRC)/cubin.c
+
+bin/verify_q8b: tests/verify_q8b.c src/kmeta.h
+	mkdir -p bin
+	$(CC) $(CFLAGS) -Isrc -I$(QKUDA)/include -I$(QADRENO)/include \
+	 -o $@ tests/verify_q8b.c
+
+# End-to-end: compile the real ops TU for BOTH targets and validate each
+# artifact (numerical on-device parity is hardware-gated; this proves the
+# device-compilation pipeline + loader contracts for all in-subset kernels).
+OPS_ALL = $(ROOT)/projects/kuda/scripts/ops_all.cu
+check-ops: all bin/verify_multi bin/verify_q8b
+	mkdir -p bin/ops-check
+	cd bin/ops-check && $(CURDIR)/bin/kudacc --target all -keep \
+	 -o ops.kfatbin $(OPS_ALL)
+	./bin/verify_multi bin/ops-check/ops_all.cubin bin/ops-check/ops_all.kmeta
+	./bin/verify_q8b bin/ops-check/ops_all.q8b bin/ops-check/ops_all.kmeta
+
+test: bin/test_kfe bin/test_scope bin/test_codegen bin/test_pack
+	./bin/test_kfe
+	./bin/test_scope
+	./bin/test_codegen
+	./bin/test_pack
+
+clean:
+	rm -rf bin
