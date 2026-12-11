@@ -1,5 +1,8 @@
 *.o
 *.swp
+__pycache__/
+*.pyc
+vLLM/tests/host_build/
 .DS_*
 .vscode/settings.json
 .vscode/configurationCache.log
