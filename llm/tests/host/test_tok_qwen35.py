@@ -72,15 +72,19 @@ def check_ids(label, inputs, actual, expected, normalized=None):
 def check_offline(probe, workdir):
     # Build a tiny byte-level BPE vocab. Some merges deliberately straddle
     # legal chunk boundaries so a bad split changes an observable token ID.
-    acute, ha, vowel, circle, astral = (char.encode("utf-8") for char in
-                                       ("\u0301", "ह", "ि", "\u20dd", "\U0001612d"))
-    merges = [(piece[:i], piece[i:i + 1]) for piece in (acute, ha, vowel, circle, astral)
+    acute, ha, vowel, circle = (char.encode("utf-8") for char in ("\u0301", "ह", "ि", "\u20dd"))
+    # Gurung Khema letter A, anusvara, and zero were added in Unicode 16.
+    letter, mark, digit = (char.encode("utf-8") for char in ("\U00016100", "\U0001612d", "\U00016130"))
+    syllable = letter + mark
+    merges = [(piece[:i], piece[i:i + 1]) for piece in (acute, ha, vowel, circle, letter, mark, digit)
               for i in range(1, len(piece))]
     merges += [
         (b"e", acute), (acute, acute), (acute * 2, b"a"),
         (b"!", b"?"), (b"!?", acute), (b" ", b"!?"),
         (acute, b"!"), (b"?", acute), (b" ", acute), (b"\t", acute),
-        (ha, vowel), (b"a", circle), (b"a", astral),
+        (ha, vowel), (b"a", circle), (b"a", mark),
+        (letter, mark), (b"a", syllable), (b"!", syllable),
+        (b"!", digit), (digit, digit), (digit, mark),
         (b"1", b"2"), (b"12", b"3"), (b"123", b"4"), (b"1", acute),
         (b"\r", b"\n"), (b"!?", b"\r\n"), (b"\r", acute), (b"\n", acute),
     ]
@@ -99,9 +103,11 @@ def check_offline(probe, workdir):
 
     tokens = [byte_symbols(piece) for piece in pieces]
     rules = [f"{byte_symbols(left)} {byte_symbols(right)}" for left, right in merges]
-    legacy_marks = [
+    legacy_unicode = [
         ("e\u0301", (b"e", acute)),
         ("!?\u0301", (b"!?" + acute,)),
+        ("!\U00016100\U0001612d", (b"!" + syllable,)),
+        ("!\U00016130", (b"!" + digit,)),
     ]
     digits = ("1234", (b"1", b"2", b"3", b"4"))
     llama_digits = ("1234", (b"123", b"4"))
@@ -118,15 +124,18 @@ def check_offline(probe, workdir):
             (" !?\u0301", (b" !?", acute)),
             ("हि", (ha + vowel,)),
             ("a\u20dd", (b"a" + circle,)),
-            ("a\U0001612d", (b"a" + astral,)),
+            ("a\U0001612d", (b"a" + mark,)),
+            ("a\U00016100\U0001612d", (b"a" + syllable,)),
+            ("!\U00016100\U0001612d", (b"!" + syllable,)),
+            ("!\U00016130\U00016130\U0001612d", (b"!", digit, digit, mark)),
             digits,
             ("1\u0301", (b"1", acute)),
             ("!?\r\n\u0301", (b"!?\r\n", acute)),
             ("\r\u0301", (b"\r", acute)),
             ("\n\u0301", (b"\n", acute)),
         ],
-        "qwen2": legacy_marks + [digits],
-        "llama3": legacy_marks + [llama_digits],
+        "qwen2": legacy_unicode + [digits],
+        "llama3": legacy_unicode + [llama_digits],
         "llama-bpe": [llama_digits],
         None: [llama_digits],
     }
@@ -164,6 +173,7 @@ def check_official(probe, workdir, tokenizer_json):
         "cafe\u0301", "café", "\u0301", "\u0301\u0301a", "?\u0301", " !?\u0301!",
         "हिन्दी", "السَّلَامُ", "a\u20dd", "a\U0001612d", "1234", "१२\u0301३",
         "!?\r\n\u0301", "हिन्दी 1234!\r\nहिन्दी",
+        "a\U00016100\U0001612d", "!\U00016100\U0001612d", "!\U00016130\U00016130\U0001612d",
     ]
     reference = Tokenizer.from_file(str(tokenizer_json))
     normalized = [enc.ids for enc in reference.encode_batch(inputs, add_special_tokens=False)]

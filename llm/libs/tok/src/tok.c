@@ -293,14 +293,17 @@ static int is_word_char(uint32_t cp, enum pretoken_mode pre)
 	return in_ranges(cp, uni_letter_ranges,
 			 (int)(sizeof(uni_letter_ranges) / sizeof(uni_letter_ranges[0]))) ||
 	       (pre == PRE_QWEN35 &&
-		in_ranges(cp, uni_mark_ranges,
-			  (int)(sizeof(uni_mark_ranges) / sizeof(uni_mark_ranges[0]))));
+		in_ranges(cp, uni_qwen35_word_extra,
+			  (int)(sizeof(uni_qwen35_word_extra) / sizeof(uni_qwen35_word_extra[0]))));
 }
 
-static int is_number(uint32_t cp)
+static int is_number(uint32_t cp, enum pretoken_mode pre)
 {
 	return in_ranges(cp, uni_number_ranges,
-			 (int)(sizeof(uni_number_ranges) / sizeof(uni_number_ranges[0])));
+			 (int)(sizeof(uni_number_ranges) / sizeof(uni_number_ranges[0]))) ||
+	       (pre == PRE_QWEN35 &&
+		in_ranges(cp, uni_qwen35_number_extra,
+			  (int)(sizeof(uni_qwen35_number_extra) / sizeof(uni_qwen35_number_extra[0]))));
 }
 
 static int is_space(uint32_t cp)
@@ -520,7 +523,7 @@ static int pretoken_next(const char *s, int len, int i, int *end, enum pretoken_
 		int p = i;
 		uint32_t c0 = cp;
 		int j0 = j;
-		if (c0 != '\r' && c0 != '\n' && !is_word_char(c0, pre) && !is_number(c0)) {
+		if (c0 != '\r' && c0 != '\n' && !is_word_char(c0, pre) && !is_number(c0, pre)) {
 			p = j;
 			if (p < len)
 				c0 = utf8_get(s, len, &j0);
@@ -542,12 +545,12 @@ static int pretoken_next(const char *s, int len, int i, int *end, enum pretoken_
 	}
 
 	/* alt 3: \p{N}{1,3} (llama3) or \p{N} (qwen2/gpt-2) */
-	if (is_number(cp)) {
+	if (is_number(cp, pre)) {
 		int k = j, cnt = 1, lim = pre == PRE_LLAMA3 ? 3 : 1;
 		while (cnt < lim && k < len) {
 			int k2 = k;
 			uint32_t c = utf8_get(s, len, &k2);
-			if (!is_number(c))
+			if (!is_number(c, pre))
 				break;
 			k = k2;
 			cnt++;
@@ -568,12 +571,13 @@ static int pretoken_next(const char *s, int len, int i, int *end, enum pretoken_
 			else
 				c0 = 0;
 		}
-		if (p < len && c0 && !is_space(c0) && !is_word_char(c0, pre) && !is_number(c0)) {
+		if (p < len && c0 && !is_space(c0) &&
+		    !is_word_char(c0, pre) && !is_number(c0, pre)) {
 			int k = j0;
 			while (k < len) {
 				int k2 = k;
 				uint32_t c = utf8_get(s, len, &k2);
-				if (is_space(c) || is_word_char(c, pre) || is_number(c))
+				if (is_space(c) || is_word_char(c, pre) || is_number(c, pre))
 					break;
 				k = k2;
 			}

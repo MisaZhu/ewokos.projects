@@ -213,7 +213,7 @@ chat 与 agent 客户端是无状态的：每个请求重发整段对话，新 p
   - MTP 草稿（`LLM_SPEC=mtp`，host 上 `LLM_SPEC_FORCE=1`）：32 个 token 与普通贪心逐字相同；接受率 k=1 为 14/18（77.8%），k=2 为 19/24（79.2%）。host sim 没有多列核，验证步不省权重读取，速度数字没有意义；板上收益要等 GPU 算子。
   - host sim 上每 token 约 3 秒（2B，单线程 C 孪生）。
 
-- tokenizer：`tokenizer.ggml.pre=qwen35` 将 Unicode Mark（`\p{M}`）纳入字母 run，并在标点分支排除 Mark。tokenizer-only GGUF 对拍使用原始 UTF-8 输入，HF tokenizer 的 NFC 结果单独记录。离线夹具及对拍命令见 `llm/tests/host/test_tok_qwen35.py`。
+- tokenizer：`tokenizer.ggml.pre=qwen35` 使用 Unicode 16.0.0 的字母、数字和 Mark 分类。字母 run 接受 Mark，标点分支按这些分类确定边界。tokenizer-only GGUF 对拍使用原始 UTF-8 输入，HF tokenizer 的 NFC 结果单独记录。离线夹具及对拍命令见 `llm/tests/host/test_tok_qwen35.py`。
 
 ### 未验证与局限
 
