@@ -6,6 +6,7 @@
  * CPU image builtins rely on.
  */
 #include "internal.h"
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -116,9 +117,18 @@ cl_int clGetSupportedImageFormats(cl_context context, cl_mem_flags flags,
     return CL_SUCCESS;
 }
 
+static cl_int round_to_even(double value)
+{
+    cl_int whole = (cl_int)value;
+    double fraction = value - whole;
+    if (fraction > 0.5 || (fraction == 0.5 && whole % 2 != 0))
+        whole++;
+    return whole;
+}
+
 static cl_int quantize_normalized(cl_float value, cl_float minimum, cl_int max)
 {
-    cl_float scaled, fraction;
+    double scaled;
     cl_int rounded;
     if (value != value) /* NaN converts to zero in saturated conversion. */
         return 0;
@@ -127,11 +137,15 @@ static cl_int quantize_normalized(cl_float value, cl_float minimum, cl_int max)
     if (value >= 1.0f)
         return max;
 
-    scaled = (value < 0.0f ? -value : value) * (cl_float)max;
-    rounded = (cl_int)scaled;
-    fraction = scaled - (cl_float)rounded;
-    if (fraction > 0.5f || (fraction == 0.5f && rounded % 2 != 0))
-        rounded++;
+    scaled = (double)(value < 0.0f ? -value : value) * max;
+    /* Round the standard 8/16-bit scale to binary32 precision before
+     * quantizing. Keep the exact product for the legacy 24-bit layout. */
+    if (max <= UINT16_MAX) {
+        int exponent;
+        double significand = frexp(scaled, &exponent);
+        scaled = ldexp(round_to_even(significand * 0x1p24), exponent - 24);
+    }
+    rounded = round_to_even(scaled);
     return value < 0.0f ? -rounded : rounded;
 }
 

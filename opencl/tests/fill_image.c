@@ -3,6 +3,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef __ewokos__
+#include <fenv.h>
+#endif
 
 #define COUNT(array) (sizeof(array) / sizeof((array)[0]))
 
@@ -186,6 +189,9 @@ static void check_float_edges(cl_context ctx, cl_command_queue queue)
 {
     const cl_image_format rgba8 = { CL_RGBA, CL_UNORM_INT8 };
     const cl_image_format rgba_half = { CL_RGBA, CL_HALF_FLOAT };
+    const cl_image_format r24 = { CL_R, CL_UNORM_INT24 };
+    const cl_float unorm24_edge[] = { 0x1.000004p-2f, 0.0f, 0.0f, 1.0f };
+    const cl_uchar unorm24_expected[] = { 0x01, 0x00, 0x40 };
     const cl_float unorm_edges[] = { NAN, -INFINITY, INFINITY, 1.0f / 6.0f };
     const cl_uchar unorm_expected[] = { 0, 0, 255, 42 };
     const cl_float half_edges[] = { 1.00048828125f, 1.00146484375f, 65520.0f, -0.0f };
@@ -194,6 +200,19 @@ static void check_float_edges(cl_context ctx, cl_command_queue queue)
     cl_half back[2][4] = { { 0 } };
 
     expect_pixel(ctx, queue, rgba8, unorm_edges, sizeof(unorm_expected), unorm_expected);
+#ifndef __ewokos__
+    int rounding = fegetround();
+    if (rounding < 0 || fesetround(FE_UPWARD) != 0) {
+        fputs("Could not set the host rounding mode\n", stderr);
+        exit(EXIT_FAILURE);
+    }
+    expect_pixel(ctx, queue, rgba8, unorm_edges, sizeof(unorm_expected), unorm_expected);
+    if (fegetround() != FE_UPWARD || fesetround(rounding) != 0) {
+        fputs("Fill did not preserve the host rounding mode\n", stderr);
+        exit(EXIT_FAILURE);
+    }
+#endif
+    expect_pixel(ctx, queue, r24, unorm24_edge, sizeof(unorm24_expected), unorm24_expected);
     expect_pixel(ctx, queue, rgba_half, half_edges, sizeof(half_expected), half_expected);
     fill_two_pixels(ctx, queue, rgba_half, half_special, sizeof(back[0]), back);
     for (size_t x = 0; x < COUNT(back); x++) {
