@@ -4302,16 +4302,15 @@ static int generate_ids(const int32_t *ids, int n_ids, const llm_params *p,
         }
         first_piece = 0;
         /* Buffer the visible part of each piece for the C-string callback. */
-        if (stops && pl > 0)
-            pl = (int)strlen(emit);
-        if (out_len + (size_t)pl + 1 > out_cap) {
-            while (out_len + (size_t)pl + 1 > out_cap)
+        size_t piece_len = stops && pl > 0 ? strlen(emit) : (size_t)pl;
+        if (out_len + piece_len + 1 > out_cap) {
+            while (out_len + piece_len + 1 > out_cap)
                 out_cap *= 2;
             out = realloc(out, out_cap);
         }
         size_t piece_start = out_len;
-        memcpy(out + out_len, emit, (size_t)pl);
-        out_len += (size_t)pl;
+        memcpy(out + out_len, emit, piece_len);
+        out_len += piece_len;
         out[out_len] = 0;
         st->gen_tokens++;
         size_t safe = out_len;
@@ -4354,8 +4353,8 @@ static int generate_ids(const int32_t *ids, int n_ids, const llm_params *p,
                     safe = start;
             }
         }
-        /* An empty piece lets the callback cancel while text is pending. */
-        if (cb && out_len > sent) {
+        /* Keep cancellation points for pending text and decoded NULs. */
+        if (cb && (out_len > sent || (pl > 0 && piece_len == 0))) {
             char save = out[safe];
             out[safe] = 0;
             int ab = cb(out + sent, tok, user);
