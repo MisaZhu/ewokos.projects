@@ -121,7 +121,7 @@ cl_int clGetSupportedImageFormats(cl_context context, cl_mem_flags flags,
         }
     }
     if (num_image_formats)
-        *num_image_formats = (num_entries && num_entries < count) ? num_entries : count;
+        *num_image_formats = count;
     return CL_SUCCESS;
 }
 

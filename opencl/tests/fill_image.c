@@ -164,6 +164,19 @@ static void check_formats(cl_context ctx, cl_command_queue queue)
         exit(EXIT_FAILURE);
     }
 
+    cl_image_format single[2] = { { 0, 0 }, { 0, 0 } };
+    cl_uint short_total = 0;
+    CHECK(clGetSupportedImageFormats(ctx, CL_MEM_READ_WRITE, CL_MEM_OBJECT_IMAGE2D,
+                                     1, single, &short_total));
+    if (short_total != num_formats ||
+        single[0].image_channel_order != listed[0].image_channel_order ||
+        single[0].image_channel_data_type != listed[0].image_channel_data_type ||
+        single[1].image_channel_order || single[1].image_channel_data_type) {
+        fprintf(stderr, "Single-slot query reported %u formats (expected %u) or wrote the wrong entries\n",
+                short_total, num_formats);
+        exit(EXIT_FAILURE);
+    }
+
     for (size_t o = 0; o < COUNT(orders); o++) {
         const struct order_case *order = &orders[o];
         size_t components = strlen(order->stored_components);
