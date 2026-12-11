@@ -10,7 +10,11 @@
  * the graph variants (rope layout, QK-norm, QKV bias, fused projections,
  * Gemma norm/embedding conventions, softcapping, chat template, end tokens).
  * Supported architectures: llama, mistral, qwen2, qwen3, gemma, gemma2, phi3,
- * gemma4, qwen35 (hybrid: gated delta net layers carry a recurrent state).
+ * gemma4, qwen35 (hybrid: gated delta net layers carry a recurrent state),
+ * qwen4exp (Qwen4 MoE: wide hyper-connection residual; MoE mixture runs the
+ * stage-3 correctness path — host dequant -> F32 GEMV per selected expert;
+ * QSA indexer selection and the PLE n-gram gather / gated value / dilated
+ * conv run; the PLE table loads from the external ngram shard).
  * Quantized weights stay in ggml Q4_K/Q6_K blocks on device (on-the-fly
  * dequantizing GEMV); F32 tensors use the plain GEMV. */
 
@@ -23,7 +27,10 @@ typedef struct {
 } llm_cfg;
 
 /* ctx <= 0: default KV cap 2048 (clamped to the model context length and
- * sliding window when present).  NULL on any error (message on stdout). */
+ * sliding window when present).  NULL on any error (message on stdout).
+ * qwen4exp with PLE: per_layer_token_embd.weight is read from the main GGUF
+ * when present, else from an external shard — LLM_PLE_SHARD names it, else
+ * the "ngram-" sibling of the model file is tried. */
 llm_engine *llm_load(const char *gguf_path, const char *cubin_path, int ctx);
 void llm_free(llm_engine *e);
 
@@ -141,6 +148,71 @@ int llm_generate_ids(llm_engine *e, const int *ids, int n_ids,
 int llm_batch(llm_engine *e, const int *toks, int T, float *logits);
 /* Double-precision reference forward (dequantizes from host-cached bytes). */
 int llm_ref_forward(llm_engine *e, const int *toks, int T, double *logits);
+
+/* qwen4exp router selection (q4o moe.cpp route_topk): softmax over the
+ * expert logits -> top-k (lowest index wins ties) -> renorm with the
+ * llama.cpp weight-sum floor.  Verification hook for the selftest; ids and
+ * weights receive k entries (1 <= k <= 16, n_expert >= k). */
+void llm_q4e_route_topk(const float *logits, int n_expert, int k,
+                        int *ids, float *weights);
+
+/* qwen4exp stage-9 i-quant expert GEMV: 1 when the quantized-upload path
+ * (iq2s_gemv, on-the-fly dequant) is active for the loaded model.  The
+ * LLM_Q4E_IQ_GEMV_OFF=1 environment knob forces the host-dequant -> F32
+ * GEMV correctness path; both produce bit-identical logits in the sim. */
+int llm_q4e_iq_gemv_enabled(void);
+
+/* qwen4exp expert hot-cache pool (q4o expert_pool.cpp / prefetch.cpp).
+ * llm_q4e_pool_set (re)configures the host-RAM LRU expert pool at runtime:
+ * mb is the total pool size in MiB (0 disables caching -> the per-token GGUF
+ * read path), evict_margin the score ratio a newcomer must beat the coldest
+ * resident by to evict it (>= 1), prewarm_depth the speculative runner-ups
+ * offered per layer.  The pool is a cache: ON and OFF produce bit-identical
+ * logits (the MoE weighted sum stays in canonical routing order).
+ * llm_q4e_pool_clear drops all resident entries (cold start); reset_stats
+ * zeroes the counters; enabled reports whether caching is active; stats
+ * returns the hit/miss/eviction/rejected counters and byte occupancy (any
+ * out pointer may be NULL). */
+void llm_q4e_pool_set(int mb, double evict_margin, int prewarm_depth);
+void llm_q4e_pool_clear(void);
+void llm_q4e_pool_reset_stats(void);
+int llm_q4e_pool_enabled(void);
+void llm_q4e_pool_stats(uint64_t *hits, uint64_t *misses, uint64_t *evictions,
+                        uint64_t *rejected, uint64_t *inserts,
+                        uint64_t *prewarm_hits, uint64_t *bytes_used,
+                        uint64_t *bytes_cap);
+
+/* qwen4exp QSA lightning indexer (q4o attention.cpp): block selection and
+ * pooling, verification hooks for the selftest (no model needed).
+ * llm_q4e_idx_select: top min(n_pool, top_k/kpool) blocks by score (ties ->
+ * lower index), the incomplete tail newest-first, then the 8 newest blocks
+ * forced; cells receives the expanded cell list in selection order, n_sel
+ * its length (n_cells = n_pool*kpool + tail, tail < kpool).
+ * llm_q4e_idx_pool: mean of kpool RAW key rows -> k-norm RMSnorm -> partial
+ * NeoX rope (rot dims, freq base) at pos; out is one idx_dim row. */
+void llm_q4e_idx_select(const float *scores, int n_pool, int kpool,
+                        int top_k, int n_cells, int *cells, int *n_sel);
+void llm_q4e_idx_pool(const float *raw, const float *kn, float *out,
+                      int idx_dim, int kpool, int pos, int rot,
+                      float base, float eps);
+
+/* qwen4exp PLE n-gram path (q4o ple.cpp), verification hooks for the
+ * selftest (no model needed).
+ * llm_q4e_ple_context: ctx[0] is the token itself, ctx[s] the token s
+ * positions back (-1: missing); an EOS or a missing predecessor cuts the
+ * context and reads as EOS from there on.
+ * llm_q4e_ple_rows: per n-gram length n = 2..ngram the uint64 multiply/xor
+ * mix picks heads_per_ngram table rows (mixed % hvoc[h] + hoff[h]).
+ * llm_q4e_ple_conv: dilated depthwise conv + SiLU, out[c] =
+ * silu(sum_k cw[c*K+k] * x_c(t-(K-1-k)*dil)); win is [chans][(K-1)*dil]
+ * oldest-first and shifts one column, appending normed[c]. */
+void llm_q4e_ple_context(int ngram, int eos, const int32_t *hist,
+                         uint32_t *ctx);
+void llm_q4e_ple_rows(int ngram, int hpn, const uint64_t *mult,
+                      const uint64_t *hoff, const uint64_t *hvoc,
+                      const uint32_t *ctx, uint32_t *rows);
+void llm_q4e_ple_conv(const float *cw, const float *normed, float *win,
+                      int chans, int K, int dil, float *out);
 
 /* MTP verification hooks (qwen35 with an MTP block; -1 otherwise).
  * llm_mtp(e, 1): every following trunk step also runs the MTP block over

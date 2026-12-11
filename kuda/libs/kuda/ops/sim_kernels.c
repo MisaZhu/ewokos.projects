@@ -580,6 +580,54 @@ static void inv_argmax_f32(const void *packed)
     argmax_f32(PTR(b, 0, const float *), INT(b, 8), PTR(b, 16, int *));
 }
 
+/* iq2s_gemv(W@0, x@8, y@16, N@24, K@28, grid@32) */
+static void inv_iq2s_gemv(const void *packed)
+{
+    const uint8_t *b = (const uint8_t *)packed;
+    iq2s_gemv(PTR(b, 0, const uint8_t *), PTR(b, 8, const float *),
+              PTR(b, 16, float *), INT(b, 24), INT(b, 28),
+              PTR(b, 32, const uint8_t *));
+}
+
+/* iq2s_gemv_group(W@0, w_off@8, x@16, x_off@24, y@32, N@40, K@44,
+ * count@48, grid@56) */
+static void inv_iq2s_gemv_group(const void *packed)
+{
+    const uint8_t *b = (const uint8_t *)packed;
+    iq2s_gemv_group(PTR(b, 0, const uint8_t *), PTR(b, 8, const uint32_t *),
+                    PTR(b, 16, const float *), PTR(b, 24, const uint32_t *),
+                    PTR(b, 32, float *), INT(b, 40), INT(b, 44), INT(b, 48),
+                    PTR(b, 56, const uint8_t *));
+}
+
+/* rest of the i-quant GEMV family, same ABI as iq2s_gemv; the 7-param
+ * variants append ksigns@40 (the uploaded ksigns_iq2xs table) */
+#define IQ6_INV(nm, fn) \
+static void inv_##nm(const void *packed) \
+{ \
+    const uint8_t *b = (const uint8_t *)packed; \
+    fn(PTR(b, 0, const uint8_t *), PTR(b, 8, const float *), \
+       PTR(b, 16, float *), INT(b, 24), INT(b, 28), \
+       PTR(b, 32, const uint8_t *)); \
+}
+IQ6_INV(iq3s_gemv, iq3s_gemv)
+IQ6_INV(iq1s_gemv, iq1s_gemv)
+IQ6_INV(iq1m_gemv, iq1m_gemv)
+IQ6_INV(iq4xs_gemv, iq4xs_gemv)
+IQ6_INV(iq4nl_gemv, iq4nl_gemv)
+
+#define IQ7_INV(nm, fn) \
+static void inv_##nm(const void *packed) \
+{ \
+    const uint8_t *b = (const uint8_t *)packed; \
+    fn(PTR(b, 0, const uint8_t *), PTR(b, 8, const float *), \
+       PTR(b, 16, float *), INT(b, 24), INT(b, 28), \
+       PTR(b, 32, const uint8_t *), PTR(b, 40, const uint8_t *)); \
+}
+IQ7_INV(iq2xxs_gemv, iq2xxs_gemv)
+IQ7_INV(iq2xs_gemv, iq2xs_gemv)
+IQ7_INV(iq3xxs_gemv, iq3xxs_gemv)
+
 static const struct kuda_sim_kernel sim_kernels[] = {
     { "vec_add",   4, { 8, 8, 8, 4 },          inv_vec_add, 0 },
     { "gemm",      7, { 8, 8, 8, 8, 4, 4, 4 }, inv_gemm, 0 },
@@ -668,6 +716,17 @@ static const struct kuda_sim_kernel sim_kernels[] = {
     { "rope_qk", 11, { 8, 4, 4, 8, 4, 4, 4, 4, 4, 8, 4 }, inv_rope_qk, 0 },
     { "argmax_f32", 3, { 8, 4, 8 }, inv_argmax_f32,
       KUDA_SIM_KERNEL_WHOLE_LAUNCH },
+    { "iq2s_gemv", 6, { 8, 8, 8, 4, 4, 8 }, inv_iq2s_gemv, 0 },
+    { "iq2s_gemv_group", 9, { 8, 8, 8, 8, 8, 4, 4, 4, 8 },
+      inv_iq2s_gemv_group, 0 },
+    { "iq2xxs_gemv", 7, { 8, 8, 8, 4, 4, 8, 8 }, inv_iq2xxs_gemv, 0 },
+    { "iq2xs_gemv", 7, { 8, 8, 8, 4, 4, 8, 8 }, inv_iq2xs_gemv, 0 },
+    { "iq3xxs_gemv", 7, { 8, 8, 8, 4, 4, 8, 8 }, inv_iq3xxs_gemv, 0 },
+    { "iq3s_gemv", 6, { 8, 8, 8, 4, 4, 8 }, inv_iq3s_gemv, 0 },
+    { "iq1s_gemv", 6, { 8, 8, 8, 4, 4, 8 }, inv_iq1s_gemv, 0 },
+    { "iq1m_gemv", 6, { 8, 8, 8, 4, 4, 8 }, inv_iq1m_gemv, 0 },
+    { "iq4xs_gemv", 6, { 8, 8, 8, 4, 4, 8 }, inv_iq4xs_gemv, 0 },
+    { "iq4nl_gemv", 6, { 8, 8, 8, 4, 4, 8 }, inv_iq4nl_gemv, 0 },
     { "tiled_gemm", 7, { 8, 8, 8, 8, 4, 4, 4 }, inv_tiled_gemm,
       KUDA_SIM_KERNEL_WHOLE_LAUNCH },
     { "wmma_gemm",  7, { 8, 8, 8, 8, 4, 4, 4 }, inv_wmma_gemm,

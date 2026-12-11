@@ -7,11 +7,11 @@
  */
 #ifdef KUDA_SIM
 #include "kuda_sim_shim.h"
+#include <stdio.h>
+#include <stdlib.h>
 #endif
 #include <stdint.h>
 #include <math.h>
-#include <stdio.h>
-#include <stdlib.h>
 
 #ifdef __cplusplus
 extern "C" {

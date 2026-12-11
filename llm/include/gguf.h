@@ -126,9 +126,15 @@ uint32_t ggml_type_size(uint32_t type);  /* bytes per block */
 uint32_t ggml_block_size(uint32_t type); /* elements per block */
 
 /* Dequantizes n elements (multiple of the block size) to float.
- * Supported: F32/F16/BF16/Q4_0/Q8_0/Q4_K/Q5_K/Q6_K.  Returns 0 or -1. */
+ * Supported: F32/F16/BF16/Q4_0/Q8_0/Q4_K/Q5_K/Q6_K and the i-quants
+ * IQ4_NL/IQ2_XXS/IQ2_XS/IQ2_S/IQ3_XXS/IQ3_S/IQ1_S/IQ1_M/IQ4_XS.
+ * Returns 0 or -1. */
 int ggml_dequantize(uint32_t type, const void *src, float *dst, uint64_t n);
 float ggml_f16_to_f32(uint16_t h);
+/* IQ2_S codebook for upload to the device (iq2s_gemv kernel): 1024 uint64
+ * grid entries as little-endian int8 bytes, 8192 bytes.  Same storage the
+ * host dequantizer reads, so device and host dequant see identical grids. */
+const uint8_t *ggml_iq2s_grid(void);
 /* quantize n floats (n % 256 == 0) to Q4_K blocks; returns bytes written */
 size_t ggml_quantize_q4_K(const float *src, uint8_t *dst, int64_t n);
 

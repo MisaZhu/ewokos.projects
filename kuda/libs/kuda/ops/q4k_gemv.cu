@@ -651,6 +651,21 @@ __device__ __forceinline__ void t4_runT(const uint8_t *W, float *y, int N,
 
 extern "C" {
 
+#ifdef KUDACC_PORTABLE
+/* Portable scalar path for device compilers without tensor-core lowering
+ * (kudacc defines KUDACC_PORTABLE): one thread per row, grid-stride, using
+ * the same q4k_row_dot dequant-dot as the mma path's alignment fallback.
+ * The mma wrappers below stay the nvcc fast path. */
+__global__ void q4k_gemv(const uint8_t *W, const float *x, float *y,
+                         int N, int K)
+{
+    int nb = K / 256;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < N;
+         i += gridDim.x * blockDim.x)
+        y[i] = q4k_row_dot(W + (size_t)i * nb * 144, x, nb);
+}
+#else
+
 __global__ void q4k_gemv(const uint8_t *W, const float *x, float *y,
                          int N, int K)
 {
@@ -722,7 +737,7 @@ __global__ void q4k_gemvc8r(const uint8_t *W, const float *x, float *y,
     t4_runT<4, 8>(W, y, N, x, K);
 }
 
-
+#endif /* KUDACC_PORTABLE */
 
 #endif
 

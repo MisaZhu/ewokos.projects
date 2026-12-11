@@ -15,6 +15,7 @@ if [ ! -f "$KUDA/cubin/ops.cubin" ]; then
     exit 1
 fi
 cc -x c -std=c99 -Wall -Wextra -O2 -DKUDA_SIM -DLLM_HOST \
+   -D_GNU_SOURCE -D_DARWIN_C_SOURCE \
    -Itests/host/shim \
    -Iinclude -I"$KUDA/include" -I"$KUDA/libs/kuda/src" -I"$KUDA/libs/kuda/ops" \
    -I"$ORIN_BSP/include" \
@@ -22,7 +23,8 @@ cc -x c -std=c99 -Wall -Wextra -O2 -DKUDA_SIM -DLLM_HOST \
    -I"$SYS/basic/libc/libewoksys/ewoksys/include" \
    bin/llm/llm.c bin/llm_server/llm_server.c \
    libs/engine/src/llm.c libs/tok/src/tok.c \
-   libs/gguf/src/gguf.c libs/gguf/src/dequant.c libs/gguf/src/quant.c \
+   libs/gguf/src/gguf.c libs/gguf/src/dequant.c libs/gguf/src/iquant.c \
+   libs/gguf/src/quant.c \
    "$KUDA"/libs/kuda/src/*.c "$KUDA"/libs/kuda/ops/*.cu \
    "$KUDA"/libs/kuda/ops/sim_kernels.c "$KUDA"/libs/kuda/ops/sim_perf.c \
    "$ORIN_BSP/src/image.c" "$ORIN_BSP/src/ga10b_model.c" \

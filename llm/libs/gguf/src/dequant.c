@@ -1,5 +1,6 @@
 #include <gguf.h>
 #include <string.h>
+#include "iquant.h"
 
 float ggml_f16_to_f32(uint16_t h)
 {
@@ -182,6 +183,33 @@ int ggml_dequantize(uint32_t type, const void *src, float *dst, uint64_t n)
 	case GGML_TYPE_Q6_K:
 		for (uint64_t i = 0; i < nb; i++)
 			deq_q6_k(p + i * ts, dst + i * bs);
+		return 0;
+	case GGML_TYPE_IQ4_NL:
+		deq_iq4_nl(p, dst, n);
+		return 0;
+	case GGML_TYPE_IQ2_XXS:
+		deq_iq2_xxs(p, dst, n);
+		return 0;
+	case GGML_TYPE_IQ2_XS:
+		deq_iq2_xs(p, dst, n);
+		return 0;
+	case GGML_TYPE_IQ2_S:
+		deq_iq2_s(p, dst, n);
+		return 0;
+	case GGML_TYPE_IQ3_XXS:
+		deq_iq3_xxs(p, dst, n);
+		return 0;
+	case GGML_TYPE_IQ3_S:
+		deq_iq3_s(p, dst, n);
+		return 0;
+	case GGML_TYPE_IQ1_S:
+		deq_iq1_s(p, dst, n);
+		return 0;
+	case GGML_TYPE_IQ1_M:
+		deq_iq1_m(p, dst, n);
+		return 0;
+	case GGML_TYPE_IQ4_XS:
+		deq_iq4_xs(p, dst, n);
 		return 0;
 	default:
 		return -1;

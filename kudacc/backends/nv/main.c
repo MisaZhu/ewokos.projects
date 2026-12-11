@@ -262,6 +262,9 @@ int main(int argc, char **argv)
             kp[pi].ordinal = p->ordinal;
             kp[pi].offset = (uint16_t)off;
             kp[pi].size = p->size;
+            if (getenv("KUDACC_DBG_PARAM") && !strcmp(rp->name, "gemv"))
+                fprintf(stderr, "[param] gemv ord=%u kind=%u binding=%d off=0x%x size=%u\n",
+                        p->ordinal, p->kind, p->binding, off, p->size);
             if (off + p->size > end) end = off + p->size;
         }
 

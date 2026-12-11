@@ -100,6 +100,54 @@ void q4q6k_gemv3r_rope(const uint8_t *W0, float *y0, int N0,
                        const float *cs, int hd);
 float q4kr_row_dot_sim(const uint8_t *W, const float *x, int row, int nb);
 float q6kr_row_dot_sim(const uint8_t *W, const float *x, int row, int nb);
+/* i-quant expert GEMV: grid points at the uploaded 8192-byte iq2s_grid
+ * codebook (1024 little-endian uint64 entries), same bytes iquant.c reads */
+void iq2s_gemv(const uint8_t *W, const float *x, float *y, int N, int K,
+               const uint8_t *grid);
+float iq2s_row_dot_sim(const uint8_t *row, const float *x, int nb,
+                       const uint8_t *grid);
+/* group GEMV (q4o matvec_group): count [N,K] IQ2_S matrices at byte offsets
+ * w_off[m] in one buffer, member m reads x + x_off[m] bytes, y receives
+ * count*N rows.  Per-row FP order == iq2s_gemv (group == per-expert
+ * bit-exact, the encapsulation gate). */
+void iq2s_gemv_group(const uint8_t *W, const uint32_t *w_off,
+                     const float *x, const uint32_t *x_off, float *y,
+                     int N, int K, int count, const uint8_t *grid);
+/* rest of the i-quant GEMV family (same uploaded-codebook rule; ksigns is
+ * the 128-byte ksigns_iq2xs table, kv the 16-byte kvalues_iq4nl table).
+ * All but iq4nl use 256-weight super-blocks; iq4nl uses 32-weight blocks. */
+void iq2xxs_gemv(const uint8_t *W, const float *x, float *y, int N, int K,
+                 const uint8_t *grid, const uint8_t *ksigns);
+float iq2xxs_row_dot_sim(const uint8_t *row, const float *x, int nb,
+                         const uint8_t *grid, const uint8_t *ksigns);
+void iq2xs_gemv(const uint8_t *W, const float *x, float *y, int N, int K,
+                const uint8_t *grid, const uint8_t *ksigns);
+float iq2xs_row_dot_sim(const uint8_t *row, const float *x, int nb,
+                        const uint8_t *grid, const uint8_t *ksigns);
+void iq3xxs_gemv(const uint8_t *W, const float *x, float *y, int N, int K,
+                 const uint8_t *grid, const uint8_t *ksigns);
+float iq3xxs_row_dot_sim(const uint8_t *row, const float *x, int nb,
+                         const uint8_t *grid, const uint8_t *ksigns);
+void iq3s_gemv(const uint8_t *W, const float *x, float *y, int N, int K,
+               const uint8_t *grid);
+float iq3s_row_dot_sim(const uint8_t *row, const float *x, int nb,
+                       const uint8_t *grid);
+void iq1s_gemv(const uint8_t *W, const float *x, float *y, int N, int K,
+               const uint8_t *grid);
+float iq1s_row_dot_sim(const uint8_t *row, const float *x, int nb,
+                       const uint8_t *grid);
+void iq1m_gemv(const uint8_t *W, const float *x, float *y, int N, int K,
+               const uint8_t *grid);
+float iq1m_row_dot_sim(const uint8_t *row, const float *x, int nb,
+                       const uint8_t *grid);
+void iq4xs_gemv(const uint8_t *W, const float *x, float *y, int N, int K,
+                const uint8_t *kv);
+float iq4xs_row_dot_sim(const uint8_t *row, const float *x, int nb,
+                        const uint8_t *kv);
+void iq4nl_gemv(const uint8_t *W, const float *x, float *y, int N, int K,
+                const uint8_t *kv);
+float iq4nl_row_dot_sim(const uint8_t *row, const float *x, int nb,
+                        const uint8_t *kv);
 void add_rmsnorm(const float *a, const float *b, float *s, const float *gamma,
                  float *y, int cols, float eps);
 void add_rmsnorm_rows(const float *a, const float *b, float *s,

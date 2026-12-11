@@ -22,8 +22,8 @@
  *    offset model carries no address, so nullness cannot come from the
  *    offset itself).
  *  - __shared__ arrays become GLSL `shared` globals; blockDim lowers to
- *    gl_WorkGroupSize, threadIdx to gl_LocalInvocationID, blockIdx to
- *    gl_WorkGroupID, gridDim to injected uniforms u_gdimx/y/z.
+ *    injected uniforms u_bdimx/y/z (runtime block size), threadIdx to
+ *    gl_LocalInvocationID, blockIdx to gl_WorkGroupID, gridDim to u_gdimx/y/z.
  *  - unions used as bitcasts lower to a single uint variable with
  *    uintBitsToFloat / floatBitsToUint on field access.
  *  - 64-bit integer types (size_t/long/ulong) lower to 32-bit int/uint.
@@ -92,6 +92,11 @@ typedef struct {
     int           shared_len[MAX_SHARED];
     kfe_type      shared_type[MAX_SHARED];
     int           nshared;
+    /* shared arrays declared inside __device__ callees, pre-registered with
+     * a kernel-level symbol so the prologue emits them; the inliner remaps
+     * the callee's original symbol to this kernel symbol */
+    struct { kfe_function *fn; int sym; int ksym; } dev_shared[64];
+    int           ndev_shared;
 } gctx;
 
 static int decl(gctx *c, const char *why)
@@ -258,6 +263,7 @@ static int glsl_vkind(gctx *c, kfe_expr *e);
 static int eexpr_kind(gctx *c, kfe_expr *e, int kind);
 static int ternary_kind(gctx *c, kfe_expr *e);
 static int stmt_flow_flags(kfe_program *p, kfe_stmt *s, int depth, int flags);
+static int stmt_div_taint(kfe_program *p, kfe_stmt *s, int depth);
 
 /* ---- symbol naming ------------------------------------------------------- */
 static int is_param(gctx *c, int sym) { return sym < c->fn->nparams; }
@@ -370,6 +376,18 @@ static int expr_unif(gctx *c, kfe_expr *e)
             default: break;
             }
             u = UNIF_WG;   /* pure math preserves uniformity */
+            for (i = 0; i < e->nargs; i++) {
+                v = expr_unif(c, e->args[i]);
+                if (v < u) u = v;
+            }
+            return u;
+        }
+        /* a device helper whose body reads no thread-divergent source is a
+         * pure function of its arguments: uniform args give a uniform result
+         * (e.g. a launch-shape predicate gating a barrier-bearing branch) */
+        if (e->callee && e->callee->is_device && e->callee->body &&
+            !stmt_div_taint(c->prog, e->callee->body, 0)) {
+            u = UNIF_WG;
             for (i = 0; i < e->nargs; i++) {
                 v = expr_unif(c, e->args[i]);
                 if (v < u) u = v;
@@ -1044,10 +1062,24 @@ static int ecall_builtin(gctx *c, kfe_expr *e)
         gf(c, ", 0.0))");
         return 0;
 
-    /* warp shuffles / byte_perm / syncwarp handled in the extension section */
-    case BI_SHFL: case BI_SHFL_XOR: case BI_SHFL_DOWN: case BI_SHFL_UP:
+    /* warp shuffles: hardware subgroup shuffle (GL_KHR_shader_subgroup_shuffle).
+     * A pure per-lane expression — no shared scratch or barrier, so it works
+     * inside divergent control flow (grid-stride loops) where the old
+     * shared+barrier emulation deadlocked. */
+    case BI_SHFL: case BI_SHFL_XOR: case BI_SHFL_DOWN: case BI_SHFL_UP: {
+        const char *fn = e->builtin_id == BI_SHFL ? "subgroupShuffle" :
+                         e->builtin_id == BI_SHFL_XOR ? "subgroupShuffleXor" :
+                         e->builtin_id == BI_SHFL_DOWN ? "subgroupShuffleDown" :
+                         "subgroupShuffleUp";
+        gf(c, "%s(", fn);
+        if (eexpr(c, e->args[1]) != 0) return -1;
+        gf(c, ", uint(");
+        if (eexpr(c, e->args[2]) != 0) return -1;
+        gf(c, "))");
+        return 0;
+    }
     case BI_BYTE_PERM: case BI_SYNCWARP:
-        DECLINE("shuffle/byte_perm (extension section)");
+        DECLINE("byte_perm/syncwarp (extension section)");
 
     default:
         DECLINE("unsupported CUDA builtin");
@@ -1747,9 +1779,6 @@ static int hoist_expr(gctx *c, kfe_expr *e)
     if (e->kind == E_CALL) {
         if (e->is_builtin) {
             switch (e->builtin_id) {
-            case BI_SHFL: case BI_SHFL_XOR:
-            case BI_SHFL_DOWN: case BI_SHFL_UP:
-                return hoist_shuffle(c, e);
             default: return 0;
             }
         }
@@ -1855,13 +1884,15 @@ static int count_returns(kfe_stmt *s)
 }
 
 /* rewrite the trailing S_RETURN into `result = expr;` (result < 0: void
- * form, bare `return;` becomes an empty statement) */
+ * form, bare `return;` becomes an empty statement; result == -2: early-exit
+ * form, `return;` becomes `break;` out of a do { } while (false) wrapper) */
 static void ret_to_assign(kfe_stmt *s, int result)
 {
     int i;
     if (!s) return;
     if (s->kind == S_RETURN) {
         kfe_expr *a, *v;
+        if (result == -2) { s->kind = S_BREAK; s->expr = NULL; return; }
         if (result < 0) { s->kind = S_EXPR; s->expr = NULL; return; }
         a = (kfe_expr *)calloc(1, sizeof(*a));
         v = (kfe_expr *)calloc(1, sizeof(*v));
@@ -1897,6 +1928,11 @@ static int inline_device_body(gctx *c, kfe_expr *call, int result)
 
     for (i = 0; i < KFE_MAX_SYMS; i++) map[i] = -1;
     for (i = 0; i < f->nsyms && i < KFE_MAX_SYMS; i++) {
+        int j, ds = -1;
+        for (j = 0; j < c->ndev_shared; j++)
+            if (c->dev_shared[j].fn == f && c->dev_shared[j].sym == i)
+                ds = c->dev_shared[j].ksym;
+        if (ds >= 0) { map[i] = ds; continue; }
         map[i] = new_tmp_sym(c, f->syms[i].type);
         if (map[i] < 0) DECLINE("symbol table full (inlining)");
     }
@@ -1964,6 +2000,7 @@ static int inline_device(gctx *c, kfe_expr *call)
 {
     kfe_function *f = call->callee;
     int result;
+    int cu = expr_unif(c, call);
     char tn[24];
 
     if (f->ret.base == KFE_VOID) DECLINE("void device call as value");
@@ -2007,7 +2044,39 @@ static int inline_device(gctx *c, kfe_expr *call)
     call->callee = NULL;
     call->cuda_builtin = KFE_CVAR_NONE;
     call->is_global = 0;
+    c->sym_unif[result] = cu;
     return 0;
+}
+
+/* any return other than a single trailing one is an early exit */
+static int has_early_return(kfe_stmt *body)
+{
+    kfe_stmt *last;
+    if (!body) return 0;
+    if (count_returns(body) == 0) return 0;
+    last = body;
+    if (last->kind == S_BLOCK && last->nbody > 0)
+        last = last->body[last->nbody - 1];
+    if (last->kind == S_RETURN && count_returns(body) == 1) return 0;
+    return 1;
+}
+
+/* a return nested in a loop/switch cannot lower to `break;` (it would bind
+ * to the inner construct instead of the inlining wrapper) */
+static int return_in_loop(kfe_stmt *s, int inloop)
+{
+    int i;
+    if (!s) return 0;
+    if (s->kind == S_RETURN) return inloop;
+    if (s->kind == S_FOR || s->kind == S_WHILE ||
+        s->kind == S_DOWHILE || s->kind == S_SWITCH)
+        inloop = 1;
+    for (i = 0; i < s->nbody; i++)
+        if (return_in_loop(s->body[i], inloop)) return 1;
+    return return_in_loop(s->thenb, inloop) ||
+           return_in_loop(s->elseb, inloop) ||
+           return_in_loop(s->sinit, inloop) ||
+           return_in_loop(s->sbody, inloop);
 }
 
 /* every S_RETURN in a void callee must be a bare `return;` */
@@ -2026,9 +2095,25 @@ static int returns_bare(kfe_stmt *s)
  * the call node becomes a harmless constant (the statement emits `0;`). */
 static int inline_device_void(gctx *c, kfe_expr *call)
 {
-    if (!returns_bare(call->callee->body))
+    kfe_function *f = call->callee;
+    int early;
+    if (!returns_bare(f->body))
         DECLINE("void device function returns a value");
-    if (inline_device_body(c, call, -1) != 0) return -1;
+    early = has_early_return(f->body);
+    if (early && return_in_loop(f->body, 0))
+        DECLINE("early return inside loop in void device function");
+    if (early) {
+        /* do { body } while (false): each early `return;` becomes `break;` */
+        indent(c, c->cur_ind);
+        gf(c, "do {\n");
+        c->cur_ind++;
+        if (inline_device_body(c, call, -2) != 0) { c->cur_ind--; return -1; }
+        c->cur_ind--;
+        indent(c, c->cur_ind);
+        gf(c, "} while (false);\n");
+    } else {
+        if (inline_device_body(c, call, -1) != 0) return -1;
+    }
     call->kind = E_CONST_INT;
     call->li = 0; call->ld = 0.0;
     memset(&call->type, 0, sizeof call->type);
@@ -2162,6 +2247,62 @@ static int stmt_flow_flags(kfe_program *p, kfe_stmt *s, int depth, int flags)
            stmt_flow_flags(p, s->elseb, depth, flags) ||
            stmt_flow_flags(p, s->sinit, depth, flags) ||
            stmt_flow_flags(p, s->sbody, depth, flags);
+}
+
+/* thread-divergence taint: could this expression's value differ across lanes?
+ * Conservative: threadIdx, memory reads (shared/global), shuffles and
+ * unresolved calls taint; pure arithmetic on params, constants and uniform
+ * builtins (blockIdx/blockDim/gridDim) does not.  Locals are covered through
+ * their declaration initialisers and assignments in the statement walk. */
+static int expr_div_taint(kfe_program *p, kfe_expr *e, int depth)
+{
+    kfe_expr *kids[KFE_MAX_ARGS + KFE_MAX_VEC + 3];
+    int nk, i;
+    if (!e) return 0;
+    switch (e->kind) {
+    case E_VAR:
+        if (e->cuda_builtin == KFE_CVAR_THREAD_IDX) return 1;
+        if (e->cuda_builtin != KFE_CVAR_NONE) return 0;
+        if (e->is_global) return 1;
+        return 0;
+    case E_INDEX: case E_FIELD:
+        return 1;
+    case E_CALL:
+        if (e->is_builtin) {
+            if (e->builtin_id == BI_SHFL || e->builtin_id == BI_SHFL_XOR ||
+                e->builtin_id == BI_SHFL_DOWN || e->builtin_id == BI_SHFL_UP)
+                return 1;
+        } else if (e->callee && e->callee->is_device && e->callee->body &&
+                   depth < 8) {
+            if (stmt_div_taint(p, e->callee->body, depth + 1)) return 1;
+        } else {
+            return 1;
+        }
+        break;
+    default: break;
+    }
+    expr_children(e, kids, &nk);
+    for (i = 0; i < nk; i++)
+        if (expr_div_taint(p, kids[i], depth)) return 1;
+    return 0;
+}
+
+static int stmt_div_taint(kfe_program *p, kfe_stmt *s, int depth)
+{
+    int i;
+    if (!s) return 0;
+    if (expr_div_taint(p, s->init, depth) ||
+        expr_div_taint(p, s->expr, depth) ||
+        expr_div_taint(p, s->cond, depth) ||
+        expr_div_taint(p, s->scond, depth) ||
+        expr_div_taint(p, s->sinc, depth))
+        return 1;
+    for (i = 0; i < s->nbody; i++)
+        if (stmt_div_taint(p, s->body[i], depth)) return 1;
+    return stmt_div_taint(p, s->thenb, depth) ||
+           stmt_div_taint(p, s->elseb, depth) ||
+           stmt_div_taint(p, s->sinit, depth) ||
+           stmt_div_taint(p, s->sbody, depth);
 }
 
 static int stmt_has_jump(kfe_stmt *s)
@@ -2385,6 +2526,66 @@ static int pred_stmt(gctx *c, kfe_stmt *s, int ind, int *handled)
 }
 
 /* ---- shared-array pre-pass ----------------------------------------------- */
+static void collect_shared_expr(gctx *c, kfe_expr *e, int depth);
+
+/* register a callee's __shared__ arrays under fresh kernel symbols (once per
+ * (callee, symbol); sequential inlined call sites reuse the same storage) */
+static void collect_shared_fn_stmt(gctx *c, kfe_function *f, kfe_stmt *s,
+                                   int depth)
+{
+    int i, j;
+    if (!s || depth > 8) return;
+    if (s->kind == S_DECL && s->type.as == KFE_AS_LOCAL && s->is_array) {
+        int found = 0;
+        for (j = 0; j < c->ndev_shared; j++)
+            if (c->dev_shared[j].fn == f && c->dev_shared[j].sym == s->sym)
+                found = 1;
+        if (!found && c->ndev_shared < 64 && c->nshared < MAX_SHARED) {
+            int ks = new_tmp_sym(c, s->type);
+            if (ks >= 0) {
+                c->fn->syms[ks].is_array = 1;
+                c->fn->syms[ks].array_dim1 = f->syms[s->sym].array_dim1;
+                j = c->ndev_shared++;
+                c->dev_shared[j].fn = f;
+                c->dev_shared[j].sym = s->sym;
+                c->dev_shared[j].ksym = ks;
+                c->shared_sym[c->nshared] = ks;
+                c->shared_len[c->nshared] = s->array_len;
+                c->shared_type[c->nshared] = s->type;
+                c->nshared++;
+            }
+        }
+    }
+    collect_shared_expr(c, s->init, depth);
+    collect_shared_expr(c, s->expr, depth);
+    collect_shared_expr(c, s->cond, depth);
+    collect_shared_expr(c, s->scond, depth);
+    collect_shared_expr(c, s->sinc, depth);
+    for (i = 0; i < s->nbody; i++)
+        collect_shared_fn_stmt(c, f, s->body[i], depth);
+    collect_shared_fn_stmt(c, f, s->thenb, depth);
+    collect_shared_fn_stmt(c, f, s->elseb, depth);
+    collect_shared_fn_stmt(c, f, s->sinit, depth);
+    collect_shared_fn_stmt(c, f, s->sbody, depth);
+}
+
+static void collect_shared_fn(gctx *c, kfe_function *f, int depth)
+{
+    collect_shared_fn_stmt(c, f, f->body, depth);
+}
+
+static void collect_shared_expr(gctx *c, kfe_expr *e, int depth)
+{
+    kfe_expr *kids[KFE_MAX_ARGS + KFE_MAX_VEC + 3];
+    int nk, i;
+    if (!e || depth > 8) return;
+    if (e->kind == E_CALL && !e->is_builtin && e->callee &&
+        e->callee->is_device && e->callee->body)
+        collect_shared_fn(c, e->callee, depth + 1);
+    expr_children(e, kids, &nk);
+    for (i = 0; i < nk; i++) collect_shared_expr(c, kids[i], depth);
+}
+
 static void collect_shared(gctx *c, kfe_stmt *s)
 {
     int i;
@@ -2396,6 +2597,11 @@ static void collect_shared(gctx *c, kfe_stmt *s)
         c->shared_type[c->nshared] = s->type;
         c->nshared++;
     }
+    collect_shared_expr(c, s->init, 0);
+    collect_shared_expr(c, s->expr, 0);
+    collect_shared_expr(c, s->cond, 0);
+    collect_shared_expr(c, s->scond, 0);
+    collect_shared_expr(c, s->sinc, 0);
     for (i = 0; i < s->nbody; i++) collect_shared(c, s->body[i]);
     collect_shared(c, s->thenb);
     collect_shared(c, s->elseb);
@@ -2516,8 +2722,8 @@ char *kudacc_glsl_kernel(kfe_program *prog, kfe_function *kernel,
     if (!kernel->is_kernel) { decl(&c, "not a kernel"); goto fail; }
     if (classify_params(&c) != 0) goto fail;
     collect_shared(&c, kernel->body);
-    c.shfl_scratch = prog_uses_shfl(prog, kernel->body, 0);
-    c.uses_shuffle = c.shfl_scratch;
+    c.uses_shuffle = prog_uses_shfl(prog, kernel->body, 0);
+    c.shfl_scratch = 0;   /* hardware subgroup shuffle: no shared scratch */
 
     /* shared bytes */
     {
@@ -2532,6 +2738,8 @@ char *kudacc_glsl_kernel(kfe_program *prog, kfe_function *kernel,
 
     /* --- prologue --- */
     gf(&c, "#version 310 es\n");
+    gf(&c, "#extension GL_KHR_shader_subgroup_shuffle : require\n");
+    gf(&c, "#extension GL_KHR_shader_subgroup_shuffle_relative : require\n");
     gf(&c, "precision highp float;\n");
     gf(&c, "precision highp int;\n\n");
     gf(&c, "layout(local_size_x = %d, local_size_y = %d, local_size_z = %d) in;\n\n",

@@ -14,6 +14,18 @@
  *   qwen35    neox        hybrid: gated delta net (linear attention) layers
  *                         and gated full attention with partial rotary
  *                         every 4th layer; own graph (q35_forward)
+ *   qwen4exp  neox        Qwen4 MoE (q4o port): wide hyper-connection residual
+ *                         (hc streams x E), hybrid QSA full attention + gated
+ *                         delta net, MoE FFN; own graph (q4e_forward).
+ *                         hc mixers, delta net, QSA attention (lightning
+ *                         indexer block selection past the identity regime),
+ *                         output head and the MoE mixture (stage 3
+ *                         correctness path: host dequant -> F32 GEMV per
+ *                         selected expert; stage 9 perf path: IQ2_S experts
+ *                         upload quantized, iq2s_gemv dequantizes on the
+ *                         fly); PLE n-gram gather + gated
+ *                         value + dilated conv (stage 6, table loaded from
+ *                         the external ngram shard).
  *
  * Decode graph per token:
  *   emb row [*sqrt(E)] -> [rmsnorm -> q/k/v gemv [+bias] [-> QK-norm]
@@ -23,10 +35,14 @@
  *   -> lm_head gemv (output.weight or tied token_embd) -> [final softcap].
  *
  * Quantized weights stay in ggml Q4_K/Q6_K blocks on device; GEMV
- * dequantizes on the fly.  fp32 KV cache [L, ctx, n_head_kv, head_dim].
+ * dequantizes on the fly (q4e IQ2_S experts likewise via iq2s_gemv).
+ * fp32 KV cache [L, ctx, n_head_kv, head_dim].
  */
 #include <llm.h>
 #include <kuda.h>
+#ifdef LLM_HOST
+#include <kuda_sim.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -34,6 +50,8 @@
 #include <stdint.h>
 #include <inttypes.h>
 #include <time.h>
+#include <unistd.h>
+#include <pthread.h>
 
 #define CHECK(call) do { \
     CUresult _r = (call); \
@@ -83,6 +101,8 @@ static const arch_def archs[] = {
     { "phi3",    ROPE_NEOX, 0, 0, 1, 1, 0, 0, 0, 0, TOK_CHAT_PHI3,
       { "<|end|>", "<|endoftext|>", NULL } },
     { "qwen35",  ROPE_NEOX, 1, 0, 0, 0, 0, 0, 0, 0, TOK_CHAT_CHATML,
+      { "<|im_end|>", "<|endoftext|>", NULL } },
+    { "qwen4exp", ROPE_NEOX, 1, 0, 0, 0, 0, 0, 0, 0, TOK_CHAT_CHATML,
       { "<|im_end|>", "<|endoftext|>", NULL } },
 };
 
@@ -190,7 +210,113 @@ static unsigned q35_ck_seq;
 static int q35_live;             /* the live state is exact at this position; -1 no */
 static int q35_ck_div, q35_ck_end;   /* checkpoints this prefill takes; -1 none */
 
+/* Qwen4-exp ("qwen4exp", the q4o engine): the residual is hc parallel streams
+ * of n_embd (hyper-connections); a mixer collapses them for each block and a
+ * combine folds the block back into every stream.  Layers are gated delta net
+ * (ssm_conv1d.weight present) or QSA full attention, every layer's FFN is a
+ * mixture of experts.  The delta-net dims and recurrent state reuse the q35
+ * slots (q35_S/hk/hv/conv_k/rot, q35_conv/q35_ssm, q35_n_rec/n_attn): the
+ * kernels and the state layout are identical.  The dense skeleton (hc mixers
+ * + delta net + QSA attention + output head) and the MoE mixture run: the
+ * mixture has the stage-3 correctness path (router top-k, per-token expert
+ * reads dequantized to F32 rows, shared expert) and the stage-9 perf path
+ * (IQ2_S experts upload QUANTIZED and dequantize inside iq2s_gemv, no F32
+ * expansion; LLM_Q4E_IQ_GEMV_OFF=1 forces the correctness path); the QSA
+ * lightning indexer (stage 4) pools raw keys into block keys, scores them
+ * and attends over the selected cells; the PLE n-gram path (stage 6)
+ * gathers table rows, mixes a gated value into the residual and carries a
+ * dilated conv window. */
+#define Q4E_MAX_LAYERS 64
+#define Q4E_MAX_HC 16
+#define Q4E_MAX_HEADS 64     /* PLE n-gram heads */
+#define Q4E_MAX_NGRAM 8
+static int q4e_hc, q4e_lo;           /* hyper-connection streams / low rank */
+static int q4e_rec[Q4E_MAX_LAYERS];  /* gated delta net layer */
+static int q4e_slot[Q4E_MAX_LAYERS]; /* KV slot (attention) or state slot */
+static int q4e_idx_dim, q4e_idx_heads, q4e_idx_topk;
+static int q4e_kpool[Q4E_MAX_LAYERS];   /* compress_ratios, 0: no indexer */
+static int q4e_n_expert, q4e_n_used, q4e_nextn;
+static int q4e_ff_sh;                /* shared expert FF (tensor dims) */
+/* PLE (stage 6): config read, per-layer weights resident; the table
+ * per_layer_token_embd.weight is bound from the main GGUF when present,
+ * else loaded from an external "ngram-" shard (gguf_ple). */
+static int q4e_ple_dim, q4e_ple_ngram, q4e_ple_hpn, q4e_ple_conv, q4e_ple_eos;
+static int q4e_ple_nheads;
+static int q4e_ple_layer[Q4E_MAX_LAYERS];
+static uint64_t q4e_ple_mult[Q4E_MAX_NGRAM];
+static uint64_t q4e_ple_hoff[Q4E_MAX_HEADS], q4e_ple_hvocab[Q4E_MAX_HEADS];
+/* routed experts: NOT uploaded.  Per layer and per gate/up/down the 3-D
+ * tensor plus the byte size of one expert slice; expert e's bytes start at
+ * e*nbytes inside the tensor (q4o tensor_index.cpp make_range).  The MoE
+ * correctness path reads them per token through gguf_tensor_read. */
+typedef struct {
+    const gguf_tensor_info *ti;
+    uint64_t nbytes;                 /* bytes of one expert */
+} q4e_expert_range;
+static q4e_expert_range q4e_exps[Q4E_MAX_LAYERS][3];  /* gate, up, down */
+/* per-layer hc mixers, MoE router / shared expert, QSA indexer, PLE */
+static weight *w_hc_attn_norm, *w_hc_attn_down, *w_hc_attn_up,
+              *w_hc_ffn_norm, *w_hc_ffn_down, *w_hc_ffn_up,
+              *w_router, *w_shexp_gate, *w_shexp_up, *w_shexp_down,
+              *w_shexp_ginp, *w_idx_q, *w_idx_k, *w_idx_qn, *w_idx_kn,
+              *w_ple_key, *w_ple_value, *w_ple_nk, *w_ple_nq, *w_ple_nc,
+              *w_ple_conv;
+static weight w_ohc_norm, w_ohc_down, w_ohc_up;   /* output head mixer */
+/* wide-residual scratch: device planes plus the host mirrors the hc ops run
+ * on (host C twins of q4o cpu_backend hc_lo_post / hc_mix / hc_combine) */
+static CUdeviceptr q4e_res, q4e_xn, q4e_dlo, q4e_act, q4e_gate;
+static float *q4e_hres, *q4e_hxn, *q4e_hgate, *q4e_hcur, *q4e_hblk,
+             *q4e_hlo, *q4e_hact;
+/* MoE correctness-path scratch (stage 3): q4e_mw stages one expert's gate+up
+ * F32 rows (the down rows reuse its front), q4e_mo the gate/up projection
+ * outputs, q4e_mh the silu_mul vector, q4e_md one down output, q4e_ml the
+ * router logits.  Host mirrors: q4e_hraw the raw expert slice read from the
+ * GGUF, q4e_hf its dequantized F32 rows, q4e_ho/q4e_hh the projection
+ * vectors, q4e_hd the k down outputs, q4e_hmoe the mixture, q4e_hlog the
+ * router logits. */
+static CUdeviceptr q4e_mw, q4e_mo, q4e_mh, q4e_md, q4e_ml;
+static float *q4e_hf, *q4e_ho, *q4e_hh, *q4e_hd, *q4e_hmoe, *q4e_hlog;
+static uint8_t *q4e_hraw;
+/* stage-9 perf path: q4e_mq stages one expert's QUANTIZED [gate][up][down]
+ * slot for the on-the-fly dequant GEMV (iq2s_gemv); d_iq2s_grid holds the
+ * uploaded IQ2_S codebook.  Both 0 when the kernel or IQ2_S experts are
+ * absent (the host-dequant -> F32 GEMV correctness path stays the fallback,
+ * LLM_Q4E_IQ_GEMV_OFF=1 forces it). */
+static CUdeviceptr q4e_mq, d_iq2s_grid;
+/* QSA lightning indexer (stage 4, q4o attention.cpp): per-QSA-layer raw-key
+ * ring (2*kpool rows of idx_dim, slot = pos % (2*kpool)) and pooled-block
+ * cache (mean of the raw keys -> index_k_norm -> rope at the block's first
+ * position), host F32 like the hc ops.  Past the identity regime the chosen
+ * cells' K/V rows are gathered into q4e_gK/q4e_gV in selection order so the
+ * existing GQA kernel attends over the compact cell list unchanged.
+ * LLM_Q4E_IDX_OFF forces the dense identity path (A/B knob, the q4o
+ * Q4O_NEWEST_BLOCK_OFF precedent). */
+#define Q4E_RECENCY_BLOCKS 8   /* q4o attention.cpp kRecencyBlocks */
+static float *q4e_iring[Q4E_MAX_LAYERS], *q4e_ipool[Q4E_MAX_LAYERS];
+static CUdeviceptr q4e_ik, q4e_iq, q4e_gK, q4e_gV;
+static float *q4e_hik, *q4e_hiq, *q4e_hscore;
+static int *q4e_hcells;
+static int q4e_cells_max;      /* upper bound on the selected cell count */
+/* PLE n-gram state (stage 6, q4o ple.cpp / engine.cpp): the table shard
+ * (gguf_ple == gguf when the main file carries the table), the per-token
+ * history ple_hist and the ONE dilated conv window shared by every PLE
+ * layer (q4o's single PleState): [HCD][(conv_kernel-1)*ngram_size] columns,
+ * oldest first.  Host scratch mirrors PleLayer::forward: gathered rows,
+ * key/value GEMV outputs, kn/qn, gated/normed streams, conv weights/out.
+ * LLM_Q4E_PLE_OFF forces the no-PLE path (A/B knob, the IDX_OFF precedent). */
+static gguf_context *gguf_ple;
+static char llm_model_path[1024];
+static int32_t q4e_ple_hist[Q4E_MAX_NGRAM];
+static uint32_t q4e_ple_ctx[Q4E_MAX_NGRAM], q4e_ple_rowidx[Q4E_MAX_HEADS];
+static float *q4e_ple_convst;   /* [HCD][hist] conv window, all PLE layers */
+static float *q4e_ple_embf, *q4e_ple_kh, *q4e_ple_vh, *q4e_ple_kn,
+             *q4e_ple_qn, *q4e_ple_g, *q4e_ple_n, *q4e_ple_cw, *q4e_ple_co;
+static uint8_t *q4e_ple_raw;    /* one table row, read per head */
+static CUdeviceptr q4e_ple_dx, q4e_ple_kd, q4e_ple_vd;
+
 /* ---------------- config ---------------- */
+
+static int is_q4e(void);
 
 static int cfg_read(void)
 {
@@ -205,7 +331,10 @@ static int cfg_read(void)
     } while (0)
     CFG_U("block_count", n_layers, -1);
     CFG_U("embedding_length", n_embd, -1);
-    CFG_U("feed_forward_length", n_ff, -1);
+    /* qwen4exp has no feed_forward_length: n_ff comes from the 3-D
+     * ffn_gate_exps tensor dims (q4e_config) */
+    if (!is_q4e())
+        CFG_U("feed_forward_length", n_ff, -1);
     CFG_U("attention.head_count", n_head, -1);
     CFG_U("attention.head_count_kv", n_head_kv, cfg->n_head);
     CFG_U("attention.key_length", head_dim, cfg->n_embd / cfg->n_head);
@@ -256,7 +385,8 @@ static int cfg_read(void)
     }
     if (cfg->n_layers <= 0 || cfg->n_embd <= 0 || cfg->n_head_kv <= 0 ||
         cfg->n_head % cfg->n_head_kv != 0 || cfg->n_vocab <= 0 ||
-        cfg->n_embd % 256 != 0 || cfg->n_ff % 256 != 0 ||
+        cfg->n_embd % 256 != 0 ||
+        (!is_q4e() && cfg->n_ff % 256 != 0) ||
         (cfg->n_head * cfg->head_dim) % 256 != 0) {
         printf("llm: unsupported config (dims must be multiples of 256 "
                "for quantized GEMV)\n");
@@ -342,6 +472,228 @@ static int layer_count_all(void)
     return cfg->n_layers + (is_q35() ? q35_nextn : 0);
 }
 
+static int is_q4e(void)
+{
+    return strcmp(ad->arch, "qwen4exp") == 0;
+}
+
+/* read a GGUF scalar array into uint64s; 0 when the key is absent, -1 on error */
+static int q4e_arr(const char *key, uint64_t *out, int max, int *n)
+{
+    const gguf_kv *kv = gguf_kv_find(gguf, key);
+    if (!kv || kv->type != GGUF_TYPE_ARRAY)
+        return 0;
+    uint64_t cnt = kv->v.arr.count;
+    if (cnt > (uint64_t)max) {
+        printf("llm: %s: %llu entries > %d\n", key,
+               (unsigned long long)cnt, max);
+        return -1;
+    }
+    const uint8_t *p = (const uint8_t *)kv->v.arr.data;
+    for (uint64_t i = 0; i < cnt; i++) {
+        switch (kv->v.arr.elem_type) {
+        case GGUF_TYPE_UINT8:   out[i] = p[i]; break;
+        case GGUF_TYPE_INT8:    out[i] = (uint64_t)(int64_t)((const int8_t *)p)[i]; break;
+        case GGUF_TYPE_UINT16:  out[i] = ((const uint16_t *)p)[i]; break;
+        case GGUF_TYPE_INT16:   out[i] = (uint64_t)(int64_t)((const int16_t *)p)[i]; break;
+        case GGUF_TYPE_UINT32:  out[i] = ((const uint32_t *)p)[i]; break;
+        case GGUF_TYPE_INT32:   out[i] = (uint64_t)(int64_t)((const int32_t *)p)[i]; break;
+        case GGUF_TYPE_UINT64:  out[i] = ((const uint64_t *)p)[i]; break;
+        case GGUF_TYPE_INT64:   out[i] = (uint64_t)((const int64_t *)p)[i]; break;
+        case GGUF_TYPE_FLOAT32: out[i] = (uint64_t)((const float *)p)[i]; break;
+        default:
+            printf("llm: %s: bad array element type %u\n", key,
+                   kv->v.arr.elem_type);
+            return -1;
+        }
+    }
+    *n = (int)cnt;
+    return 1;
+}
+
+/* expert tensors are dequantized to F32 rows on the host (the stage-3
+ * correctness path): every type ggml_dequantize supports is allowed */
+static int q4e_expert_type(uint32_t t)
+{
+    switch (t) {
+    case GGML_TYPE_F32: case GGML_TYPE_F16: case GGML_TYPE_BF16:
+    case GGML_TYPE_Q4_0: case GGML_TYPE_Q8_0:
+    case GGML_TYPE_Q4_K: case GGML_TYPE_Q5_K: case GGML_TYPE_Q6_K:
+    case GGML_TYPE_IQ4_NL: case GGML_TYPE_IQ2_XXS: case GGML_TYPE_IQ2_XS:
+    case GGML_TYPE_IQ2_S: case GGML_TYPE_IQ3_XXS: case GGML_TYPE_IQ3_S:
+    case GGML_TYPE_IQ1_S: case GGML_TYPE_IQ1_M: case GGML_TYPE_IQ4_XS:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+/* qwen4exp config (q4o HcConfig / AttnConfig / DeltaNetConfig / PleConfig /
+ * TensorIndex from_meta).  The delta-net dims land in the shared q35 slots:
+ * the kernels, the state layout and the reset are the same. */
+static int q4e_config(void)
+{
+    if (!is_q4e())
+        return 1;
+    uint64_t v;
+    char name[96];
+#define Q4E_U(key, dst) do { \
+        if (!gguf_u64(gguf, "qwen4exp." key, &v)) { \
+            printf("llm: missing qwen4exp.%s\n", key); \
+            return 0; \
+        } \
+        dst = (int)v; \
+    } while (0)
+    Q4E_U("hyper_connection.count", q4e_hc);
+    Q4E_U("hyper_connection.low_rank", q4e_lo);
+    Q4E_U("ssm.conv_kernel", q35_conv_k);
+    Q4E_U("ssm.state_size", q35_S);
+    Q4E_U("ssm.group_count", q35_hk);
+    Q4E_U("ssm.time_step_rank", q35_hv);
+    int inner;
+    Q4E_U("ssm.inner_size", inner);
+    Q4E_U("attention.indexer.key_length", q4e_idx_dim);
+    Q4E_U("attention.indexer.head_count", q4e_idx_heads);
+    Q4E_U("attention.indexer.top_k", q4e_idx_topk);
+    Q4E_U("expert_count", q4e_n_expert);
+    Q4E_U("expert_used_count", q4e_n_used);
+    q4e_nextn = gguf_u64(gguf, "qwen4exp.nextn_predict_layers", &v) ?
+                (int)v : 0;
+    q35_rot = gguf_u64(gguf, "qwen4exp.rope.dimension_count", &v) ?
+              (int)v : cfg->head_dim;
+    /* the MTP (nextn) blocks follow the trunk; stage 1 does not run them */
+    cfg->n_layers -= q4e_nextn;
+    int L = cfg->n_layers;
+    if (L <= 0 || L > Q4E_MAX_LAYERS || q4e_nextn < 0 ||
+        q4e_hc < 2 || q4e_hc > Q4E_MAX_HC || q4e_lo <= 0 ||
+        (q4e_hc * cfg->n_embd) % 256 != 0 ||
+        q35_conv_k < 2 || q35_conv_k > 8 || q35_S <= 0 || q35_hk <= 0 ||
+        q35_hv % q35_hk != 0 || inner != q35_hv * q35_S ||
+        inner % 256 != 0 || q35_rot <= 0 || q35_rot > cfg->head_dim ||
+        q35_rot % 2 != 0 || q4e_idx_dim <= 0 || q4e_idx_heads <= 0 ||
+        q4e_idx_topk <= 0 || q4e_n_expert <= 0 || q4e_n_used <= 0 ||
+        q4e_n_used > 16 || q4e_n_used > q4e_n_expert) {
+        printf("llm: unsupported qwen4exp config\n");
+        return 0;
+    }
+    if (q4e_nextn > 0)
+        printf("llm: qwen4exp nextn blocks present but not run (stage 1)\n");
+    /* per-layer kpool (attention.compress_ratios); 0: no indexer */
+    int ncr = 0;
+    uint64_t cr[Q4E_MAX_LAYERS];
+    if (q4e_arr("qwen4exp.attention.compress_ratios", cr, Q4E_MAX_LAYERS,
+                &ncr) != 1) {
+        printf("llm: missing/bad qwen4exp.attention.compress_ratios\n");
+        return 0;
+    }
+    if (ncr < L) {
+        printf("llm: compress_ratios has %d < %d entries\n", ncr, L);
+        return 0;
+    }
+    /* layer kind: ssm_conv1d.weight present -> delta net, else QSA attention
+     * (q4o engine.cpp layer detection) */
+    q35_n_attn = q35_n_rec = 0;
+    for (int l = 0; l < L; l++) {
+        snprintf(name, sizeof(name), "blk.%d.ssm_conv1d.weight", l);
+        q4e_rec[l] = gguf_tensor_find(gguf, name) != NULL;
+        q4e_slot[l] = q4e_rec[l] ? q35_n_rec++ : q35_n_attn++;
+        q4e_kpool[l] = (int)cr[l];
+        if (!q4e_rec[l] && q4e_kpool[l] < 2) {
+            printf("llm: blk.%d QSA layer needs compress_ratios >= 2\n", l);
+            return 0;
+        }
+    }
+    q35_nextn = 0;   /* no MTP catch-up on qwen4exp (stage 1) */
+    q35_mtp = 0;
+    /* n_ff from the routed expert tensor dims, not metadata: gate/up are
+     * [E, FF, n_expert], down [FF, E, n_expert].  The correctness path
+     * dequantizes to F32 rows before the GEMV, so FF need not be %256;
+     * quantized rows must still be whole blocks (dims[0] % block_size). */
+    cfg->n_ff = 0;
+    memset(q4e_exps, 0, sizeof(q4e_exps));
+    for (int l = 0; l < L; l++) {
+        static const char *const suf[3] = {
+            "ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"
+        };
+        for (int g = 0; g < 3; g++) {
+            snprintf(name, sizeof(name), "blk.%d.%s", l, suf[g]);
+            const gguf_tensor_info *ti = gguf_tensor_find(gguf, name);
+            if (!ti || ti->n_dims != 3 ||
+                (int)ti->dims[2] != q4e_n_expert) {
+                printf("llm: missing/malformed %s\n", name);
+                return 0;
+            }
+            int K = g == 2 ? cfg->n_ff : cfg->n_embd;
+            int N = g == 2 ? cfg->n_embd : cfg->n_ff;
+            if (g == 0 && cfg->n_ff == 0) {
+                cfg->n_ff = (int)ti->dims[1];
+                K = cfg->n_embd;
+                N = cfg->n_ff;
+            }
+            if (cfg->n_ff <= 0 || (int)ti->dims[0] != K ||
+                (int)ti->dims[1] != N) {
+                printf("llm: bad expert dims %s\n", name);
+                return 0;
+            }
+            uint64_t nb = gguf_tensor_nbytes(ti);
+            if (nb % (uint64_t)q4e_n_expert != 0) {
+                printf("llm: expert tensor %s not divisible by E\n", name);
+                return 0;
+            }
+            uint32_t bs = ggml_block_size(ti->type);
+            if (!q4e_expert_type(ti->type) || bs == 0 ||
+                ti->dims[0] % bs != 0) {
+                printf("llm: unsupported expert type/rows %s (%s)\n", name,
+                       ggml_type_name(ti->type));
+                return 0;
+            }
+            q4e_exps[l][g].ti = ti;
+            q4e_exps[l][g].nbytes = nb / (uint64_t)q4e_n_expert;
+        }
+    }
+    if (cfg->n_ff <= 0) {
+        printf("llm: qwen4exp has no routed experts\n");
+        return 0;
+    }
+    /* PLE (optional as a group; the gather itself is stage 6) */
+    q4e_ple_ngram = 0;
+    memset(q4e_ple_layer, 0, sizeof(q4e_ple_layer));
+    if (gguf_u64(gguf, "qwen4exp.ple.ngram_size", &v)) {
+        q4e_ple_ngram = (int)v;
+        Q4E_U("embedding_length_per_layer_input", q4e_ple_dim);
+        Q4E_U("ple.heads_per_ngram", q4e_ple_hpn);
+        Q4E_U("ple.conv_kernel", q4e_ple_conv);
+        Q4E_U("ple.eos_token_id", q4e_ple_eos);
+        q4e_ple_nheads = (q4e_ple_ngram - 1) * q4e_ple_hpn;
+        int nm = 0, no = 0, nv2 = 0, nl = 0;
+        uint64_t pl[Q4E_MAX_LAYERS];
+        if (q4e_ple_ngram < 2 || q4e_ple_ngram > Q4E_MAX_NGRAM ||
+            q4e_ple_hpn <= 0 || q4e_ple_conv < 2 || q4e_ple_dim <= 0 ||
+            q4e_ple_nheads > Q4E_MAX_HEADS ||
+            q4e_ple_dim * q4e_ple_nheads != cfg->n_embd ||
+            q4e_arr("qwen4exp.ple.layer_multipliers", q4e_ple_mult,
+                    Q4E_MAX_NGRAM, &nm) != 1 || nm != q4e_ple_ngram ||
+            q4e_arr("qwen4exp.ple.head_offsets", q4e_ple_hoff,
+                    Q4E_MAX_HEADS, &no) != 1 || no != q4e_ple_nheads ||
+            q4e_arr("qwen4exp.ple.head_vocab_sizes", q4e_ple_hvocab,
+                    Q4E_MAX_HEADS, &nv2) != 1 || nv2 != q4e_ple_nheads ||
+            q4e_arr("qwen4exp.ple.layers", pl, Q4E_MAX_LAYERS, &nl) != 1 ||
+            nl == 0) {
+            printf("llm: bad qwen4exp PLE config\n");
+            return 0;
+        }
+        for (int i = 0; i < nl; i++) {
+            if (pl[i] >= (uint64_t)L) {
+                printf("llm: ple.layers entry out of range\n");
+                return 0;
+            }
+            q4e_ple_layer[pl[i]] = 1;
+        }
+    }
+#undef Q4E_U
+    return 1;
+}
+
 /* tensors converted to F32 rows at upload: no GEMV kernel reads them as is */
 static int f32_on_device(uint32_t type)
 {
@@ -420,6 +772,7 @@ static size_t row_bytes(const weight *w, int K)
 
 static int weights_bind4(void);
 static int weights_bind35(void);
+static int weights_bind4e(void);
 static int q35_mtp_bind(void);
 
 static int weights_bind(void)
@@ -428,6 +781,8 @@ static int weights_bind(void)
         return weights_bind4();
     if (is_q35())
         return weights_bind35();
+    if (is_q4e())
+        return weights_bind4e();
     char name[64];
     if (!weight_bind(&w_emb, "token_embd.weight", 0) ||
         !weight_bind(&w_out_norm, "output_norm.weight", 0))
@@ -694,6 +1049,295 @@ static int q35_mtp_bind(void)
     return 1;
 }
 
+/* shape check of a bound tensor (dims in ggml ne order) */
+static int q4e_shape(const weight *w, int nd, uint64_t d0, uint64_t d1)
+{
+    if (!w->ti || w->ti->n_dims != (uint32_t)nd || w->ti->dims[0] != d0 ||
+        (nd > 1 && w->ti->dims[1] != d1)) {
+        printf("llm: bad shape %s\n", w->ti ? w->ti->name : "?");
+        return 0;
+    }
+    return 1;
+}
+
+/* the external PLE table shard (stage 6): real models keep
+ * per_layer_token_embd.weight in a separate GGUF (the q2 model's second
+ * shard is ngram-Qwen4-35B-A3B-ngram-Q8_0.gguf).  LLM_PLE_SHARD names it
+ * explicitly; otherwise the "ngram-" sibling of the main GGUF is tried.
+ * The rows are read per token through gguf_tensor_read, like the routed
+ * experts: the table is NOT uploaded. */
+static int q4e_ple_shard_open(void)
+{
+    char cand[1280];
+    const char *slash = strrchr(llm_model_path, '/');
+    if (slash)
+        snprintf(cand, sizeof(cand), "%.*s/ngram-%s",
+                 (int)(slash - llm_model_path), llm_model_path, slash + 1);
+    else
+        snprintf(cand, sizeof(cand), "ngram-%s", llm_model_path);
+    const char *paths[2] = { getenv("LLM_PLE_SHARD"), cand };
+    for (int i = 0; i < 2; i++) {
+        if (!paths[i] || !paths[i][0])
+            continue;
+        gguf_context *g = gguf_open(paths[i]);
+        if (!g)
+            continue;
+        const gguf_tensor_info *ti =
+            gguf_tensor_find(g, "per_layer_token_embd.weight");
+        uint32_t bs = ti ? ggml_block_size(ti->type) : 0;
+        uint64_t need = 0;
+        for (int h = 0; h < q4e_ple_nheads; h++)
+            if (q4e_ple_hoff[h] + q4e_ple_hvocab[h] > need)
+                need = q4e_ple_hoff[h] + q4e_ple_hvocab[h];
+        if (!ti || ti->n_dims != 2 ||
+            ti->dims[0] != (uint64_t)q4e_ple_dim ||
+            !q4e_expert_type(ti->type) || bs == 0 ||
+            (uint64_t)q4e_ple_dim % bs != 0 || ti->dims[1] < need) {
+            printf("llm: bad PLE shard %s (need %llu rows x %d)\n",
+                   paths[i], (unsigned long long)need, q4e_ple_dim);
+            gguf_close(g);
+            return 0;
+        }
+        gguf_ple = g;
+        w_ple_emb.ti = ti;
+        w_ple_emb.host = NULL;
+        w_ple_emb.row0 = 0;
+        w_ple_emb.ptr = 0;
+        printf("llm: qwen4exp PLE table %llu rows x %d (%s) from %s\n",
+               (unsigned long long)ti->dims[1], q4e_ple_dim,
+               ggml_type_name(ti->type), paths[i]);
+        return 1;
+    }
+    printf("llm: qwen4exp PLE table missing: set LLM_PLE_SHARD or place "
+           "ngram-<model>.gguf beside the model\n");
+    return 0;
+}
+
+static void q4e_ple_shard_close(void)
+{
+    if (gguf_ple && gguf_ple != gguf)
+        gguf_close(gguf_ple);
+    gguf_ple = NULL;
+}
+
+/* qwen4exp resident weights.  The 3-D routed expert tensors are recorded in
+ * q4e_exps (q4e_config) but NOT bound for upload: the MoE correctness path
+ * reads each selected expert's byte range from the GGUF per token (the
+ * expert pool is a later stage).  The PLE table (per_layer_token_embd.weight)
+ * sits in a separate shard in real models: bound when the main GGUF carries
+ * it, else loaded from the external ngram shard (q4e_ple_shard_open).  The
+ * fused delta-net
+ * projections (attn_qkv_gate = [qkv; z], ssm_beta_alpha = [beta; alpha]) and
+ * the gated attn_q use shared tensor_info + row0 shadow slices, like phi3. */
+static int weights_bind4e(void)
+{
+    char name[96];
+    int E_ = cfg->n_embd, hc = q4e_hc, lo = q4e_lo, HCD = hc * E_;
+    int C = (2 * q35_hk + q35_hv) * q35_S, VD = q35_hv * q35_S;
+    int QD = cfg->n_head * cfg->head_dim, KD = cfg->n_head_kv * cfg->head_dim;
+    if (!weight_bind(&w_emb, "token_embd.weight", 0) ||
+        !weight_bind(&w_output, "output.weight", 0) ||
+        !weight_bind(&w_ohc_norm, "output_hc_norm.weight", 0) ||
+        !weight_bind(&w_ohc_down, "output_hc_down.weight", 0) ||
+        !weight_bind(&w_ohc_up, "output_hc_up.weight", 0))
+        return 0;
+    if (!q4e_shape(&w_ohc_norm, 1, HCD, 0) ||
+        !q4e_shape(&w_ohc_down, 2, HCD, lo) ||
+        !q4e_shape(&w_ohc_up, 2, lo, HCD) ||
+        w_ohc_norm.ti->type != GGML_TYPE_F32) {
+        printf("llm: bad output_hc mixer\n");
+        return 0;
+    }
+    if (weight_bind(&w_ple_emb, "per_layer_token_embd.weight", 1) &&
+        w_ple_emb.ti) {
+        /* row width must be the PLE head dim; the row count is the sum of
+         * the per-head vocab sizes (external shard in real models) */
+        if (q4e_ple_ngram && (w_ple_emb.ti->n_dims != 2 ||
+            w_ple_emb.ti->dims[0] != (uint64_t)q4e_ple_dim)) {
+            printf("llm: bad shape per_layer_token_embd.weight\n");
+            return 0;
+        }
+        gguf_ple = gguf;
+    } else if (q4e_ple_ngram) {
+        if (!q4e_ple_shard_open())
+            return 0;
+    }
+    int L = cfg->n_layers;
+#define ALLOC(arr) arr = calloc((size_t)L, sizeof(weight))
+    ALLOC(w_attn_norm); ALLOC(w_q); ALLOC(w_k); ALLOC(w_v); ALLOC(w_o);
+    ALLOC(w_qkv); ALLOC(w_qb); ALLOC(w_kb); ALLOC(w_vb);
+    ALLOC(w_q_norm); ALLOC(w_k_norm);
+    ALLOC(w_ffn_norm); ALLOC(w_gate); ALLOC(w_up); ALLOC(w_down);
+    ALLOC(w_gate_up); ALLOC(w_attn_post_norm); ALLOC(w_ffn_post_norm);
+    ALLOC(w_inp_gate); ALLOC(w_proj); ALLOC(w_ple_post_norm); ALLOC(w_layer_scale);
+    ALLOC(w_ssm_qkv); ALLOC(w_ssm_z); ALLOC(w_ssm_conv); ALLOC(w_ssm_dt);
+    ALLOC(w_ssm_a); ALLOC(w_ssm_alpha); ALLOC(w_ssm_beta); ALLOC(w_ssm_norm);
+    ALLOC(w_ssm_out); ALLOC(w_qg);
+    ALLOC(w_hc_attn_norm); ALLOC(w_hc_attn_down); ALLOC(w_hc_attn_up);
+    ALLOC(w_hc_ffn_norm); ALLOC(w_hc_ffn_down); ALLOC(w_hc_ffn_up);
+    ALLOC(w_router); ALLOC(w_shexp_gate); ALLOC(w_shexp_up); ALLOC(w_shexp_down);
+    ALLOC(w_shexp_ginp); ALLOC(w_idx_q); ALLOC(w_idx_k); ALLOC(w_idx_qn);
+    ALLOC(w_idx_kn); ALLOC(w_ple_key); ALLOC(w_ple_value); ALLOC(w_ple_nk);
+    ALLOC(w_ple_nq); ALLOC(w_ple_nc); ALLOC(w_ple_conv);
+#undef ALLOC
+    if (!w_attn_norm || !w_q || !w_k || !w_v || !w_o || !w_qkv ||
+        !w_qb || !w_kb || !w_vb || !w_q_norm || !w_k_norm ||
+        !w_ffn_norm || !w_gate || !w_up || !w_down || !w_gate_up ||
+        !w_attn_post_norm || !w_ffn_post_norm || !w_inp_gate || !w_proj ||
+        !w_ple_post_norm || !w_layer_scale || !w_ssm_qkv || !w_ssm_z ||
+        !w_ssm_conv || !w_ssm_dt || !w_ssm_a || !w_ssm_alpha ||
+        !w_ssm_beta || !w_ssm_norm || !w_ssm_out || !w_qg ||
+        !w_hc_attn_norm || !w_hc_attn_down || !w_hc_attn_up ||
+        !w_hc_ffn_norm || !w_hc_ffn_down || !w_hc_ffn_up ||
+        !w_router || !w_shexp_gate || !w_shexp_up || !w_shexp_down ||
+        !w_shexp_ginp || !w_idx_q || !w_idx_k || !w_idx_qn || !w_idx_kn ||
+        !w_ple_key || !w_ple_value || !w_ple_nk || !w_ple_nq || !w_ple_nc ||
+        !w_ple_conv)
+        return 0;
+    q4e_ff_sh = 0;
+    for (int l = 0; l < L; l++) {
+#define BIND(arr, suf, opt) do { \
+        snprintf(name, sizeof(name), "blk.%d.%s", l, suf); \
+        if (!weight_bind(&arr[l], name, opt)) return 0; \
+    } while (0)
+#define SHAPE(arr, nd, d0, d1) do { \
+        if (!q4e_shape(&arr[l], nd, d0, d1)) return 0; \
+    } while (0)
+        /* hyper-connection mixers: norm per stream, down_inject carries the
+         * hc scatter weights in its last hc rows */
+        BIND(w_hc_attn_norm, "hc_attn_norm.weight", 0);
+        BIND(w_hc_attn_down, "hc_attn_down_inject.weight", 0);
+        BIND(w_hc_attn_up, "hc_attn_up.weight", 0);
+        BIND(w_hc_ffn_norm, "hc_ffn_norm.weight", 0);
+        BIND(w_hc_ffn_down, "hc_ffn_down_inject.weight", 0);
+        BIND(w_hc_ffn_up, "hc_ffn_up.weight", 0);
+        SHAPE(w_hc_attn_norm, 1, HCD, 0);
+        SHAPE(w_hc_attn_down, 2, HCD, lo + hc);
+        SHAPE(w_hc_attn_up, 2, lo, HCD);
+        SHAPE(w_hc_ffn_norm, 1, HCD, 0);
+        SHAPE(w_hc_ffn_down, 2, HCD, lo + hc);
+        SHAPE(w_hc_ffn_up, 2, lo, HCD);
+        if (w_hc_attn_norm[l].ti->type != GGML_TYPE_F32 ||
+            w_hc_ffn_norm[l].ti->type != GGML_TYPE_F32) {
+            printf("llm: blk.%d hc norms must be F32\n", l);
+            return 0;
+        }
+        if (q4e_rec[l]) {
+            BIND(w_ssm_qkv, "attn_qkv_gate.weight", 0);
+            SHAPE(w_ssm_qkv, 2, E_, C + VD);
+            w_ssm_z[l].ti = w_ssm_qkv[l].ti;
+            w_ssm_z[l].row0 = C;
+            BIND(w_ssm_beta, "ssm_beta_alpha.weight", 0);
+            SHAPE(w_ssm_beta, 2, E_, 2 * q35_hv);
+            w_ssm_alpha[l].ti = w_ssm_beta[l].ti;
+            w_ssm_alpha[l].row0 = q35_hv;
+            BIND(w_ssm_conv, "ssm_conv1d.weight", 0);
+            BIND(w_ssm_dt, "ssm_dt.bias", 0);
+            BIND(w_ssm_a, "ssm_a", 0);
+            BIND(w_ssm_norm, "ssm_norm.weight", 0);
+            BIND(w_ssm_out, "ssm_out.weight", 0);
+            SHAPE(w_ssm_conv, 2, q35_conv_k, C);
+            SHAPE(w_ssm_dt, 1, q35_hv, 0);
+            SHAPE(w_ssm_a, 1, q35_hv, 0);
+            SHAPE(w_ssm_norm, 1, q35_S, 0);
+            SHAPE(w_ssm_out, 2, VD, E_);
+            /* read as raw F32 by the conv and the delta rule */
+            if (w_ssm_conv[l].ti->type != GGML_TYPE_F32 ||
+                w_ssm_dt[l].ti->type != GGML_TYPE_F32 ||
+                w_ssm_a[l].ti->type != GGML_TYPE_F32 ||
+                w_ssm_norm[l].ti->type != GGML_TYPE_F32) {
+                printf("llm: blk.%d ssm conv/dt/a/norm must be F32\n", l);
+                return 0;
+            }
+        } else {
+            /* QSA: attn_q holds [q_h; gate_h] per head, regrouped at upload
+             * exactly like qwen35; the indexer projections are resident but
+             * their selection compute is a later stage */
+            BIND(w_q, "attn_q.weight", 0);
+            BIND(w_k, "attn_k.weight", 0);
+            BIND(w_v, "attn_v.weight", 0);
+            BIND(w_o, "attn_output.weight", 0);
+            BIND(w_q_norm, "attn_q_norm.weight", 0);
+            BIND(w_k_norm, "attn_k_norm.weight", 0);
+            SHAPE(w_q, 2, E_, 2 * QD);
+            SHAPE(w_k, 2, E_, KD);
+            SHAPE(w_v, 2, E_, KD);
+            SHAPE(w_o, 2, QD, E_);
+            SHAPE(w_q_norm, 1, cfg->head_dim, 0);
+            SHAPE(w_k_norm, 1, cfg->head_dim, 0);
+            BIND(w_idx_q, "indexer.q_proj.weight", 0);
+            BIND(w_idx_k, "indexer.k_proj.weight", 0);
+            BIND(w_idx_qn, "indexer.q_norm.weight", 0);
+            BIND(w_idx_kn, "indexer.k_norm.weight", 0);
+            SHAPE(w_idx_q, 2, E_, q4e_idx_dim * q4e_idx_heads);
+            SHAPE(w_idx_k, 2, E_, q4e_idx_dim);
+            SHAPE(w_idx_qn, 1, q4e_idx_dim, 0);
+            SHAPE(w_idx_kn, 1, q4e_idx_dim, 0);
+            /* the indexer norms are read as raw F32 by the host pooling /
+             * scoring path (q4e_idx_attend) */
+            if (w_idx_qn[l].ti->type != GGML_TYPE_F32 ||
+                w_idx_kn[l].ti->type != GGML_TYPE_F32) {
+                printf("llm: blk.%d indexer q/k norms must be F32\n", l);
+                return 0;
+            }
+        }
+        /* MoE: router (F32) and shared expert resident; routed experts are
+         * recorded in q4e_exps, read per token by the correctness path */
+        BIND(w_router, "ffn_gate_inp.weight", 0);
+        SHAPE(w_router, 2, E_, q4e_n_expert);
+        if (w_router[l].ti->type != GGML_TYPE_F32) {
+            printf("llm: blk.%d ffn_gate_inp must be F32\n", l);
+            return 0;
+        }
+        BIND(w_shexp_gate, "ffn_gate_shexp.weight", 0);
+        BIND(w_shexp_up, "ffn_up_shexp.weight", 0);
+        BIND(w_shexp_down, "ffn_down_shexp.weight", 0);
+        BIND(w_shexp_ginp, "ffn_gate_inp_shexp.weight", 0);
+        if (q4e_ff_sh == 0)
+            q4e_ff_sh = (int)w_shexp_gate[l].ti->dims[1];
+        SHAPE(w_shexp_gate, 2, E_, q4e_ff_sh);
+        SHAPE(w_shexp_up, 2, E_, q4e_ff_sh);
+        SHAPE(w_shexp_down, 2, q4e_ff_sh, E_);
+        SHAPE(w_shexp_ginp, 2, E_, 1);
+        /* PLE per-layer weights: key/value GEMV resident, the norms read as
+         * raw F32 by the host gate/conv path (q4o PleLayer) */
+        if (q4e_ple_layer[l]) {
+            BIND(w_ple_key, "ple_key.weight", 0);
+            BIND(w_ple_value, "ple_value.weight", 0);
+            BIND(w_ple_nk, "ple_norm_key.weight", 0);
+            BIND(w_ple_nq, "ple_norm_query.weight", 0);
+            BIND(w_ple_nc, "ple_norm_conv.weight", 0);
+            BIND(w_ple_conv, "ple_conv1d.weight", 0);
+            SHAPE(w_ple_key, 2, E_, HCD);
+            SHAPE(w_ple_value, 2, E_, E_);
+            SHAPE(w_ple_nk, 1, HCD, 0);
+            SHAPE(w_ple_nq, 1, HCD, 0);
+            SHAPE(w_ple_nc, 1, HCD, 0);
+            SHAPE(w_ple_conv, 2, q4e_ple_conv, HCD);
+            if (w_ple_nk[l].ti->type != GGML_TYPE_F32 ||
+                w_ple_nq[l].ti->type != GGML_TYPE_F32 ||
+                w_ple_nc[l].ti->type != GGML_TYPE_F32) {
+                printf("llm: blk.%d PLE norms must be F32\n", l);
+                return 0;
+            }
+        }
+#undef SHAPE
+#undef BIND
+    }
+    /* routed expert bytes recorded but not uploaded: expert e's gate/up/down
+     * slice sits at q4e_exps[l][g].ti->offset + e * nbytes in the data section
+     * (q4o tensor_index.cpp make_range); the MoE path gathers through it */
+    uint64_t exb = 0;
+    for (int l = 0; l < L; l++)
+        for (int g = 0; g < 3; g++)
+            exb += q4e_exps[l][g].nbytes * (uint64_t)q4e_n_expert;
+    printf("llm: qwen4exp %d layers (%d QSA / %d delta), hc %d lo %d, "
+           "%d experts top-%d, %.1f MiB routed experts read per token\n",
+           L, q35_n_attn, q35_n_rec, q4e_hc, q4e_lo,
+           q4e_n_expert, q4e_n_used, (double)exb / (1024.0 * 1024.0));
+    return 1;
+}
+
 /* the weights of layer l, for the per-tensor upload walk; NULL arrays and
  * the qwen35 ones on other architectures are skipped */
 static int layer_weights(int l, weight **arr)
@@ -708,20 +1352,31 @@ static int layer_weights(int l, weight **arr)
     PUSH(w_layer_scale); PUSH(w_ssm_qkv); PUSH(w_ssm_z); PUSH(w_ssm_conv);
     PUSH(w_ssm_dt); PUSH(w_ssm_a); PUSH(w_ssm_alpha); PUSH(w_ssm_beta);
     PUSH(w_ssm_norm); PUSH(w_ssm_out);
+    PUSH(w_hc_attn_norm); PUSH(w_hc_attn_down); PUSH(w_hc_attn_up);
+    PUSH(w_hc_ffn_norm); PUSH(w_hc_ffn_down); PUSH(w_hc_ffn_up);
+    PUSH(w_router); PUSH(w_shexp_gate); PUSH(w_shexp_up); PUSH(w_shexp_down);
+    PUSH(w_shexp_ginp); PUSH(w_idx_q); PUSH(w_idx_k); PUSH(w_idx_qn);
+    PUSH(w_idx_kn); PUSH(w_ple_key); PUSH(w_ple_value); PUSH(w_ple_nk);
+    PUSH(w_ple_nq); PUSH(w_ple_nc); PUSH(w_ple_conv);
 #undef PUSH
     return n;
 }
 
-/* attn_q of a qwen35 full attention layer holds [q_h; gate_h] per head;
- * upload regroups the rows as [q_0..q_{H-1}; gate_0..gate_{H-1}] so q and the
- * gate are two contiguous row ranges (w_q and its w_qg alias) */
+/* attn_q of a qwen35 / qwen4exp full attention layer holds [q_h; gate_h] per
+ * head; upload regroups the rows as [q_0..q_{H-1}; gate_0..gate_{H-1}] so q
+ * and the gate are two contiguous row ranges (w_q and its w_qg alias) */
 static int q35_is_qgate(const gguf_tensor_info *ti)
 {
-    if (!is_q35())
-        return 0;
-    for (int l = 0; l < layer_count_all(); l++)
-        if (!q35_rec[l] && w_q[l].ti == ti)
-            return 1;
+    if (is_q35()) {
+        for (int l = 0; l < layer_count_all(); l++)
+            if (!q35_rec[l] && w_q[l].ti == ti)
+                return 1;
+    }
+    if (is_q4e()) {
+        for (int l = 0; l < cfg->n_layers; l++)
+            if (!q4e_rec[l] && w_q[l].ti == ti)
+                return 1;
+    }
     return 0;
 }
 
@@ -849,17 +1504,22 @@ static int weights_upload(void)
     int n_up = 0;
     for (uint64_t i = 0; i < gguf->n_tensors; i++) {
         const gguf_tensor_info *ti = &gguf->tensors[i];
+        /* the qwen4exp PLE table is read per token through gguf_tensor_read
+         * (the n-gram gather), never resident: skip the upload */
+        if (is_q4e() && q4e_ple_ngram && ti == w_ple_emb.ti)
+            continue;
         /* upload only bound primary tensors */
         weight *primaries[] = { &w_emb, &w_out_norm, &w_output, &w_rope_freqs,
                                 &w_ple_emb, &w_ple_proj, &w_ple_norm,
                                 &w_eh_proj, &w_enorm, &w_hnorm, &w_shnorm,
-                                &w_mtp_head, &w_draft_head };
+                                &w_mtp_head, &w_draft_head,
+                                &w_ohc_norm, &w_ohc_down, &w_ohc_up };
         int bound = 0;
         for (size_t k = 0; k < sizeof(primaries) / sizeof(primaries[0]); k++)
             if (primaries[k]->ti == ti)
                 bound = 1;
         for (int l = 0; l < layer_count_all() && !bound; l++) {
-            weight *arr[40];
+            weight *arr[64];
             int na = layer_weights(l, arr);
             for (int k = 0; k < na; k++)
                 if (arr[k]->ti == ti &&
@@ -1015,7 +1675,7 @@ static int weights_upload(void)
             if (primaries[k]->ti == ti)
                 primaries[k]->ptr = p;
         for (int l = 0; l < layer_count_all(); l++) {
-            weight *arr[40];
+            weight *arr[64];
             int na = layer_weights(l, arr);
             for (int k = 0; k < na; k++)
                 if (arr[k]->ti == ti)
@@ -1029,6 +1689,20 @@ static int weights_upload(void)
         if (is_q35() && !q35_rec[l] && w_q[l].ti) {
             w_qg[l] = w_q[l];
             w_qg[l].ptr = w_q[l].ptr + weight_row_offset(&w_q[l], QD, E_);
+        }
+        if (is_q4e()) {
+            if (q4e_rec[l]) {
+                /* attn_qkv_gate = [qkv; z], ssm_beta_alpha = [beta; alpha] */
+                int C = (2 * q35_hk + q35_hv) * q35_S;
+                w_ssm_z[l].ptr = w_ssm_qkv[l].ptr +
+                                 weight_row_offset(&w_ssm_qkv[l], C, E_);
+                w_ssm_alpha[l].ptr = w_ssm_beta[l].ptr +
+                                     weight_row_offset(&w_ssm_beta[l],
+                                                       q35_hv, E_);
+            } else if (w_q[l].ti) {
+                w_qg[l] = w_q[l];
+                w_qg[l].ptr = w_q[l].ptr + weight_row_offset(&w_q[l], QD, E_);
+            }
         }
         if (ad->fused_qkv) {
             w_q[l].ptr = w_qkv[l].ptr;
@@ -1075,6 +1749,8 @@ static CUfunction f_add_rms, f_silu_mul, f_rope_qk, f_q4k_gemv3, f_q6k_gemv3,
                   f_qkv_an_2560, f_qkv46_an_2560, f_ffn_an_2560,
                   f_gelu_mul, f_rms_add, f_rms_add_scale, f_q4k_r8s1,
                   f_gqa4_rows, f_rms_add_scale_norm, f_gelu_mul_rows;
+/* i-quant expert GEMV (q4e MoE stage 9); NULL with a cubin that lacks it */
+static CUfunction f_iq2s_gemv;
 /* greedy decode on device: argmax over dlogits, 4-byte read-back */
 static int gpu_greedy, greedy_tok;
 /* 256 measured best for the multi-x prefill path (78 ms vs 80 at 128 and
@@ -1083,7 +1759,7 @@ static int gpu_greedy, greedy_tok;
 static int gemv_warp_cap = 256;
 static CUdeviceptr dK, dV;   /* [L, ctx_max, n_head_kv, hd] each */
 static CUdeviceptr dx, dxn, dq, dqkv, dao, dao2, dx2, dxn2,
-                   dgate, dup, dgu, dhid, dff, dxa, dxb, dlogits, d_greedy,
+                   dgate, d_up, dgu, dhid, dff, dxa, dxb, dlogits, d_greedy,
                    d_greedy2;
 static CUdeviceptr d_ff_ones, d_escale, d_rope_cs;
 /* batch scratch (verification only) */
@@ -1109,11 +1785,11 @@ static CUdeviceptr upload_const(float val, int n)
 }
 
 /* --prof: wall time per kernel class (each launch is waited for) */
-enum { P_RMS, P_ELT, P_ROPE, P_GQA, P_F32, P_Q4K, P_Q6K, P_HEAD, P_EMB,
+enum { P_RMS, P_ELT, P_ROPE, P_GQA, P_F32, P_Q4K, P_Q6K, P_IQ, P_HEAD, P_EMB,
        P_D2H, P_ARG, P_SMP, P_N };
 static const char *const prof_name[P_N] = { "rmsnorm", "add/mul/silu", "rope",
-    "attention", "gemv f32", "gemv q4k", "gemv q6k", "lm_head", "emb row",
-    "logits d2h", "argmax", "emit" };
+    "attention", "gemv f32", "gemv q4k", "gemv q6k", "gemv iq2s", "lm_head",
+    "emb row", "logits d2h", "argmax", "emit" };
 static int prof_on, prof_cat;
 static double prof_ms[P_N], prof_bytes[P_N];
 static long prof_cnt[P_N];
@@ -1462,7 +2138,7 @@ static void w_gemv(const weight *w, CUdeviceptr x, CUdeviceptr y, int N, int K)
     if (f32_on_device(w->ti->type)) {
         CUdeviceptr nb = 0;
         void *p[6] = { &wp, &x, &nb, &y, &N, &K };
-        launch1d(f_gemv, N * 32, 256, p);
+        launch1d(f_gemv, N * 32, 64, p);
     } else {
         /* Keep large vocabulary launches within the Q4_K kernel's tested row range. */
         int chunk = w->ti->type == GGML_TYPE_Q4_K && N > 65536 ? 65536 : N;
@@ -1706,6 +2382,7 @@ static void post_final_softcap(float *logits)
  * last one), the output projection and the read-back are skipped */
 static void step4(int tok, int pos, float *logits);
 static void step35(int tok, int pos, float *logits);
+static void step4e(int tok, int pos, float *logits);
 
 static void dbg_nan(const char *tag, CUdeviceptr p, int n) {
     if (!getenv("LLM_DBG")) return;
@@ -1731,6 +2408,10 @@ static void step(int tok, int pos, float *logits)
     }
     if (is_q35()) {
         step35(tok, pos, logits);
+        return;
+    }
+    if (is_q4e()) {
+        step4e(tok, pos, logits);
         return;
     }
     int E_ = cfg->n_embd, FF = cfg->n_ff;
@@ -1833,11 +2514,11 @@ static void step(int tok, int pos, float *logits)
                 k_silu_mul(dgu, dgu + (size_t)FF * 4, dhid, FF);
             } else {
                 const weight *wg[2] = { &w_gate[l], &w_up[l] };
-                CUdeviceptr yg[2] = { dgate, dup };
+                CUdeviceptr yg[2] = { dgate, d_up };
                 int ng[2] = { FF, FF };
                 w_gemv_n(wg, yg, ng, 2, dxn2, E_, -1);
                 if (l == 0) dbg_nan("gate", dgate, FF);
-                k_silu_mul(dgate, dup, dhid, FF);
+                k_silu_mul(dgate, d_up, dhid, FF);
             }
             if (l == 0) dbg_nan("silu_mul", dhid, FF);
         }
@@ -2681,6 +3362,1803 @@ static void forward_batch35(const int *toks, int T, float *logits)
     q35_forward(toks + T - 1, 1, T - 1, NULL, logits, 0);
 }
 
+/* ---------------- qwen4exp (q4o) wide-residual graph ----------------
+ * The residual is hc streams of E on the device (q4e_res); each half-layer
+ * runs a hyper-connection mixer (grouped rmsnorm -> down_inject GEMV ->
+ * silu(lo/hc) with the inject tail scaled by 1/hc -> up GEMV ->
+ * cur = sum_c xn_c * sigmoid(gate_c) / hc), the block, then the combine
+ * res_c += block * 2 * sigmoid(inj_c).  The elementwise hc ops are host C
+ * twins of q4o cpu_backend.cpp (hc_lo_post / hc_mix / hc_combine); the
+ * projections and the block run on the existing kernels.  The FFN block is
+ * the MoE mixture (q4e_moe, stage-3 correctness path below).  The QSA
+ * attention runs the lightning indexer (q4e_idx_attend, stage 4): dense
+ * over every cached position in the identity regime (n_pool <= top_k/kpool,
+ * bit-identical to stage 1), over the selected cells past it.
+ * The PLE n-gram path (q4e_ple_forward, stage 6) runs over the residual
+ * before the hc_attn mix on the ple.layers. */
+
+static float q4e_sigmoid(float v)
+{
+    return 1.0f / (1.0f + expf(-v));
+}
+
+/* lo[0..n_lo) -> act = silu(lo*scale); the n_tail inject weights scale in
+ * place (cpu_backend hc_lo_post) */
+static void q4e_hc_lo_post(float *lo, float *act, int n_lo, int n_tail,
+                           float scale)
+{
+    for (int j = 0; j < n_lo; j++) {
+        float v = lo[j] * scale;
+        act[j] = v / (1.0f + expf(-v));
+    }
+    for (int j = 0; j < n_tail; j++)
+        lo[n_lo + j] *= scale;
+}
+
+/* out[i] = scale * sum_c xn[c*E+i] * sigmoid(gate[c*E+i]) (hc_mix) */
+static void q4e_hc_mix(const float *xn, const float *gate, float *out,
+                       int hc, int E_, float scale)
+{
+    for (int i = 0; i < E_; i++) {
+        float acc = 0.0f;
+        for (int c = 0; c < hc; c++) {
+            size_t o = (size_t)c * E_ + i;
+            acc += xn[o] * q4e_sigmoid(gate[o]);
+        }
+        out[i] = acc * scale;
+    }
+}
+
+/* res[c*E+i] += block[i] * 2 * sigmoid(inject[c]) (hc_combine) */
+static void q4e_hc_combine(float *res, const float *block, const float *inject,
+                           int hc, int E_)
+{
+    for (int c = 0; c < hc; c++) {
+        float w = 2.0f * q4e_sigmoid(inject[c]);
+        float *r = res + (size_t)c * E_;
+        for (int i = 0; i < E_; i++)
+            r[i] += block[i] * w;
+    }
+}
+
+/* one mixer over q4e_res: writes the mixed stream to bx and, when the mixer
+ * has an inject tail, the hc scatter weights to inj (host floats) */
+static void q4e_mix(weight *wn, weight *wd, weight *wu, int has_inj,
+                    float *inj)
+{
+    int E_ = cfg->n_embd, hc = q4e_hc, lo = q4e_lo;
+    int nrows = lo + (has_inj ? hc : 0);
+    float inv_hc = 1.0f / (float)hc;
+    /* grouped rmsnorm: one gamma row per stream */
+    for (int c = 0; c < hc; c++)
+        k_rms(q4e_res + (size_t)c * E_ * 4,
+              wn->ptr + (size_t)c * E_ * 4,
+              q4e_xn + (size_t)c * E_ * 4, 1, E_);
+    w_gemv(wd, q4e_xn, q4e_dlo, nrows, hc * E_);
+    CHECK(kuMemcpyDtoH(q4e_hlo, q4e_dlo, (size_t)nrows * 4));
+    q4e_hc_lo_post(q4e_hlo, q4e_hact, lo, has_inj ? hc : 0, inv_hc);
+    if (inj)
+        memcpy(inj, q4e_hlo + lo, (size_t)hc * 4);
+    CHECK(kuMemcpyHtoD(q4e_act, q4e_hact, (size_t)lo * 4));
+    w_gemv(wu, q4e_act, q4e_gate, hc * E_, lo);
+    CHECK(kuMemcpyDtoH(q4e_hxn, q4e_xn, (size_t)hc * E_ * 4));
+    CHECK(kuMemcpyDtoH(q4e_hgate, q4e_gate, (size_t)hc * E_ * 4));
+    q4e_hc_mix(q4e_hxn, q4e_hgate, q4e_hcur, hc, E_, inv_hc);
+    CHECK(kuMemcpyHtoD(bx, q4e_hcur, (size_t)E_ * 4));
+}
+
+/* fold the block output in bx2 back into every residual stream */
+static void q4e_combine(const float *inj)
+{
+    int E_ = cfg->n_embd, hc = q4e_hc;
+    CHECK(kuMemcpyDtoH(q4e_hblk, bx2, (size_t)E_ * 4));
+    CHECK(kuMemcpyDtoH(q4e_hres, q4e_res, (size_t)hc * E_ * 4));
+    q4e_hc_combine(q4e_hres, q4e_hblk, inj, hc, E_);
+    CHECK(kuMemcpyHtoD(q4e_res, q4e_hres, (size_t)hc * E_ * 4));
+}
+
+/* ---- MoE mixture (stage-3 correctness path, q4o moe.cpp) ----
+ * Router F32 GEMV -> route_topk (softmax -> top-k -> renorm), then per
+ * selected expert: read its gate/up/down byte ranges from the GGUF through
+ * the recorded q4e_exps ranges, dequantize to F32 rows on the host, upload
+ * and run the plain F32 GEMV (gate+up share one staging buffer and one
+ * launch, like forward_stage).  silu_mul / weighted_sum / gated_add are
+ * host C twins of cpu_backend.cpp with the same FP operation order.  Slow
+ * by design (~3*E*FF F32 traffic per expert per token): this defines the
+ * target for the perf kernels (stage 9) and the expert pool (stage 7). */
+
+#define Q4E_MAX_USED 16
+/* smallest positive F16, the clamp llama.cpp applies to the weight sum */
+#define Q4E_WSUM_FLOOR 6.103515625e-5f
+
+typedef struct {
+    int n;
+    int ids[Q4E_MAX_USED];
+    float weights[Q4E_MAX_USED];
+} q4e_sel;
+
+/* softmax over the expert logits -> top-k (strict >, so the lowest index
+ * wins ties) -> renorm with the weight-sum floor (q4o moe.cpp route_topk;
+ * probs are float, their sum double, exactly as the source) */
+static void q4e_route_topk(const float *logits, int n_expert, int k,
+                           q4e_sel *sel)
+{
+    float *probs = malloc((size_t)n_expert * 4);
+    uint8_t *taken = calloc((size_t)n_expert, 1);
+    if (!probs || !taken) {
+        printf("llm: oom route_topk\n");
+        exit(1);
+    }
+    float max = logits[0];
+    for (int i = 1; i < n_expert; i++)
+        if (logits[i] > max)
+            max = logits[i];
+    double sum = 0.0;
+    for (int i = 0; i < n_expert; i++) {
+        probs[i] = expf(logits[i] - max);
+        sum += probs[i];
+    }
+    float inv = 1.0f / (float)sum;
+    for (int i = 0; i < n_expert; i++)
+        probs[i] *= inv;
+    sel->n = k;
+    for (int j = 0; j < k; j++) {
+        int best = n_expert;
+        for (int i = 0; i < n_expert; i++) {
+            if (taken[i])
+                continue;
+            if (best == n_expert || probs[i] > probs[best])
+                best = i;
+        }
+        taken[best] = 1;
+        sel->ids[j] = best;
+        sel->weights[j] = probs[best];
+    }
+    float wsum = 0.0f;
+    for (int j = 0; j < k; j++)
+        wsum += sel->weights[j];
+    if (wsum < Q4E_WSUM_FLOOR)
+        wsum = Q4E_WSUM_FLOOR;
+    for (int j = 0; j < k; j++)
+        sel->weights[j] /= wsum;
+    free(probs);
+    free(taken);
+}
+
+/* selftest hook: the router selection without a loaded model */
+void llm_q4e_route_topk(const float *logits, int n_expert, int k,
+                        int *ids, float *weights)
+{
+    q4e_sel sel;
+    if (k < 1 || k > Q4E_MAX_USED || n_expert < k) {
+        printf("llm: bad route_topk args (n_expert %d k %d)\n", n_expert, k);
+        return;
+    }
+    q4e_route_topk(logits, n_expert, k, &sel);
+    for (int j = 0; j < k; j++) {
+        ids[j] = sel.ids[j];
+        weights[j] = sel.weights[j];
+    }
+}
+
+/* one expert's gate/up/down slice -> F32 rows (nelem elements).  When cached
+ * is non-NULL it points at the quantized bytes already staged by the expert
+ * pool (or the prefetch scratch), so the GGUF read is skipped; otherwise the
+ * bytes live in the GGUF at ti->offset + e*nbytes (the q4e_exps ranges) and
+ * are read into q4e_hraw.  F32 rows copy straight, every other type goes
+ * through ggml_dequantize (i-quants included).  The dequant is identical
+ * either way, so a pool hit and a cold read yield bit-identical rows.
+ * Returns 0 on a read/dequant error. */
+static int q4e_expert_part(const q4e_expert_range *r, int e,
+                           const uint8_t *cached, float *dst, uint64_t nelem)
+{
+    const uint8_t *src = cached;
+    if (!src) {
+        if (gguf_tensor_read(gguf, r->ti, (uint64_t)e * r->nbytes,
+                             q4e_hraw, r->nbytes)) {
+            printf("llm: expert read failed %s e%d\n", r->ti->name, e);
+            return 0;
+        }
+        src = q4e_hraw;
+    }
+    if (r->ti->type == GGML_TYPE_F32) {
+        memcpy(dst, src, (size_t)nelem * 4);
+        return 1;
+    }
+    if (ggml_dequantize(r->ti->type, src, dst, nelem)) {
+        printf("llm: expert dequant failed %s (%s)\n", r->ti->name,
+               ggml_type_name(r->ti->type));
+        return 0;
+    }
+    return 1;
+}
+
+/* plain F32 GEMV over a staging buffer (no bound weight): y[N] = W[N,K]*x */
+static void q4e_f32_gemv(CUdeviceptr w, CUdeviceptr x, CUdeviceptr y,
+                         int N, int K)
+{
+    CUdeviceptr nb = 0;
+    void *p[6] = { &w, &x, &nb, &y, &N, &K };
+    prof_cat = P_F32;
+    launch1d(f_gemv, N * 32, 64, p);
+}
+
+/* ---- stage-9 i-quant expert GEMV (quantized upload, on-the-fly dequant) ----
+ * The F32 correctness path expands every selected expert to F32 rows on the
+ * host and uploads them (~12x the quantized bytes).  When the iq2s_gemv
+ * kernel is present and the layer's experts are IQ2_S, the QUANTIZED slot
+ * goes up instead and the kernel dequantizes per super-block inside the dot
+ * product (q4k_gemv precedent).  The sim twin is bit-identical to the F32
+ * path; LLM_Q4E_IQ_GEMV_OFF=1 forces the F32 path (A/B knob, IDX_OFF
+ * precedent). */
+static int q4e_iq_layer(int l)
+{
+    return q4e_exps[l][0].ti &&
+           q4e_exps[l][0].ti->type == GGML_TYPE_IQ2_S &&
+           q4e_exps[l][1].ti->type == GGML_TYPE_IQ2_S &&
+           q4e_exps[l][2].ti->type == GGML_TYPE_IQ2_S;
+}
+
+int llm_q4e_iq_gemv_enabled(void)
+{
+    if (!f_iq2s_gemv || !q4e_mq || !is_q4e() ||
+        getenv("LLM_Q4E_IQ_GEMV_OFF"))
+        return 0;
+    for (int l = 0; l < cfg->n_layers; l++)
+        if (q4e_iq_layer(l))
+            return 1;
+    return 0;
+}
+
+/* y[N] = W[N,K] * x[K], W quantized IQ2_S rows on the device */
+static void q4e_iq_gemv(CUdeviceptr w, CUdeviceptr x, CUdeviceptr y,
+                        int N, int K)
+{
+    int warps = N;                     /* one warp per row, grid-stride */
+    if (warps > gemv_warp_cap)
+        warps = gemv_warp_cap;
+    void *p[6] = { &w, &x, &y, &N, &K, &d_iq2s_grid };
+    prof_cat = P_IQ;
+    if (prof_on)
+        prof_bytes[P_IQ] += (double)N * (K / 256) * 82;
+    launch1d(f_iq2s_gemv, warps * 32, 256, p);
+}
+
+/* ---- expert hot-cache pool + threaded prefetch (q4o expert_pool.cpp /
+ * prefetch.cpp / engine.cpp gather_begin/gather_end) ----
+ * Routed experts are NOT uploaded; the correctness path reads each selected
+ * expert's gate/up/down from the GGUF per token.  The pool keeps hot experts
+ * resident in host RAM (quantized bytes, dequant still happens at compute) so
+ * the real multi-GiB expert set is feasible.  One fixed-slot LRU arena per
+ * layer (every expert of a layer is the same size, so slots never fragment).
+ * A pthread prefetch queue reads cold experts off the GGUF asynchronously;
+ * each worker owns its own FILE* so concurrent reads never share the main
+ * gguf->fp.  The pool LRU is touched by the MAIN thread only: workers fill
+ * slot bytes, the main thread commits.
+ *
+ * TRANSPARENCY INVARIANT (q4o expert_pool.hpp): the pool is a cache and MUST
+ * be invisible to the computed result.  Experts are staged resident-first so
+ * the device can start while cold ones load, but the MoE weighted sum always
+ * accumulates in canonical ROUTING order through reduce_order[] (routing
+ * position -> staged slot), exactly like q4o Gather.reduce_order.  Pool ON
+ * and pool OFF therefore produce BIT-IDENTICAL logits. */
+#define Q4E_POOL_ALIGN 4096
+#define Q4E_GHOST_MAX 4096
+#define Q4E_PF_MAX_BG 256
+#define Q4E_PF_MAX_THREADS 8
+
+typedef struct {
+    int expert;          /* -1: free slot */
+    int ready;           /* bytes committed (evictable only when ready) */
+    int pins;
+    int speculative;     /* pre-warm nobody asked for yet */
+    int used;            /* a speculative entry that was actually acquired */
+    float hot;
+    uint64_t hot_tick;
+} q4e_pool_entry;
+
+typedef struct {
+    uint8_t *arena;
+    uint64_t slot_bytes;
+    int n_slots, reserve, n_used;
+    q4e_pool_entry *ent;
+    float *spec;         /* last router distribution, n_expert */
+    uint64_t hits, misses;
+} q4e_pool_layer;
+
+static q4e_pool_layer q4e_pool[Q4E_MAX_LAYERS];
+static int q4e_pool_on;
+static double q4e_pool_evict_margin = 8.0;
+static int q4e_pool_prewarm = 2;
+static double q4e_pool_reserve_frac = 0.10;
+static double q4e_pool_hot_weight = 1.0, q4e_pool_spec_weight = 4.0;
+static double q4e_pool_half_life = 32.0, q4e_pool_decay = 1.0;
+static double q4e_pool_min_prob = 0.01;
+static uint64_t q4e_pool_tick;
+static uint8_t *q4e_pool_scratch;      /* rejected experts gather here */
+static uint64_t q4e_pool_scratch_slot;
+static struct { uint32_t key; float hot; uint64_t tick; int valid; }
+    q4e_ghost[Q4E_GHOST_MAX];
+static int q4e_ghost_next;
+static struct {
+    uint64_t hits, misses, inserts, evictions, rejected;
+    uint64_t prewarm_inserts, prewarm_hits, prewarm_wasted;
+} q4e_pstats;
+
+static uint32_t q4e_pool_key(int l, int e)
+{
+    return ((uint32_t)l << 16) | (uint32_t)e;
+}
+
+static void q4e_ghost_add(uint32_t key, float hot, uint64_t tick)
+{
+    for (int i = 0; i < Q4E_GHOST_MAX; i++)
+        if (q4e_ghost[i].valid && q4e_ghost[i].key == key)
+            q4e_ghost[i].valid = 0;
+    q4e_ghost[q4e_ghost_next].key = key;
+    q4e_ghost[q4e_ghost_next].hot = hot;
+    q4e_ghost[q4e_ghost_next].tick = tick;
+    q4e_ghost[q4e_ghost_next].valid = 1;
+    q4e_ghost_next = (q4e_ghost_next + 1) % Q4E_GHOST_MAX;
+}
+
+static int q4e_ghost_get(uint32_t key, float *hot, uint64_t *tick)
+{
+    for (int i = 0; i < Q4E_GHOST_MAX; i++)
+        if (q4e_ghost[i].valid && q4e_ghost[i].key == key) {
+            *hot = q4e_ghost[i].hot;
+            *tick = q4e_ghost[i].tick;
+            return 1;
+        }
+    return 0;
+}
+
+static float q4e_hot_of(float hot, uint64_t at_tick)
+{
+    if (hot <= 0.0f)
+        return 0.0f;
+    double d = pow(q4e_pool_decay, (double)(q4e_pool_tick - at_tick));
+    return (float)((double)hot * d);
+}
+
+static float q4e_score_entry(const q4e_pool_entry *e, int l, int expert)
+{
+    float spec = q4e_pool[l].spec ? q4e_pool[l].spec[expert] : 0.0f;
+    return (float)q4e_pool_hot_weight * q4e_hot_of(e->hot, e->hot_tick) +
+           (float)q4e_pool_spec_weight * spec;
+}
+
+static float q4e_newcomer_score(int l, int expert)
+{
+    float spec = q4e_pool[l].spec ? q4e_pool[l].spec[expert] : 0.0f;
+    float hot = 0.0f;
+    uint64_t tick = 0;
+    if (q4e_ghost_get(q4e_pool_key(l, expert), &hot, &tick))
+        hot = q4e_hot_of(hot, tick);
+    return (float)q4e_pool_hot_weight * hot +
+           (float)q4e_pool_spec_weight * spec;
+}
+
+static int q4e_pool_find(int l, int expert)
+{
+    q4e_pool_layer *L = &q4e_pool[l];
+    for (int s = 0; s < L->n_slots; s++)
+        if (L->ent[s].expert == expert)
+            return s;
+    return -1;
+}
+
+static int q4e_pool_free_slot(int l)
+{
+    q4e_pool_layer *L = &q4e_pool[l];
+    for (int s = 0; s < L->n_slots; s++)
+        if (L->ent[s].expert < 0)
+            return s;
+    return -1;
+}
+
+/* evict_for: take a free slot (leaving `floor` free for pre-warm), else swap
+ * out the coldest evictable entry, but only when the newcomer's score beats
+ * it by evict_margin.  Returns the slot index or -1 (refused). */
+static int q4e_evict_for(int l, float wanted, int floor)
+{
+    q4e_pool_layer *L = &q4e_pool[l];
+    for (;;) {
+        int n_free = L->n_slots - L->n_used;
+        if (n_free >= 1 && n_free - 1 >= floor) {
+            int s = q4e_pool_free_slot(l);
+            if (s >= 0)
+                return s;
+        }
+        int victim = -1;
+        float coldest = 0.0f;
+        for (int s = 0; s < L->n_slots; s++) {
+            q4e_pool_entry *e = &L->ent[s];
+            if (e->expert < 0 || e->pins != 0 || !e->ready)
+                continue;
+            float sc = q4e_score_entry(e, l, e->expert);
+            if (victim < 0 || sc < coldest) {
+                victim = s;
+                coldest = sc;
+            }
+        }
+        if (victim < 0)
+            return -1;
+        if ((double)wanted < q4e_pool_evict_margin * (double)coldest)
+            return -1;
+        q4e_pool_entry *v = &L->ent[victim];
+        q4e_ghost_add(q4e_pool_key(l, v->expert), v->hot, v->hot_tick);
+        if (v->speculative && !v->used)
+            q4e_pstats.prewarm_wasted++;
+        v->expert = -1; v->ready = 0; v->pins = 0;
+        v->speculative = 0; v->used = 0; v->hot = 0.0f;
+        L->n_used--;
+        q4e_pstats.evictions++;
+    }
+}
+
+static void *q4e_pool_insert(int l, int expert, int allow_evict)
+{
+    q4e_pool_layer *L = &q4e_pool[l];
+    if (!L->arena)
+        return NULL;
+    int s = q4e_pool_find(l, expert);
+    if (s >= 0)
+        return L->ent[s].ready ? NULL : L->arena + (uint64_t)s * L->slot_bytes;
+    if (L->n_slots == 0)
+        return NULL;
+    int floor = allow_evict ? L->reserve : 0;
+    int idx = -1;
+    int n_free = L->n_slots - L->n_used;
+    if (n_free >= 1 && n_free - 1 >= floor)
+        idx = q4e_pool_free_slot(l);
+    if (idx < 0 && allow_evict)
+        idx = q4e_evict_for(l, q4e_newcomer_score(l, expert), L->reserve);
+    if (idx < 0) {
+        if (allow_evict)
+            q4e_pstats.rejected++;
+        return NULL;
+    }
+    q4e_pool_entry *e = &L->ent[idx];
+    e->expert = expert; e->ready = 0; e->pins = 0;
+    e->speculative = !allow_evict; e->used = 0;
+    e->hot = 0.0f; e->hot_tick = q4e_pool_tick;
+    float gh; uint64_t gt;
+    if (q4e_ghost_get(q4e_pool_key(l, expert), &gh, &gt)) {
+        e->hot = gh; e->hot_tick = gt;
+    }
+    L->n_used++;
+    q4e_pstats.inserts++;
+    if (!allow_evict)
+        q4e_pstats.prewarm_inserts++;
+    return L->arena + (uint64_t)idx * L->slot_bytes;
+}
+
+static const void *q4e_pool_acquire(int l, int expert)
+{
+    q4e_pool_layer *L = &q4e_pool[l];
+    int s = q4e_pool_find(l, expert);
+    if (s < 0 || !L->ent[s].ready) {
+        q4e_pstats.misses++; L->misses++;
+        return NULL;
+    }
+    q4e_pool_entry *e = &L->ent[s];
+    e->pins++;
+    q4e_pstats.hits++; L->hits++;
+    if (e->speculative && !e->used) {
+        e->used = 1;
+        q4e_pstats.prewarm_hits++;
+    }
+    return L->arena + (uint64_t)s * L->slot_bytes;
+}
+
+/* pin a just-committed slot without re-counting a hit (gather_end) */
+static const void *q4e_pool_pin(int l, int expert)
+{
+    q4e_pool_layer *L = &q4e_pool[l];
+    int s = q4e_pool_find(l, expert);
+    if (s < 0 || !L->ent[s].ready)
+        return NULL;
+    L->ent[s].pins++;
+    return L->arena + (uint64_t)s * L->slot_bytes;
+}
+
+static void q4e_pool_release(int l, int expert)
+{
+    int s = q4e_pool_find(l, expert);
+    if (s >= 0 && q4e_pool[l].ent[s].pins > 0)
+        q4e_pool[l].ent[s].pins--;
+}
+
+static void q4e_pool_commit(int l, int expert)
+{
+    int s = q4e_pool_find(l, expert);
+    if (s >= 0)
+        q4e_pool[l].ent[s].ready = 1;
+}
+
+static void q4e_pool_discard(int l, int expert)
+{
+    q4e_pool_layer *L = &q4e_pool[l];
+    int s = q4e_pool_find(l, expert);
+    if (s >= 0 && !L->ent[s].ready) {
+        L->ent[s].expert = -1;
+        L->n_used--;
+    }
+}
+
+static int q4e_pool_contains(int l, int expert)
+{
+    return q4e_pool_find(l, expert) >= 0;
+}
+
+static void q4e_pool_observe(int l, const int *ids, const float *w, int n)
+{
+    q4e_pool_layer *L = &q4e_pool[l];
+    for (int i = 0; i < n; i++) {
+        int s = q4e_pool_find(l, ids[i]);
+        if (s < 0)
+            continue;
+        q4e_pool_entry *e = &L->ent[s];
+        e->hot = q4e_hot_of(e->hot, e->hot_tick) + (float)n * w[i];
+        e->hot_tick = q4e_pool_tick;
+    }
+}
+
+/* runner-ups worth pre-warming, best first (q4o speculate) */
+static int q4e_pool_speculate(int l, const float *probs, int ne,
+                              const int *chosen, int nchosen, int *out)
+{
+    q4e_pool_layer *L = &q4e_pool[l];
+    if (L->spec)
+        for (int i = 0; i < ne; i++)
+            L->spec[i] = probs[i];
+    if (!L->arena || q4e_pool_prewarm == 0)
+        return 0;
+    float *cp = malloc((size_t)ne * sizeof(float));
+    int *ci = malloc((size_t)ne * sizeof(int));
+    if (!cp || !ci) {
+        free(cp); free(ci);
+        return 0;
+    }
+    int n = 0;
+    for (int i = 0; i < ne; i++) {
+        if (probs[i] < q4e_pool_min_prob)
+            continue;
+        if (q4e_pool_contains(l, i))
+            continue;
+        int taken = 0;
+        for (int j = 0; j < nchosen; j++)
+            if (chosen[j] == i)
+                taken = 1;
+        if (taken)
+            continue;
+        cp[n] = probs[i]; ci[n] = i; n++;
+    }
+    /* insertion sort: probability desc, tie -> lower index */
+    for (int i = 1; i < n; i++) {
+        float p = cp[i]; int id = ci[i], j = i - 1;
+        while (j >= 0 && (cp[j] < p || (cp[j] == p && ci[j] > id))) {
+            cp[j + 1] = cp[j]; ci[j + 1] = ci[j]; j--;
+        }
+        cp[j + 1] = p; ci[j + 1] = id;
+    }
+    if (n > q4e_pool_prewarm)
+        n = q4e_pool_prewarm;
+    for (int i = 0; i < n; i++)
+        out[i] = ci[i];
+    free(cp); free(ci);
+    return n;
+}
+
+/* ---- threaded prefetch (q4o prefetch.cpp) ---- */
+typedef struct q4e_pf_bg {
+    int layer, expert, done, ok, active;
+} q4e_pf_bg;
+
+typedef struct q4e_pf_job {
+    uint64_t off[3], nb[3];
+    uint8_t *dst[3];
+    int nparts, background;
+    q4e_pf_bg *bg;
+    struct q4e_pf_job *next;
+} q4e_pf_job;
+
+static q4e_pf_bg q4e_pf_bgrec[Q4E_PF_MAX_BG];
+static pthread_mutex_t q4e_pf_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t q4e_pf_work = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t q4e_pf_idle = PTHREAD_COND_INITIALIZER;
+static q4e_pf_job *q4e_pf_fg_head, *q4e_pf_fg_tail;
+static q4e_pf_job *q4e_pf_bg_head, *q4e_pf_bg_tail;
+static int q4e_pf_inflight, q4e_pf_bg_inflight;
+static int q4e_pf_stop, q4e_pf_error, q4e_pf_running, q4e_pf_nthreads;
+static pthread_t q4e_pf_threads[Q4E_PF_MAX_THREADS];
+
+static void *q4e_pf_worker(void *arg)
+{
+    (void)arg;
+    /* own FILE*: worker reads never touch the main gguf->fp, so concurrent
+     * workers and main-thread PLE/ref reads are race-free */
+    FILE *fp = fopen(llm_model_path, "rb");
+    for (;;) {
+        pthread_mutex_lock(&q4e_pf_mu);
+        while (!q4e_pf_stop && !q4e_pf_fg_head && !q4e_pf_bg_head)
+            pthread_cond_wait(&q4e_pf_work, &q4e_pf_mu);
+        if (!q4e_pf_fg_head && !q4e_pf_bg_head) {
+            pthread_mutex_unlock(&q4e_pf_mu);
+            break;
+        }
+        q4e_pf_job *job;
+        if (q4e_pf_fg_head) {
+            job = q4e_pf_fg_head;
+            q4e_pf_fg_head = job->next;
+            if (!q4e_pf_fg_head) q4e_pf_fg_tail = NULL;
+        } else {
+            job = q4e_pf_bg_head;
+            q4e_pf_bg_head = job->next;
+            if (!q4e_pf_bg_head) q4e_pf_bg_tail = NULL;
+        }
+        int background = job->background;
+        pthread_mutex_unlock(&q4e_pf_mu);
+
+        int ok = fp != NULL;
+        for (int p = 0; ok && p < job->nparts; p++) {
+            if (fseeko(fp, (off_t)job->off[p], SEEK_SET) ||
+                fread(job->dst[p], 1, (size_t)job->nb[p], fp) !=
+                    (size_t)job->nb[p])
+                ok = 0;
+        }
+        pthread_mutex_lock(&q4e_pf_mu);
+        if (job->bg) {
+            job->bg->ok = ok;
+            job->bg->done = 1;
+        } else if (!ok) {
+            q4e_pf_error = 1;
+        }
+        if (background) q4e_pf_bg_inflight--; else q4e_pf_inflight--;
+        if (q4e_pf_inflight == 0 && q4e_pf_bg_inflight == 0)
+            pthread_cond_broadcast(&q4e_pf_idle);
+        pthread_mutex_unlock(&q4e_pf_mu);
+        free(job);
+    }
+    if (fp)
+        fclose(fp);
+    return NULL;
+}
+
+static void q4e_pf_push(q4e_pf_job *job, int background)
+{
+    pthread_mutex_lock(&q4e_pf_mu);
+    job->next = NULL;
+    if (background) {
+        if (q4e_pf_bg_tail) q4e_pf_bg_tail->next = job;
+        else q4e_pf_bg_head = job;
+        q4e_pf_bg_tail = job;
+        q4e_pf_bg_inflight++;
+    } else {
+        if (q4e_pf_fg_tail) q4e_pf_fg_tail->next = job;
+        else q4e_pf_fg_head = job;
+        q4e_pf_fg_tail = job;
+        q4e_pf_inflight++;
+    }
+    pthread_cond_signal(&q4e_pf_work);
+    pthread_mutex_unlock(&q4e_pf_mu);
+}
+
+static q4e_pf_job *q4e_pf_job_expert(int l, int e, uint8_t *dst, q4e_pf_bg *bg)
+{
+    q4e_pf_job *job = calloc(1, sizeof(*job));
+    if (!job)
+        return NULL;
+    uint64_t doff = 0;
+    for (int g = 0; g < 3; g++) {
+        const q4e_expert_range *r = &q4e_exps[l][g];
+        job->off[g] = gguf->data_offset + r->ti->offset + (uint64_t)e * r->nbytes;
+        job->nb[g] = r->nbytes;
+        job->dst[g] = dst + doff;
+        doff += r->nbytes;
+    }
+    job->nparts = 3;
+    job->background = bg != NULL;
+    job->bg = bg;
+    return job;
+}
+
+static void q4e_pf_submit(int l, int e, uint8_t *dst)
+{
+    q4e_pf_job *job = q4e_pf_job_expert(l, e, dst, NULL);
+    if (!job) {
+        pthread_mutex_lock(&q4e_pf_mu);
+        q4e_pf_error = 1;
+        pthread_mutex_unlock(&q4e_pf_mu);
+        return;
+    }
+    q4e_pf_push(job, 0);
+}
+
+static int q4e_pf_submit_bg(int l, int e, uint8_t *dst)
+{
+    q4e_pf_bg *rec = NULL;
+    pthread_mutex_lock(&q4e_pf_mu);
+    for (int i = 0; i < Q4E_PF_MAX_BG; i++)
+        if (!q4e_pf_bgrec[i].active) { rec = &q4e_pf_bgrec[i]; break; }
+    if (rec) {
+        rec->layer = l; rec->expert = e;
+        rec->done = 0; rec->ok = 0; rec->active = 1;
+    }
+    pthread_mutex_unlock(&q4e_pf_mu);
+    if (!rec)
+        return 0;
+    q4e_pf_job *job = q4e_pf_job_expert(l, e, dst, rec);
+    if (!job) {
+        pthread_mutex_lock(&q4e_pf_mu);
+        rec->active = 0;
+        pthread_mutex_unlock(&q4e_pf_mu);
+        return 0;
+    }
+    q4e_pf_push(job, 1);
+    return 1;
+}
+
+static int q4e_pf_wait_idle(void)
+{
+    pthread_mutex_lock(&q4e_pf_mu);
+    while (q4e_pf_inflight > 0)
+        pthread_cond_wait(&q4e_pf_idle, &q4e_pf_mu);
+    int err = q4e_pf_error;
+    q4e_pf_error = 0;
+    pthread_mutex_unlock(&q4e_pf_mu);
+    return err;
+}
+
+static void q4e_pf_wait_all(void)
+{
+    pthread_mutex_lock(&q4e_pf_mu);
+    while (q4e_pf_inflight > 0 || q4e_pf_bg_inflight > 0)
+        pthread_cond_wait(&q4e_pf_idle, &q4e_pf_mu);
+    q4e_pf_error = 0;
+    pthread_mutex_unlock(&q4e_pf_mu);
+}
+
+/* main thread commits/discards finished pre-warms (workers only fill bytes) */
+static void q4e_pf_reap(void)
+{
+    int layer[Q4E_PF_MAX_BG], expert[Q4E_PF_MAX_BG], ok[Q4E_PF_MAX_BG];
+    int n = 0;
+    pthread_mutex_lock(&q4e_pf_mu);
+    for (int i = 0; i < Q4E_PF_MAX_BG; i++) {
+        q4e_pf_bg *r = &q4e_pf_bgrec[i];
+        if (r->active && r->done) {
+            layer[n] = r->layer; expert[n] = r->expert; ok[n] = r->ok;
+            r->active = 0;
+            n++;
+        }
+    }
+    pthread_mutex_unlock(&q4e_pf_mu);
+    for (int i = 0; i < n; i++) {
+        if (ok[i]) q4e_pool_commit(layer[i], expert[i]);
+        else q4e_pool_discard(layer[i], expert[i]);
+    }
+}
+
+static void q4e_pf_destroy(void)
+{
+    if (q4e_pf_running) {
+        q4e_pf_wait_all();
+        pthread_mutex_lock(&q4e_pf_mu);
+        q4e_pf_stop = 1;
+        pthread_cond_broadcast(&q4e_pf_work);
+        pthread_mutex_unlock(&q4e_pf_mu);
+        for (int i = 0; i < q4e_pf_nthreads; i++)
+            pthread_join(q4e_pf_threads[i], NULL);
+        q4e_pf_running = 0;
+    }
+    q4e_pf_fg_head = q4e_pf_fg_tail = NULL;
+    q4e_pf_bg_head = q4e_pf_bg_tail = NULL;
+    q4e_pf_inflight = q4e_pf_bg_inflight = 0;
+    q4e_pf_stop = q4e_pf_error = 0;
+    for (int i = 0; i < Q4E_PF_MAX_BG; i++)
+        q4e_pf_bgrec[i].active = 0;
+}
+
+static int q4e_pf_init(void)
+{
+    const char *t = getenv("LLM_EXPERT_PF_THREADS");
+    int nt = t ? atoi(t) : 2;
+    if (nt < 1) nt = 1;
+    if (nt > Q4E_PF_MAX_THREADS) nt = Q4E_PF_MAX_THREADS;
+    q4e_pf_nthreads = nt;
+    q4e_pf_stop = 0;
+    for (int i = 0; i < nt; i++) {
+        if (pthread_create(&q4e_pf_threads[i], NULL, q4e_pf_worker, NULL)) {
+            q4e_pf_nthreads = i;
+            q4e_pf_destroy();
+            return 0;
+        }
+    }
+    q4e_pf_running = 1;
+    return 1;
+}
+
+/* ---- pool lifecycle ---- */
+static void q4e_pool_destroy(void)
+{
+    q4e_pf_destroy();
+    for (int l = 0; l < Q4E_MAX_LAYERS; l++) {
+        free(q4e_pool[l].arena);
+        free(q4e_pool[l].ent);
+        free(q4e_pool[l].spec);
+        memset(&q4e_pool[l], 0, sizeof(q4e_pool_layer));
+    }
+    free(q4e_pool_scratch);
+    q4e_pool_scratch = NULL;
+    q4e_pool_scratch_slot = 0;
+    q4e_pool_on = 0;
+}
+
+/* (re)configure the pool: mb == 0 disables caching (the per-token read path).
+ * Callable at runtime so the selftest can A/B pool sizes on one loaded model. */
+void llm_q4e_pool_set(int mb, double evict_margin, int prewarm_depth)
+{
+    q4e_pool_destroy();
+    memset(q4e_ghost, 0, sizeof(q4e_ghost));
+    q4e_ghost_next = 0;
+    memset(&q4e_pstats, 0, sizeof(q4e_pstats));
+    q4e_pool_tick = 0;
+    if (evict_margin >= 1.0)
+        q4e_pool_evict_margin = evict_margin;
+    q4e_pool_prewarm = prewarm_depth < 0 ? 0 : prewarm_depth;
+    if (q4e_pool_prewarm > Q4E_MAX_USED * 8)
+        q4e_pool_prewarm = Q4E_MAX_USED * 8;
+    q4e_pool_decay = pow(0.5, 1.0 / q4e_pool_half_life);
+    if (!is_q4e() || mb <= 0 || !gguf)
+        return;
+    uint64_t pool_bytes = (uint64_t)mb << 20;
+    uint64_t want[Q4E_MAX_LAYERS], slotb[Q4E_MAX_LAYERS], sum = 0, maxslot = 0;
+    int nl = cfg->n_layers;
+    for (int l = 0; l < nl; l++) {
+        uint64_t raw = q4e_exps[l][0].nbytes + q4e_exps[l][1].nbytes +
+                       q4e_exps[l][2].nbytes;
+        slotb[l] = (raw + Q4E_POOL_ALIGN - 1) / Q4E_POOL_ALIGN * Q4E_POOL_ALIGN;
+        want[l] = (uint64_t)q4e_n_expert * raw;
+        sum += want[l];
+        if (slotb[l] > maxslot)
+            maxslot = slotb[l];
+    }
+    if (sum == 0 || maxslot == 0)
+        return;
+    int any = 0;
+    for (int l = 0; l < nl; l++) {
+        if (want[l] == 0 || slotb[l] == 0)
+            continue;
+        uint64_t lb = (uint64_t)((double)pool_bytes * (double)want[l] /
+                                 (double)sum);
+        int ns = (int)(lb / slotb[l]);
+        if (ns <= 0)
+            continue;
+        q4e_pool_layer *L = &q4e_pool[l];
+        L->arena = malloc((size_t)ns * slotb[l]);
+        L->ent = calloc((size_t)ns, sizeof(q4e_pool_entry));
+        L->spec = calloc((size_t)q4e_n_expert, sizeof(float));
+        if (!L->arena || !L->ent || !L->spec) {
+            printf("llm: oom expert pool (layer %d)\n", l);
+            q4e_pool_destroy();
+            return;
+        }
+        L->slot_bytes = slotb[l];
+        L->n_slots = ns;
+        L->n_used = 0;
+        L->reserve = q4e_pool_prewarm == 0 ? 0 :
+                     (int)((double)ns * q4e_pool_reserve_frac);
+        if (L->reserve >= ns)
+            L->reserve = ns - 1;
+        for (int s = 0; s < ns; s++)
+            L->ent[s].expert = -1;
+        any = 1;
+    }
+    if (!any)
+        return;
+    q4e_pool_scratch_slot = maxslot;
+    q4e_pool_scratch = malloc((size_t)Q4E_MAX_USED * maxslot);
+    if (!q4e_pool_scratch) {
+        printf("llm: oom expert pool scratch\n");
+        q4e_pool_destroy();
+        return;
+    }
+    if (!q4e_pf_init()) {
+        printf("llm: expert pool prefetch threads failed; pool off\n");
+        q4e_pool_destroy();
+        return;
+    }
+    q4e_pool_on = 1;
+}
+
+static void q4e_pool_init_env(void)
+{
+    const char *mb = getenv("LLM_EXPERT_POOL_MB");
+    const char *em = getenv("LLM_EXPERT_EVICT_MARGIN");
+    const char *pw = getenv("LLM_EXPERT_PREWARM");
+    const char *rf = getenv("LLM_EXPERT_RESERVE");
+    if (rf)
+        q4e_pool_reserve_frac = atof(rf);
+    llm_q4e_pool_set(mb ? atoi(mb) : 0, em ? atof(em) : 8.0,
+                     pw ? atoi(pw) : 2);
+}
+
+void llm_q4e_pool_clear(void)
+{
+    if (!q4e_pool_on)
+        return;
+    q4e_pf_wait_all();
+    q4e_pf_reap();
+    for (int l = 0; l < Q4E_MAX_LAYERS; l++) {
+        q4e_pool_layer *L = &q4e_pool[l];
+        for (int s = 0; s < L->n_slots; s++) {
+            L->ent[s].expert = -1; L->ent[s].ready = 0; L->ent[s].pins = 0;
+            L->ent[s].speculative = 0; L->ent[s].used = 0; L->ent[s].hot = 0.0f;
+        }
+        L->n_used = 0;
+    }
+}
+
+void llm_q4e_pool_reset_stats(void)
+{
+    memset(&q4e_pstats, 0, sizeof(q4e_pstats));
+    for (int l = 0; l < Q4E_MAX_LAYERS; l++) {
+        q4e_pool[l].hits = 0;
+        q4e_pool[l].misses = 0;
+    }
+}
+
+int llm_q4e_pool_enabled(void)
+{
+    return q4e_pool_on;
+}
+
+void llm_q4e_pool_stats(uint64_t *hits, uint64_t *misses, uint64_t *evictions,
+                        uint64_t *rejected, uint64_t *inserts,
+                        uint64_t *prewarm_hits, uint64_t *bytes_used,
+                        uint64_t *bytes_cap)
+{
+    uint64_t bu = 0, bc = 0;
+    for (int l = 0; l < Q4E_MAX_LAYERS; l++) {
+        q4e_pool_layer *L = &q4e_pool[l];
+        bu += (uint64_t)L->n_used * L->slot_bytes;
+        bc += (uint64_t)L->n_slots * L->slot_bytes;
+    }
+    if (hits) *hits = q4e_pstats.hits;
+    if (misses) *misses = q4e_pstats.misses;
+    if (evictions) *evictions = q4e_pstats.evictions;
+    if (rejected) *rejected = q4e_pstats.rejected;
+    if (inserts) *inserts = q4e_pstats.inserts;
+    if (prewarm_hits) *prewarm_hits = q4e_pstats.prewarm_hits;
+    if (bytes_used) *bytes_used = bu;
+    if (bytes_cap) *bytes_cap = bc;
+}
+
+/* ---- two-phase staging (q4o engine.cpp gather_begin / gather_end) ---- */
+typedef struct {
+    int layer, n, n_ready;
+    int ids[Q4E_MAX_USED];            /* staging order (resident first) */
+    float weights[Q4E_MAX_USED];
+    const uint8_t *slots[Q4E_MAX_USED];
+    int loading[Q4E_MAX_USED];        /* cold miss submitted to prefetch */
+    int pooled[Q4E_MAX_USED];         /* slot lives in the pool (vs scratch) */
+    int pinned[Q4E_MAX_USED];
+    int reduce_order[Q4E_MAX_USED];   /* routing position -> staging index */
+} q4e_gather;
+
+static int q4e_gather_begin(int l, const q4e_sel *sel, q4e_gather *g)
+{
+    int ne = q4e_n_expert, k = sel->n;
+    g->layer = l; g->n = k; g->n_ready = 0;
+    q4e_pf_reap();
+    /* router distribution for observe + speculate */
+    float *probs = malloc((size_t)ne * sizeof(float));
+    if (!probs) {
+        printf("llm: oom pool probs\n");
+        return 0;
+    }
+    float max = q4e_hlog[0];
+    for (int i = 1; i < ne; i++)
+        if (q4e_hlog[i] > max) max = q4e_hlog[i];
+    double sum = 0.0;
+    for (int i = 0; i < ne; i++) {
+        probs[i] = expf(q4e_hlog[i] - max);
+        sum += probs[i];
+    }
+    float inv = 1.0f / (float)sum;
+    for (int i = 0; i < ne; i++)
+        probs[i] *= inv;
+    q4e_pool_observe(l, sel->ids, sel->weights, k);
+    int prewarm[Q4E_MAX_USED * 8];
+    int npw = q4e_pool_speculate(l, probs, ne, sel->ids, k, prewarm);
+    free(probs);
+
+    const uint8_t *slot_r[Q4E_MAX_USED];
+    int hit[Q4E_MAX_USED], loading[Q4E_MAX_USED];
+    int pooled[Q4E_MAX_USED], pinned[Q4E_MAX_USED];
+    for (int i = 0; i < k; i++) {
+        slot_r[i] = NULL; hit[i] = 0; loading[i] = 0;
+        pooled[i] = 0; pinned[i] = 0;
+        const void *p = q4e_pool_acquire(l, sel->ids[i]);
+        if (p) {
+            slot_r[i] = p; pinned[i] = 1; pooled[i] = 1; hit[i] = 1;
+        }
+    }
+    for (int i = 0; i < k; i++) {
+        if (hit[i])
+            continue;
+        int id = sel->ids[i];
+        if (q4e_pool_contains(l, id)) {
+            /* a speculative read is in flight: let it land, then acquire */
+            q4e_pf_wait_all();
+            q4e_pf_reap();
+            const void *p = q4e_pool_acquire(l, id);
+            if (p) {
+                slot_r[i] = p; pinned[i] = 1; pooled[i] = 1; hit[i] = 1;
+                continue;
+            }
+        }
+        uint8_t *dst = q4e_pool_insert(l, id, 1);
+        if (dst) {
+            q4e_pf_submit(l, id, dst);
+            loading[i] = 1; pooled[i] = 1; slot_r[i] = dst;
+        } else {
+            dst = q4e_pool_scratch + (uint64_t)i * q4e_pool_scratch_slot;
+            q4e_pf_submit(l, id, dst);
+            loading[i] = 1; pooled[i] = 0; slot_r[i] = dst;
+        }
+    }
+    /* pre-warm queued behind the foreground reads */
+    for (int i = 0; i < npw; i++) {
+        uint8_t *dst = q4e_pool_insert(l, prewarm[i], 0);
+        if (dst && !q4e_pf_submit_bg(l, prewarm[i], dst))
+            q4e_pool_discard(l, prewarm[i]);
+    }
+    /* resident-first staging; reduce_order maps routing position -> slot */
+    const uint8_t *slots[Q4E_MAX_USED];
+    int pins[Q4E_MAX_USED];
+    int at = 0;
+    for (int pass = 0; pass < 2; pass++) {
+        for (int i = 0; i < k; i++) {
+            if (hit[i] != (pass == 0))
+                continue;
+            g->ids[at] = sel->ids[i];
+            g->weights[at] = sel->weights[i];
+            g->loading[at] = loading[i];
+            g->pooled[at] = pooled[i];
+            slots[at] = slot_r[i];
+            pins[at] = pinned[i];
+            g->reduce_order[i] = at;
+            if (hit[i])
+                g->n_ready++;
+            at++;
+        }
+    }
+    g->n = at;
+    for (int i = 0; i < at; i++) {
+        g->slots[i] = slots[i];
+        g->pinned[i] = pins[i];
+    }
+    return 1;
+}
+
+static int q4e_gather_end(q4e_gather *g)
+{
+    if (q4e_pf_wait_idle()) {
+        printf("llm: expert prefetch read failed (layer %d)\n", g->layer);
+        return 0;
+    }
+    for (int s = 0; s < g->n; s++) {
+        if (!g->loading[s] || !g->pooled[s])
+            continue;
+        q4e_pool_commit(g->layer, g->ids[s]);
+        const void *p = q4e_pool_pin(g->layer, g->ids[s]);
+        if (p) {
+            g->slots[s] = p;
+            g->pinned[s] = 1;
+        }
+    }
+    return 1;
+}
+
+static void q4e_gather_release(q4e_gather *g)
+{
+    for (int s = 0; s < g->n; s++)
+        if (g->pinned[s] && g->pooled[s])
+            q4e_pool_release(g->layer, g->ids[s]);
+}
+
+/* one expert's gate/up -> silu_mul -> down over the QUANTIZED slot: the
+ * [gate][up][down] bytes upload as-is (one HtoD), gate+up are contiguous
+ * rows of one [2FF, E] IQ2_S matrix, down starts at gnb+unb.  The kernel
+ * dequantizes on the fly; no F32 expansion anywhere. */
+static int q4e_moe_expert_iq(int l, int e, const uint8_t *slot, int stage)
+{
+    int E_ = cfg->n_embd, FF = cfg->n_ff;
+    uint64_t gnb = q4e_exps[l][0].nbytes, unb = q4e_exps[l][1].nbytes,
+             dnb = q4e_exps[l][2].nbytes;
+    const uint8_t *raw = slot;
+    if (!raw) {
+        /* pool OFF: gather the three GGUF slices into the pool slot layout */
+        if (gguf_tensor_read(gguf, q4e_exps[l][0].ti, (uint64_t)e * gnb,
+                             q4e_hraw, gnb) ||
+            gguf_tensor_read(gguf, q4e_exps[l][1].ti, (uint64_t)e * unb,
+                             q4e_hraw + gnb, unb) ||
+            gguf_tensor_read(gguf, q4e_exps[l][2].ti, (uint64_t)e * dnb,
+                             q4e_hraw + gnb + unb, dnb)) {
+            printf("llm: expert read failed e%d (layer %d)\n", e, l);
+            return 0;
+        }
+        raw = q4e_hraw;
+    }
+    CHECK(kuMemcpyHtoD(q4e_mq, raw, (size_t)(gnb + unb + dnb)));
+    q4e_iq_gemv(q4e_mq, bx, q4e_mo, 2 * FF, E_);
+    CHECK(kuMemcpyDtoH(q4e_ho, q4e_mo, (size_t)2 * FF * 4));
+    for (int j = 0; j < FF; j++) {
+        float v = q4e_ho[j];
+        q4e_hh[j] = v / (1.0f + expf(-v)) * q4e_ho[FF + j];
+    }
+    CHECK(kuMemcpyHtoD(q4e_mh, q4e_hh, (size_t)FF * 4));
+    q4e_iq_gemv(q4e_mq + gnb + unb, q4e_mh, q4e_md, E_, FF);
+    CHECK(kuMemcpyDtoH(q4e_hd + (size_t)stage * E_, q4e_md, (size_t)E_ * 4));
+    return 1;
+}
+
+/* one expert's gate/up -> silu_mul -> down, down output stored at staging
+ * slot `stage`.  slot points at the cached quantized [gate][up][down] bytes,
+ * or is NULL for the pool-OFF synchronous GGUF read path. */
+static int q4e_moe_expert(int l, int e, const uint8_t *slot, int stage)
+{
+    int E_ = cfg->n_embd, FF = cfg->n_ff;
+    if (f_iq2s_gemv && q4e_mq && q4e_iq_layer(l) &&
+        !getenv("LLM_Q4E_IQ_GEMV_OFF"))
+        return q4e_moe_expert_iq(l, e, slot, stage);
+    uint64_t gnb = q4e_exps[l][0].nbytes, unb = q4e_exps[l][1].nbytes;
+    const uint8_t *gsrc = slot;
+    const uint8_t *usrc = slot ? slot + gnb : NULL;
+    const uint8_t *dsrc = slot ? slot + gnb + unb : NULL;
+    if (!q4e_expert_part(&q4e_exps[l][0], e, gsrc, q4e_hf,
+                         (uint64_t)FF * E_) ||
+        !q4e_expert_part(&q4e_exps[l][1], e, usrc,
+                         q4e_hf + (size_t)FF * E_, (uint64_t)FF * E_))
+        return 0;
+    CHECK(kuMemcpyHtoD(q4e_mw, q4e_hf, (size_t)2 * FF * E_ * 4));
+    q4e_f32_gemv(q4e_mw, bx, q4e_mo, 2 * FF, E_);
+    CHECK(kuMemcpyDtoH(q4e_ho, q4e_mo, (size_t)2 * FF * 4));
+    for (int j = 0; j < FF; j++) {
+        float v = q4e_ho[j];
+        q4e_hh[j] = v / (1.0f + expf(-v)) * q4e_ho[FF + j];
+    }
+    if (!q4e_expert_part(&q4e_exps[l][2], e, dsrc, q4e_hf,
+                         (uint64_t)E_ * FF))
+        return 0;
+    CHECK(kuMemcpyHtoD(q4e_mw, q4e_hf, (size_t)E_ * FF * 4));
+    CHECK(kuMemcpyHtoD(q4e_mh, q4e_hh, (size_t)FF * 4));
+    q4e_f32_gemv(q4e_mw, q4e_mh, q4e_md, E_, FF);
+    CHECK(kuMemcpyDtoH(q4e_hd + (size_t)stage * E_, q4e_md, (size_t)E_ * 4));
+    return 1;
+}
+
+/* the FFN mixture over cur (bx on device): router top-k, the selected
+ * experts' gate/up -> silu_mul -> down, the weighted sum and the shared
+ * expert.  The result lands in bx2 for q4e_combine.  0 on a GGUF error.
+ * With the pool on, experts are staged resident-first (device starts while
+ * cold ones load) but the weighted sum stays in canonical ROUTING order via
+ * reduce_order, so pool ON == OFF bit-identical. */
+static int q4e_moe(int l)
+{
+    int E_ = cfg->n_embd, FSH = q4e_ff_sh;
+    int ne = q4e_n_expert, k = q4e_n_used;
+    q4e_sel sel;
+    int reduce_order[Q4E_MAX_USED];
+    /* router logits = ffn_gate_inp (F32, resident) . cur */
+    w_gemv(&w_router[l], bx, q4e_ml, ne, E_);
+    CHECK(kuMemcpyDtoH(q4e_hlog, q4e_ml, (size_t)ne * 4));
+    q4e_route_topk(q4e_hlog, ne, k, &sel);
+    if (q4e_pool_on) {
+        q4e_gather g;
+        if (!q4e_gather_begin(l, &sel, &g))
+            return 0;
+        /* phase A: resident experts, while the cold ones load */
+        for (int s = 0; s < g.n_ready; s++) {
+            if (!q4e_moe_expert(l, g.ids[s], g.slots[s], s)) {
+                q4e_gather_release(&g);
+                return 0;
+            }
+        }
+        if (!q4e_gather_end(&g)) {
+            q4e_gather_release(&g);
+            return 0;
+        }
+        /* phase B: the cold experts, now resident */
+        for (int s = g.n_ready; s < g.n; s++) {
+            if (!q4e_moe_expert(l, g.ids[s], g.slots[s], s)) {
+                q4e_gather_release(&g);
+                return 0;
+            }
+        }
+        for (int i = 0; i < k; i++)
+            reduce_order[i] = g.reduce_order[i];
+        q4e_gather_release(&g);
+    } else {
+        for (int i = 0; i < k; i++) {
+            reduce_order[i] = i;
+            if (!q4e_moe_expert(l, sel.ids[i], NULL, i))
+                return 0;
+        }
+    }
+    /* weighted_sum in canonical ROUTING order (encapsulation invariant):
+     * out[c] = sum_i w[i] * d[reduce_order[i]*E+c] */
+    for (int c = 0; c < E_; c++) {
+        float acc = 0.0f;
+        for (int i = 0; i < k; i++)
+            acc += sel.weights[i] *
+                   q4e_hd[(size_t)reduce_order[i] * E_ + c];
+        q4e_hmoe[c] = acc;
+    }
+    /* shared expert (resident weights): gate/up -> silu_mul -> down, gated
+     * by sigmoid(ffn_gate_inp_shexp . cur) (forward_reduce / gated_add) */
+    w_gemv(&w_shexp_gate[l], bx, q4e_mo, FSH, E_);
+    w_gemv(&w_shexp_up[l], bx, q4e_mo + (size_t)FSH * 4, FSH, E_);
+    CHECK(kuMemcpyDtoH(q4e_ho, q4e_mo, (size_t)2 * FSH * 4));
+    for (int j = 0; j < FSH; j++) {
+        float v = q4e_ho[j];
+        q4e_hh[j] = v / (1.0f + expf(-v)) * q4e_ho[FSH + j];
+    }
+    CHECK(kuMemcpyHtoD(q4e_mh, q4e_hh, (size_t)FSH * 4));
+    w_gemv(&w_shexp_down[l], q4e_mh, q4e_md, E_, FSH);
+    CHECK(kuMemcpyDtoH(q4e_ho, q4e_md, (size_t)E_ * 4));
+    w_gemv(&w_shexp_ginp[l], bx, q4e_ml, 1, E_);
+    CHECK(kuMemcpyDtoH(q4e_hlog, q4e_ml, 4));
+    float g = 1.0f / (1.0f + expf(-q4e_hlog[0]));
+    for (int c = 0; c < E_; c++)
+        q4e_hmoe[c] += g * q4e_ho[c];
+    CHECK(kuMemcpyHtoD(bx2, q4e_hmoe, (size_t)E_ * 4));
+    return 1;
+}
+
+/* ---- QSA lightning indexer (stage 4, q4o attention.cpp host path) ----
+ * The indexer key is stored RAW (no norm, no rope on the key itself).  When
+ * a block accumulates kpool cells its pooled key is the mean of the raw
+ * keys -> index_k_norm grouped RMSnorm -> rope at the block's FIRST member
+ * position.  The query passes index_q_norm then rope at the token position;
+ * score[p] = sum_h relu(q_h . pooled_p) * w with w = 1/sqrt(idx_dim)
+ * pre-scaled.  Selection: the top n_top = min(n_pool, top_k/kpool) blocks
+ * by score (ties -> lower index), the incomplete tail newest-first, and the
+ * Q4E_RECENCY_BLOCKS newest blocks forced.  Host C float twins of q4o
+ * ops.cpp rms_norm / rope_neox with the same FP operation order. */
+
+static uint8_t *weight_host(weight *w);   /* double-reference host cache */
+
+/* rms_norm (q4o ops.cpp): double sum of squares, float inv, x*inv*w */
+static void q4e_idx_rms(const float *x, const float *w, float *y, int n,
+                        float eps)
+{
+    double sum = 0.0;
+    for (int i = 0; i < n; i++)
+        sum += (double)x[i] * x[i];
+    float inv = 1.0f / sqrtf((float)(sum / n) + eps);
+    for (int i = 0; i < n; i++)
+        y[i] = x[i] * inv * w[i];
+}
+
+/* partial NeoX rope (rope_neox with n_rot = rot): theta accumulates by
+ * theta_scale exactly like the source; pairs (j, j + rot/2) */
+static void q4e_idx_rope(float *x, int heads, int cols, int rot,
+                         float base, int pos)
+{
+    int half = rot / 2;
+    float theta_scale = powf(base, -2.0f / (float)rot);
+    float theta = 1.0f;
+    for (int j = 0; j < half; j++) {
+        float c = cosf(theta * (float)pos), s = sinf(theta * (float)pos);
+        for (int h = 0; h < heads; h++) {
+            float *v = x + (size_t)h * cols;
+            float x0 = v[j], x1 = v[j + half];
+            v[j] = x0 * c - x1 * s;
+            v[j + half] = x0 * s + x1 * c;
+        }
+        theta *= theta_scale;
+    }
+}
+
+/* pool one block: mean of its kpool RAW keys -> index_k_norm -> rope at the
+ * block's first position (attention.cpp pooling / idx_pool + idx_pool_rope) */
+static void q4e_idx_pool(const float *raw, const float *kn, float *out,
+                         int D, int kpool, int rot, float base, float eps,
+                         int pos)
+{
+    for (int i = 0; i < D; i++) {
+        float m = 0.0f;
+        for (int j = 0; j < kpool; j++)
+            m += raw[(size_t)j * D + i];
+        out[i] = m / (float)kpool;
+    }
+    q4e_idx_rms(out, kn, out, D, eps);
+    q4e_idx_rope(out, 1, D, rot, base, pos);
+}
+
+/* selection (attention.cpp): top n_top blocks by score (partial_sort by
+ * score desc / index asc == repeated max with strict >, lowest index wins
+ * ties), then the incomplete tail newest-first, then the newest
+ * Q4E_RECENCY_BLOCKS blocks not already chosen.  cells receives the
+ * expanded cell list in selection order; n_sel its length. */
+static void q4e_idx_select(const float *scores, int n_pool, int kpool,
+                           int top_k, int n_cells, int *cells, int *n_sel)
+{
+    int n_top = n_pool < top_k / kpool ? n_pool : top_k / kpool;
+    uint8_t *taken = calloc((size_t)n_pool + 1, 1);
+    if (!taken) {
+        printf("llm: oom idx select\n");
+        exit(1);
+    }
+    int n = 0;
+    for (int i = 0; i < n_top; i++) {
+        int best = -1;
+        for (int p = 0; p < n_pool; p++) {
+            if (taken[p])
+                continue;
+            if (best < 0 || scores[p] > scores[best])
+                best = p;
+        }
+        taken[best] = 1;
+        for (int j = 0; j < kpool; j++)
+            cells[n++] = best * kpool + j;
+    }
+    int n_tail = n_cells % kpool;
+    for (int j = 0; j < n_tail; j++)
+        cells[n++] = n_cells - 1 - j;
+    /* the tail only covers a block that has not filled yet: the newest
+     * blocks always go in, an instruction at the end of a long prompt
+     * spans several of them (kRecencyBlocks) */
+    int keep = n_pool < Q4E_RECENCY_BLOCKS ? n_pool : Q4E_RECENCY_BLOCKS;
+    for (int b = 0; b < keep; b++) {
+        int blk = n_pool - 1 - b, chosen = 0;
+        for (int i = 0; i < n_top && !chosen; i++)
+            chosen = cells[i * kpool] == blk * kpool;
+        if (!chosen)
+            for (int j = 0; j < kpool; j++)
+                cells[n++] = blk * kpool + j;
+    }
+    *n_sel = n;
+    free(taken);
+}
+
+/* selftest hooks: the indexer selection and block pooling without a model */
+void llm_q4e_idx_select(const float *scores, int n_pool, int kpool,
+                        int top_k, int n_cells, int *cells, int *n_sel)
+{
+    if (kpool < 2 || n_pool < 0 || top_k < 1 ||
+        n_cells < n_pool * kpool || n_cells >= (n_pool + 1) * kpool) {
+        printf("llm: bad idx_select args (n_pool %d kpool %d top_k %d "
+               "n_cells %d)\n", n_pool, kpool, top_k, n_cells);
+        *n_sel = 0;
+        return;
+    }
+    q4e_idx_select(scores, n_pool, kpool, top_k, n_cells, cells, n_sel);
+}
+
+void llm_q4e_idx_pool(const float *raw, const float *kn, float *out,
+                      int idx_dim, int kpool, int pos, int rot,
+                      float base, float eps)
+{
+    q4e_idx_pool(raw, kn, out, idx_dim, kpool, rot, base, eps, pos);
+}
+
+/* the indexer + cell-list GQA of one QSA layer at pos: the current token's
+ * K/V row is already written, normed and roped in Kc/Vc.  Identity regime
+ * (n_pool <= top_k/kpool): every cell is selected in ascending order, so
+ * the dense k_gqa over pos+1 positions stays bit-identical to stage 1.
+ * Past it: pool / score / select on the host, gather the chosen cells' K/V
+ * rows into the staging buffers in selection order and run the same GQA
+ * over the compact list (n_sel > 2048 or hd > 128 fall to the kernel's
+ * legacy scalar path, the gemma precedent).  Writes bao. */
+static void q4e_idx_attend(int l, int pos, CUdeviceptr Kc, CUdeviceptr Vc)
+{
+    int E_ = cfg->n_embd, D = q4e_idx_dim, IH = q4e_idx_heads;
+    int kpool = q4e_kpool[l], KD = cfg->n_head_kv * cfg->head_dim;
+    int n_cells = pos + 1, n_pool = n_cells / kpool;
+    if (getenv("LLM_Q4E_IDX_OFF")) {
+        /* A/B knob: the dense identity path, no indexer at all */
+        k_gqa(bq, Kc, Vc, bao, pos + 1);
+        return;
+    }
+    /* raw indexer key: projected and stored RAW into the ring */
+    w_gemv(&w_idx_k[l], bx, q4e_ik, D, E_);
+    CHECK(kuMemcpyDtoH(q4e_hik, q4e_ik, (size_t)D * 4));
+    float *ring = q4e_iring[l];
+    memcpy(ring + (size_t)(pos % (2 * kpool)) * D, q4e_hik, (size_t)D * 4);
+    if (n_cells % kpool == 0) {
+        /* this token completes block n_pool-1: pool its kpool raw keys */
+        int p = n_pool - 1;
+        const float *raw = ring + (size_t)((p * kpool) % (2 * kpool)) * D;
+        q4e_idx_pool(raw, (const float *)weight_host(&w_idx_kn[l]),
+                     q4e_ipool[l] + (size_t)p * D, D, kpool, q35_rot,
+                     cfg->rope_theta, cfg->rms_eps, p * kpool);
+    }
+    if (n_pool <= q4e_idx_topk / kpool) {
+        /* identity: all cells ascending, the dense path unchanged */
+        k_gqa(bq, Kc, Vc, bao, pos + 1);
+        return;
+    }
+    /* indexer query: per-head index_q_norm then rope at this position */
+    w_gemv(&w_idx_q[l], bx, q4e_iq, D * IH, E_);
+    CHECK(kuMemcpyDtoH(q4e_hiq, q4e_iq, (size_t)D * IH * 4));
+    const float *qn = (const float *)weight_host(&w_idx_qn[l]);
+    for (int h = 0; h < IH; h++)
+        q4e_idx_rms(q4e_hiq + (size_t)h * D, qn,
+                    q4e_hiq + (size_t)h * D, D, cfg->rms_eps);
+    q4e_idx_rope(q4e_hiq, IH, D, q35_rot, cfg->rope_theta, pos);
+    /* score[p] = sum_h relu(q_h . pooled_p) * w, w pre-scaled 1/sqrt(D) */
+    float w_idx = 1.0f / sqrtf((float)D);
+    const float *pooled = q4e_ipool[l];
+    for (int p = 0; p < n_pool; p++) {
+        float acc = 0.0f;
+        for (int h = 0; h < IH; h++) {
+            const float *qh = q4e_hiq + (size_t)h * D;
+            const float *kp = pooled + (size_t)p * D;
+            float dot = 0.0f;
+            for (int i = 0; i < D; i++)
+                dot += kp[i] * qh[i];
+            acc += (dot > 0.0f ? dot : 0.0f) * w_idx;
+        }
+        q4e_hscore[p] = acc;
+    }
+    int n_sel = 0;
+    q4e_idx_select(q4e_hscore, n_pool, kpool, q4e_idx_topk, n_cells,
+                   q4e_hcells, &n_sel);
+    /* gather the selected cells' K/V rows in selection order: the GQA
+     * kernel reads them as one compact cache of n_sel positions */
+    for (int i = 0; i < n_sel; i++) {
+        size_t off = (size_t)q4e_hcells[i] * KD * 4;
+        CHECK(kuMemcpyDtoD(q4e_gK + (size_t)i * KD * 4, Kc + off,
+                           (size_t)KD * 4));
+        CHECK(kuMemcpyDtoD(q4e_gV + (size_t)i * KD * 4, Vc + off,
+                           (size_t)KD * 4));
+    }
+    k_gqa(bq, q4e_gK, q4e_gV, bao, n_sel);
+}
+
+/* ---- PLE n-gram path (stage 6, q4o ple.cpp) ----
+ * ple_context: ctx[0] is the token itself, ctx[s] the token s positions
+ * back; an EOS in the window or a missing predecessor (-1) cuts the context
+ * and reads as EOS from there on (the token's own EOS does not cut).
+ * ple_rows: per n-gram length n = 2..ngram_size the uint64 multiply/xor mix
+ * (wrapping exactly like the source) picks heads_per_ngram rows:
+ * row = mixed % head_vocab[h] + head_offsets[h], bigram heads first. */
+
+static void q4e_ple_context(int ngram, int eos, const int32_t *hist,
+                            uint32_t *ctx)
+{
+    ctx[0] = (uint32_t)hist[0];
+    int cut = 0;
+    for (int s = 1; s < ngram; s++) {
+        int32_t t = cut ? -1 : hist[s];
+        cut = cut || t < 0 || (uint32_t)t == (uint32_t)eos;
+        ctx[s] = cut ? (uint32_t)eos : (uint32_t)t;
+    }
+}
+
+static void q4e_ple_rows(int ngram, int hpn, const uint64_t *mult,
+                         const uint64_t *hoff, const uint64_t *hvoc,
+                         const uint32_t *ctx, uint32_t *rows)
+{
+    for (int n = 2; n <= ngram; n++) {
+        uint64_t mixed = (uint64_t)ctx[0] * mult[0];
+        for (int j = 1; j < n; j++)
+            mixed ^= (uint64_t)ctx[j] * mult[j];
+        int base = (n - 2) * hpn;
+        for (int g = 0; g < hpn; g++) {
+            int h = base + g;
+            rows[h] = (uint32_t)(mixed % hvoc[h] + hoff[h]);
+        }
+    }
+}
+
+/* dilated depthwise conv + SiLU over the shared window (PleLayer::forward):
+ * out[c] = silu(sum_k w[c*K+k] * x_c(t - (K-1-k)*dil)), the newest input is
+ * normed[c]; the window then shifts one column left and appends normed[c].
+ * win is [chans][(K-1)*dil], oldest column first. */
+static void q4e_ple_conv_step(const float *cw, const float *normed,
+                              float *win, int chans, int K, int dil,
+                              float *out)
+{
+    int hist = (K - 1) * dil;
+    for (int c = 0; c < chans; c++) {
+        const float *w = cw + (size_t)c * K;
+        const float *wn = win + (size_t)c * hist;
+        float sum = 0.0f;
+        for (int k = 0; k < K; k++) {
+            int j = hist - (K - 1 - k) * dil;
+            sum += w[k] * (j == hist ? normed[c] : wn[j]);
+        }
+        out[c] = sum / (1.0f + expf(-sum));
+    }
+    for (int c = 0; c < chans; c++) {
+        float *wn = win + (size_t)c * hist;
+        for (int j = 0; j + 1 < hist; j++)
+            wn[j] = wn[j + 1];
+        wn[hist - 1] = normed[c];
+    }
+}
+
+/* selftest hooks: the n-gram context / row hash and the dilated conv
+ * without a loaded model */
+void llm_q4e_ple_context(int ngram, int eos, const int32_t *hist,
+                         uint32_t *ctx)
+{
+    if (ngram < 2 || ngram > Q4E_MAX_NGRAM) {
+        printf("llm: bad ple_context ngram %d\n", ngram);
+        return;
+    }
+    q4e_ple_context(ngram, eos, hist, ctx);
+}
+
+void llm_q4e_ple_rows(int ngram, int hpn, const uint64_t *mult,
+                      const uint64_t *hoff, const uint64_t *hvoc,
+                      const uint32_t *ctx, uint32_t *rows)
+{
+    if (ngram < 2 || ngram > Q4E_MAX_NGRAM || hpn < 1 ||
+        (ngram - 1) * hpn > Q4E_MAX_HEADS) {
+        printf("llm: bad ple_rows args (ngram %d hpn %d)\n", ngram, hpn);
+        return;
+    }
+    q4e_ple_rows(ngram, hpn, mult, hoff, hvoc, ctx, rows);
+}
+
+void llm_q4e_ple_conv(const float *cw, const float *normed, float *win,
+                      int chans, int K, int dil, float *out)
+{
+    if (chans < 1 || K < 2 || dil < 1) {
+        printf("llm: bad ple_conv args (chans %d K %d dil %d)\n",
+               chans, K, dil);
+        return;
+    }
+    q4e_ple_conv_step(cw, normed, win, chans, K, dil, out);
+}
+
+/* position 0 starts a sequence: zero the shared conv window, forget the
+ * token history (q4o Engine::reset) */
+static void q4e_ple_reset(void)
+{
+    if (!q4e_ple_ngram)
+        return;
+    size_t hist = (size_t)(q4e_ple_conv - 1) * q4e_ple_ngram;
+    memset(q4e_ple_convst, 0, (size_t)q4e_hc * cfg->n_embd * hist * 4);
+    for (int s = 0; s < q4e_ple_ngram; s++)
+        q4e_ple_hist[s] = -1;
+}
+
+/* the conv kernel rows (K x HCD) as F32: resident file bytes, dequantized
+ * per call when quantized (q4o dequantizes once at construction; this is
+ * the correctness path) */
+static int q4e_ple_convw(int l, float *dst)
+{
+    const uint8_t *b = weight_host(&w_ple_conv[l]);
+    uint64_t n = (uint64_t)q4e_ple_conv * q4e_hc * cfg->n_embd;
+    if (w_ple_conv[l].ti->type == GGML_TYPE_F32) {
+        memcpy(dst, b, (size_t)n * 4);
+        return 1;
+    }
+    if (ggml_dequantize(w_ple_conv[l].ti->type, b, dst, n)) {
+        printf("llm: PLE conv dequant failed blk.%d (%s)\n", l,
+               ggml_type_name(w_ple_conv[l].ti->type));
+        return 0;
+    }
+    return 1;
+}
+
+/* one PLE layer over the host residual mirror q4e_hres (q4o
+ * PleLayer::forward): gather the n-gram rows from the table (main GGUF or
+ * external shard), dequantize, key/value GEMV on the resident weights,
+ * per-stream gate g = sigmoid(sign(s)*sqrt(max(|s|,1e-6))) with
+ * s = dot(kn,qn)/sqrt(E), then hidden += value*g + SiLU(dilated conv(norm(
+ * value*g))).  The conv window is shared by every PLE layer (q4o's single
+ * PleState).  Host C float twins of q4o ops.cpp with the same FP order.
+ * 0 on a GGUF read / dequant error. */
+static int q4e_ple_forward(int l)
+{
+    int E_ = cfg->n_embd, hc = q4e_hc, HCD = hc * E_;
+    int hd = q4e_ple_dim, nh = q4e_ple_nheads;
+    int K = q4e_ple_conv, dil = q4e_ple_ngram;
+    uint32_t bs = ggml_block_size(w_ple_emb.ti->type);
+    uint32_t tsz = ggml_type_size(w_ple_emb.ti->type);
+    uint64_t rb = (uint64_t)hd / bs * tsz;
+    q4e_ple_context(q4e_ple_ngram, q4e_ple_eos, q4e_ple_hist, q4e_ple_ctx);
+    q4e_ple_rows(q4e_ple_ngram, q4e_ple_hpn, q4e_ple_mult, q4e_ple_hoff,
+                 q4e_ple_hvocab, q4e_ple_ctx, q4e_ple_rowidx);
+    /* one row per head, gathered straight from the table and dequantized
+     * into the n_heads * head_dim = E input vector */
+    for (int h = 0; h < nh; h++) {
+        if (gguf_tensor_read(gguf_ple, w_ple_emb.ti,
+                             (uint64_t)q4e_ple_rowidx[h] * rb,
+                             q4e_ple_raw, rb)) {
+            printf("llm: PLE row read failed (%u)\n", q4e_ple_rowidx[h]);
+            return 0;
+        }
+        float *dst = q4e_ple_embf + (size_t)h * hd;
+        if (w_ple_emb.ti->type == GGML_TYPE_F32) {
+            memcpy(dst, q4e_ple_raw, (size_t)hd * 4);
+        } else if (ggml_dequantize(w_ple_emb.ti->type, q4e_ple_raw, dst, hd)) {
+            printf("llm: PLE row dequant failed (%s)\n",
+                   ggml_type_name(w_ple_emb.ti->type));
+            return 0;
+        }
+    }
+    CHECK(kuMemcpyHtoD(q4e_ple_dx, q4e_ple_embf, (size_t)E_ * 4));
+    w_gemv(&w_ple_key[l], q4e_ple_dx, q4e_ple_kd, HCD, E_);
+    w_gemv(&w_ple_value[l], q4e_ple_dx, q4e_ple_vd, E_, E_);
+    CHECK(kuMemcpyDtoH(q4e_ple_kh, q4e_ple_kd, (size_t)HCD * 4));
+    CHECK(kuMemcpyDtoH(q4e_ple_vh, q4e_ple_vd, (size_t)E_ * 4));
+    /* per-stream rmsnorm of the key and of the residual (the query) */
+    const float *nk = (const float *)weight_host(&w_ple_nk[l]);
+    const float *nq = (const float *)weight_host(&w_ple_nq[l]);
+    const float *nc = (const float *)weight_host(&w_ple_nc[l]);
+    for (int c = 0; c < hc; c++) {
+        size_t o = (size_t)c * E_;
+        q4e_idx_rms(q4e_ple_kh + o, nk + o, q4e_ple_kn + o, E_,
+                    cfg->rms_eps);
+        q4e_idx_rms(q4e_hres + o, nq + o, q4e_ple_qn + o, E_,
+                    cfg->rms_eps);
+    }
+    /* the per-stream gate: double dot, float scale / magnitude / sigmoid */
+    float inv_sqrt = 1.0f / sqrtf((float)E_);
+    for (int c = 0; c < hc; c++) {
+        double acc = 0.0;
+        for (int i = 0; i < E_; i++)
+            acc += (double)q4e_ple_kn[(size_t)c * E_ + i] *
+                   q4e_ple_qn[(size_t)c * E_ + i];
+        float sc = (float)acc * inv_sqrt;
+        float mag = sqrtf(fabsf(sc) > 1e-6f ? fabsf(sc) : 1e-6f);
+        float g = q4e_sigmoid(sc < 0.0f ? -mag : (sc > 0.0f ? mag : 0.0f));
+        for (int i = 0; i < E_; i++)
+            q4e_ple_g[(size_t)c * E_ + i] = q4e_ple_vh[i] * g;
+    }
+    for (int c = 0; c < hc; c++) {
+        size_t o = (size_t)c * E_;
+        q4e_idx_rms(q4e_ple_g + o, nc + o, q4e_ple_n + o, E_,
+                    cfg->rms_eps);
+    }
+    if (!q4e_ple_convw(l, q4e_ple_cw))
+        return 0;
+    q4e_ple_conv_step(q4e_ple_cw, q4e_ple_n, q4e_ple_convst, HCD, K, dil,
+                      q4e_ple_co);
+    for (int i = 0; i < HCD; i++)
+        q4e_hres[i] += q4e_ple_g[i] + q4e_ple_co[i];
+    return 1;
+}
+
+/* layer l at position pos over the wide residual in q4e_res:
+ *   hc_attn mix -> (delta net | QSA attention) -> combine
+ *   hc_ffn mix  -> MoE mixture -> combine */
+static void q4e_layer(int l, int pos)
+{
+    int E_ = cfg->n_embd;
+    int nh = cfg->n_head, nkv = cfg->n_head_kv, hd = cfg->head_dim;
+    int QD = nh * hd, KD = nkv * hd;
+    int S = q35_S, Hv = q35_hv, K = q35_conv_k;
+    int C = (2 * q35_hk + Hv) * S, VD = Hv * S;
+    float inj[Q4E_MAX_HC];
+    /* PLE over the residual before the hc_attn mix (q4o engine.cpp): the
+     * wide stream comes back to the host, the n-gram path updates it in
+     * place, and it goes straight up again */
+    if (q4e_ple_ngram && q4e_ple_layer[l] && !getenv("LLM_Q4E_PLE_OFF")) {
+        int HCD = q4e_hc * E_;
+        CHECK(kuMemcpyDtoH(q4e_hres, q4e_res, (size_t)HCD * 4));
+        if (!q4e_ple_forward(l))
+            exit(1);
+        CHECK(kuMemcpyHtoD(q4e_res, q4e_hres, (size_t)HCD * 4));
+    }
+    q4e_mix(&w_hc_attn_norm[l], &w_hc_attn_down[l], &w_hc_attn_up[l], 1, inj);
+    if (q4e_rec[l]) {
+        /* gated delta net, the q35 kernels on the fused qkvz / beta-alpha
+         * row slices; z (the gate) is not convolved */
+        int r = q4e_slot[l];
+        CUdeviceptr cst = q35_conv + (size_t)r * q35_conv_floats() * 4;
+        CUdeviceptr sst = q35_ssm + (size_t)r * q35_ssm_floats() * 4;
+        w_gemv(&w_ssm_qkv[l], bx, bc35, C, E_);
+        w_gemv(&w_ssm_z[l], bx, bz35, VD, E_);
+        w_gemv(&w_ssm_beta[l], bx, bbe35, Hv, E_);
+        w_gemv(&w_ssm_alpha[l], bx, bal35, Hv, E_);
+        k_ssm_conv(bc35, cst, w_ssm_conv[l].ptr, bc35, 0, 1, C, K);
+        k_gdn(bc35, bal35, bbe35, w_ssm_dt[l].ptr, w_ssm_a[l].ptr, sst,
+              bo35, 0, 1);
+        k_rms(bo35, w_ssm_norm[l].ptr, bo35, Hv, S);
+        k_silu_mul(bz35, bo35, bo35, VD);
+        w_gemv(&w_ssm_out[l], bo35, bx2, E_, VD);
+    } else {
+        /* QSA full attention: q/gate regrouped at upload, q/k rmsnorm,
+         * partial NeoX rope, the lightning indexer's cell-list GQA (dense
+         * in its identity regime), output gate sigmoid, o projection */
+        CUdeviceptr Kc = dK + (size_t)q4e_slot[l] * kv_layer_stride() * 4;
+        CUdeviceptr Vc = dV + (size_t)q4e_slot[l] * kv_layer_stride() * 4;
+        CUdeviceptr kt = Kc + (size_t)pos * KD * 4;
+        CUdeviceptr vt = Vc + (size_t)pos * KD * 4;
+        w_gemv(&w_q[l], bx, bq, QD, E_);
+        w_gemv(&w_qg[l], bx, bqg35, QD, E_);
+        w_gemv(&w_k[l], bx, kt, KD, E_);
+        w_gemv(&w_v[l], bx, vt, KD, E_);
+        k_rms(bq, w_q_norm[l].ptr, bq, nh, hd);
+        k_rms(kt, w_k_norm[l].ptr, kt, nkv, hd);
+        k_rope_part(bq, nh, nh, pos);
+        k_rope_part(kt, nkv, nkv, pos);
+        q4e_idx_attend(l, pos, Kc, Vc);
+        k_sigmoid_mul(bao, bqg35, bao, QD);
+        w_gemv(&w_o[l], bao, bx2, E_, QD);
+    }
+    q4e_combine(inj);
+    q4e_mix(&w_hc_ffn_norm[l], &w_hc_ffn_down[l], &w_hc_ffn_up[l], 1, inj);
+    /* MoE mixture: router top-k over ffn_gate_inp, the routed experts
+     * (q4e_exps ranges, read per token) and the shared expert */
+    if (!q4e_moe(l))
+        exit(1);
+    q4e_combine(inj);
+}
+
+/* T tokens at positions pos0..pos0+T-1, one at a time (the delta layers
+ * carry their recurrent state across tokens; position 0 resets it).  out
+ * receives the argmax of each token's logits, logitsN the T logits rows. */
+static void q4e_forward(const int *toks, int T, int pos0, int *out,
+                        float *logitsN)
+{
+    int E_ = cfg->n_embd, nv = cfg->n_vocab, hc = q4e_hc;
+    if (pos0 == 0) {
+        q35_reset();
+        q4e_ple_reset();
+        llm_q4e_pool_clear();
+    }
+    for (int t = 0; t < T; t++) {
+        emb_row(toks[t], bx);
+        for (int c = 0; c < hc; c++)
+            CHECK(kuMemcpyDtoD(q4e_res + (size_t)c * E_ * 4, bx,
+                               (size_t)E_ * 4));
+        /* the n-gram history advances once per token, before the layers */
+        if (q4e_ple_ngram) {
+            for (int s = q4e_ple_ngram - 1; s > 0; s--)
+                q4e_ple_hist[s] = q4e_ple_hist[s - 1];
+            q4e_ple_hist[0] = toks[t];
+        }
+        for (int l = 0; l < cfg->n_layers; l++)
+            q4e_layer(l, pos0 + t);
+        if (out || logitsN) {
+            /* output head: the output_hc mixer (no inject) then the LM head */
+            q4e_mix(&w_ohc_norm, &w_ohc_down, &w_ohc_up, 0, NULL);
+            const weight *head = w_output.ti ? &w_output : &w_emb;
+            w_gemv(head, bx, bl + (size_t)t * nv * 4, nv, E_);
+        }
+        if (q4e_pool_on)
+            q4e_pool_tick++;   /* hotness clock, once per decoded token */
+    }
+    /* drain pre-warm so the next step / double ref starts with no workers
+     * in flight (the bytes stay cached for the next token's hits) */
+    if (q4e_pool_on) {
+        q4e_pf_wait_all();
+        q4e_pf_reap();
+    }
+    if (logitsN)
+        CHECK(kuMemcpyDtoH(logitsN, bl, (size_t)T * nv * 4));
+    if (out)
+        for (int t = 0; t < T; t++)
+            out[t] = q35_argmax(bl + (size_t)t * nv * 4, nv);
+}
+
+static void step4e(int tok, int pos, float *logits)
+{
+    int greedy = gpu_greedy && logits != NULL;
+    q4e_forward(&tok, 1, pos, greedy ? &greedy_tok : NULL,
+                greedy ? NULL : logits);
+}
+
+/* T tokens from position 0, logits of the last one */
+static void forward_batch4e(const int *toks, int T, float *logits)
+{
+    if (T > 1)
+        q4e_forward(toks, T - 1, 0, NULL, NULL);
+    q4e_forward(toks + T - 1, 1, T - 1, NULL, logits);
+}
+
 /* T tokens through one weight read.  KV lands at pos0..pos0+T-1; the device
  * argmax of each column's logits goes to out[0..T-1].  The graph follows
  * step(): each residual add rides with the norm that consumes it. */
@@ -2692,8 +5170,16 @@ static void stepT(const int *toks, int T, int pos0, int *out, float *logitsN,
         return;
     }
     if (is_q35()) {
-        /* a verifying step: keep the states q35_keep may roll back to */
-        q35_forward(toks, T, pos0, out, logitsN, 1);
+        /* a verifying step (want_head): keep the states q35_keep may roll
+         * back to; a prefill chunk needs no snapshots and may exceed
+         * Q35_VERIFY_T tokens */
+        q35_forward(toks, T, pos0, out, logitsN, want_head);
+        return;
+    }
+    if (is_q4e()) {
+        /* per-token graph: a multi-token step is bit-identical to single
+         * steps; no rollback snapshots yet (spec decode stays off) */
+        q4e_forward(toks, T, pos0, out, logitsN);
         return;
     }
     int E_ = cfg->n_embd, FF = cfg->n_ff;
@@ -2863,6 +5349,10 @@ static void forward_batch(const int *toks, int T, float *logits)
     }
     if (is_q35()) {
         forward_batch35(toks, T, logits);
+        return;
+    }
+    if (is_q4e()) {
+        forward_batch4e(toks, T, logits);
         return;
     }
     int E_ = cfg->n_embd, FF = cfg->n_ff;
@@ -3481,6 +5971,587 @@ static void ref_mtp35(const int *toks, int T, double *logits)
     free(h); free(rx); free(e); free(cat);
 }
 
+/* qwen4exp in double: the wide-residual twin of q4e_forward, after q4o's
+ * cpu_backend semantics (hc_lo_post / hc_mix / hc_combine, deltanet_conv /
+ * deltanet_step, gated GQA, route_topk / weighted_sum / gated_add for the
+ * MoE, the attention.cpp lightning indexer: raw-key ring, block pooling,
+ * relu scoring, selection and cell-list GQA).  The fused delta-net slices
+ * are read through their row0 offsets in the original file layout; attn_q
+ * stays interleaved [q_h; gate_h] per head like the q35 reference.  The
+ * routed experts are read from the GGUF per expert through the q4e_exps
+ * ranges, like the device correctness path. */
+static void ref4e_mix(weight *wn, weight *wd, weight *wu, const double *res,
+                      double *cur, double *inj, int has_inj)
+{
+    int E_ = cfg->n_embd, hc = q4e_hc, lo = q4e_lo;
+    int nrows = lo + (has_inj ? hc : 0);
+    double inv_hc = 1.0 / hc;
+    double *xn = malloc((size_t)hc * E_ * 8), *l = malloc((size_t)nrows * 8);
+    double *act = malloc((size_t)lo * 8), *gate = malloc((size_t)hc * E_ * 8);
+    if (!xn || !l || !act || !gate)
+        exit(1);
+    const float *gamma = (const float *)weight_host(wn);
+    for (int c = 0; c < hc; c++) {
+        const double *x = res + (size_t)c * E_;
+        double ss = 0;
+        for (int j = 0; j < E_; j++)
+            ss += x[j] * x[j];
+        double inv = 1.0 / sqrt(ss / E_ + (double)cfg->rms_eps);
+        for (int j = 0; j < E_; j++)
+            xn[(size_t)c * E_ + j] = x[j] * inv * gamma[(size_t)c * E_ + j];
+    }
+    ref_w_gemv(wd, xn, l, nrows, hc * E_);
+    for (int j = 0; j < lo; j++) {
+        double v = l[j] * inv_hc;
+        act[j] = v / (1.0 + exp(-v));
+    }
+    if (inj)
+        for (int c = 0; c < hc; c++)
+            inj[c] = l[lo + c] * inv_hc;
+    ref_w_gemv(wu, act, gate, hc * E_, lo);
+    for (int i = 0; i < E_; i++) {
+        double acc = 0;
+        for (int c = 0; c < hc; c++) {
+            size_t o = (size_t)c * E_ + i;
+            acc += xn[o] / (1.0 + exp(-gate[o]));
+        }
+        cur[i] = acc * inv_hc;
+    }
+    free(xn); free(l); free(act); free(gate);
+}
+
+/* route_topk in double (the q4e_route_topk algorithm, double throughout) */
+static void ref4e_route_topk(const double *logits, int n_expert, int k,
+                             int *ids, double *weights)
+{
+    double *probs = malloc((size_t)n_expert * 8);
+    uint8_t *taken = calloc((size_t)n_expert, 1);
+    if (!probs || !taken)
+        exit(1);
+    double max = logits[0];
+    for (int i = 1; i < n_expert; i++)
+        if (logits[i] > max)
+            max = logits[i];
+    double sum = 0.0;
+    for (int i = 0; i < n_expert; i++) {
+        probs[i] = exp(logits[i] - max);
+        sum += probs[i];
+    }
+    double inv = 1.0 / sum;
+    for (int i = 0; i < n_expert; i++)
+        probs[i] *= inv;
+    for (int j = 0; j < k; j++) {
+        int best = n_expert;
+        for (int i = 0; i < n_expert; i++) {
+            if (taken[i])
+                continue;
+            if (best == n_expert || probs[i] > probs[best])
+                best = i;
+        }
+        taken[best] = 1;
+        ids[j] = best;
+        weights[j] = probs[best];
+    }
+    double wsum = 0.0;
+    for (int j = 0; j < k; j++)
+        wsum += weights[j];
+    if (wsum < 6.103515625e-5)
+        wsum = 6.103515625e-5;
+    for (int j = 0; j < k; j++)
+        weights[j] /= wsum;
+    free(probs);
+    free(taken);
+}
+
+/* one expert's slice GEMV in double: read its byte range from the GGUF and
+ * dequantize block by block like ref_w_gemv (F32 rows read directly) */
+static void ref4e_expert_gemv(const q4e_expert_range *r, int e,
+                              const double *x, double *y, int N, int K)
+{
+    uint8_t *bytes = malloc((size_t)r->nbytes);
+    if (!bytes || gguf_tensor_read(gguf, r->ti, (uint64_t)e * r->nbytes,
+                                   bytes, r->nbytes)) {
+        printf("llm ref: cannot read expert %s e%d\n", r->ti->name, e);
+        exit(1);
+    }
+    uint32_t ts = ggml_type_size(r->ti->type);
+    uint32_t bs = ggml_block_size(r->ti->type);
+    int nb = K / (int)bs;
+    float blk[256];
+    for (int i = 0; i < N; i++) {
+        double acc = 0;
+        const uint8_t *row = bytes + (size_t)i * nb * ts;
+        for (int b = 0; b < nb; b++) {
+            if (r->ti->type == GGML_TYPE_F32) {
+                const float *f = (const float *)(row + (size_t)b * ts);
+                for (uint32_t l = 0; l < bs; l++)
+                    acc += (double)f[l] * x[b * bs + l];
+            } else {
+                ggml_dequantize(r->ti->type, row + (size_t)b * ts, blk, bs);
+                for (uint32_t l = 0; l < bs; l++)
+                    acc += (double)blk[l] * x[b * bs + l];
+            }
+        }
+        y[i] = acc;
+    }
+    free(bytes);
+}
+
+/* the MoE mixture in double (q4o moe.cpp forward_stage / forward_reduce):
+ * router top-k, per-expert gate/up -> silu_mul -> down, weighted_sum in
+ * selection order, then the shared expert gated by sigmoid(gate_inp_shexp) */
+static void ref4e_moe(int l, const double *cur, double *moe)
+{
+    int E_ = cfg->n_embd, FF = cfg->n_ff, FSH = q4e_ff_sh;
+    int FFM = FF > FSH ? FF : FSH;
+    int ne = q4e_n_expert, k = q4e_n_used;
+    double *logits = malloc((size_t)ne * 8);
+    double *g = malloc((size_t)FFM * 8), *u = malloc((size_t)FFM * 8);
+    double *h = malloc((size_t)FFM * 8), *d = malloc((size_t)k * E_ * 8);
+    double *sout = malloc((size_t)E_ * 8);
+    int ids[Q4E_MAX_USED];
+    double w[Q4E_MAX_USED];
+    if (!logits || !g || !u || !h || !d || !sout)
+        exit(1);
+    ref_w_gemv(&w_router[l], cur, logits, ne, E_);
+    ref4e_route_topk(logits, ne, k, ids, w);
+    for (int i = 0; i < k; i++) {
+        ref4e_expert_gemv(&q4e_exps[l][0], ids[i], cur, g, FF, E_);
+        ref4e_expert_gemv(&q4e_exps[l][1], ids[i], cur, u, FF, E_);
+        for (int j = 0; j < FF; j++)
+            h[j] = g[j] / (1.0 + exp(-g[j])) * u[j];
+        ref4e_expert_gemv(&q4e_exps[l][2], ids[i], h,
+                          d + (size_t)i * E_, E_, FF);
+    }
+    /* weighted_sum: out[c] = sum_s w[s] * d[s*E+c] */
+    for (int c = 0; c < E_; c++) {
+        double acc = 0;
+        for (int s = 0; s < k; s++)
+            acc += w[s] * d[(size_t)s * E_ + c];
+        moe[c] = acc;
+    }
+    ref_w_gemv(&w_shexp_gate[l], cur, g, FSH, E_);
+    ref_w_gemv(&w_shexp_up[l], cur, u, FSH, E_);
+    for (int j = 0; j < FSH; j++)
+        h[j] = g[j] / (1.0 + exp(-g[j])) * u[j];
+    ref_w_gemv(&w_shexp_down[l], h, sout, E_, FSH);
+    double dot;
+    ref_w_gemv(&w_shexp_ginp[l], cur, &dot, 1, E_);
+    double gs = 1.0 / (1.0 + exp(-dot));
+    for (int c = 0; c < E_; c++)
+        moe[c] += gs * sout[c];
+    free(logits); free(g); free(u); free(h); free(d); free(sout);
+}
+
+/* GQA over a cell list in double: the ref_gqa arithmetic with positions
+ * read through cells[] in selection order (the QSA indexer's cell-list
+ * attention; q4o attention.cpp host GQA) */
+static void ref_gqa_cells(const double *q, const double *Kc, const double *Vc,
+                          const int *cells, int n_sel, double *out)
+{
+    int hd = cfg->head_dim, kv = cfg->n_head_kv;
+    for (int h = 0; h < cfg->n_head; h++) {
+        int kvh = h * kv / cfg->n_head;
+        const double *qh = q + h * hd;
+        double *scores = malloc((size_t)n_sel * sizeof(double));
+        if (!scores)
+            exit(1);
+        double m = -1e300, sum = 0;
+        for (int i = 0; i < n_sel; i++) {
+            const double *kp = Kc + ((size_t)cells[i] * kv + kvh) * hd;
+            double s = 0;
+            for (int d = 0; d < hd; d++)
+                s += kp[d] * qh[d];
+            s *= (double)att_scale;
+            scores[i] = s;
+            if (s > m)
+                m = s;
+        }
+        for (int i = 0; i < n_sel; i++) {
+            scores[i] = exp(scores[i] - m);
+            sum += scores[i];
+        }
+        for (int d = 0; d < hd; d++) {
+            double acc = 0;
+            for (int i = 0; i < n_sel; i++)
+                acc += scores[i] / sum *
+                       Vc[((size_t)cells[i] * kv + kvh) * hd + d];
+            out[h * hd + d] = acc;
+        }
+        free(scores);
+    }
+}
+
+/* partial NeoX rope in double (the ref_rope_part arithmetic on idx_dim
+ * rows: the indexer query / pooled key, q4o rope_neox) */
+static void ref4e_idx_rope(double *x, int heads, int cols, int pos)
+{
+    int half = q35_rot / 2;
+    for (int j = 0; j < half; j++) {
+        double freq = pow((double)cfg->rope_theta,
+                          -(double)(2 * j) / q35_rot);
+        double ang = pos * freq;
+        double c = cos(ang), s = sin(ang);
+        for (int h = 0; h < heads; h++) {
+            double *v = x + (size_t)h * cols;
+            double x0 = v[j], x1 = v[j + half];
+            v[j] = x0 * c - x1 * s;
+            v[j + half] = x0 * s + x1 * c;
+        }
+    }
+}
+
+/* the PLE n-gram path in double (the q4e_ple_forward host path, q4o
+ * ple.cpp): gather + dequant the n-gram rows from the table shard,
+ * key/value GEMV, per-stream rmsnorm / gate / dilated conv over the shared
+ * window pconv, all accumulation double.  phist is the token history. */
+static void ref4e_ple(int l, double *res, double *pconv, const int32_t *phist)
+{
+    int E_ = cfg->n_embd, hc = q4e_hc, HCD = hc * E_;
+    int hd = q4e_ple_dim, nh = q4e_ple_nheads;
+    int K = q4e_ple_conv, dil = q4e_ple_ngram, hist = (K - 1) * dil;
+    double eps = cfg->rms_eps;
+    uint32_t ctx[Q4E_MAX_NGRAM], rows[Q4E_MAX_HEADS];
+    q4e_ple_context(q4e_ple_ngram, q4e_ple_eos, phist, ctx);
+    q4e_ple_rows(q4e_ple_ngram, q4e_ple_hpn, q4e_ple_mult, q4e_ple_hoff,
+                 q4e_ple_hvocab, ctx, rows);
+    double *emb = malloc((size_t)E_ * 8), *key = malloc((size_t)HCD * 8);
+    double *val = malloc((size_t)E_ * 8), *gated = malloc((size_t)HCD * 8);
+    double *normed = malloc((size_t)HCD * 8), *co = malloc((size_t)HCD * 8);
+    float *cw = malloc((size_t)K * HCD * 4);
+    uint32_t bs = ggml_block_size(w_ple_emb.ti->type);
+    uint32_t tsz = ggml_type_size(w_ple_emb.ti->type);
+    uint64_t rb = (uint64_t)hd / bs * tsz;
+    uint8_t *raw = malloc((size_t)rb);
+    if (!emb || !key || !val || !gated || !normed || !co || !cw || !raw)
+        exit(1);
+    /* gather: dequantize block by block like ref_emb_row */
+    int nb = hd / (int)bs;
+    float blk[256];
+    for (int h = 0; h < nh; h++) {
+        if (gguf_tensor_read(gguf_ple, w_ple_emb.ti,
+                             (uint64_t)rows[h] * rb, raw, rb)) {
+            printf("llm ref: PLE row read failed (%u)\n", rows[h]);
+            exit(1);
+        }
+        for (int b = 0; b < nb; b++) {
+            if (w_ple_emb.ti->type == GGML_TYPE_F32)
+                memcpy(blk, raw + (size_t)b * tsz, (size_t)bs * 4);
+            else
+                ggml_dequantize(w_ple_emb.ti->type, raw + (size_t)b * tsz,
+                                blk, bs);
+            for (uint32_t j = 0; j < bs; j++)
+                emb[(size_t)h * hd + b * bs + j] = blk[j];
+        }
+    }
+    ref_w_gemv(&w_ple_key[l], emb, key, HCD, E_);
+    ref_w_gemv(&w_ple_value[l], emb, val, E_, E_);
+    const float *nk = (const float *)weight_host(&w_ple_nk[l]);
+    const float *nq = (const float *)weight_host(&w_ple_nq[l]);
+    const float *nc = (const float *)weight_host(&w_ple_nc[l]);
+    double inv_sqrt = 1.0 / sqrt((double)E_);
+    for (int c = 0; c < hc; c++) {
+        size_t o = (size_t)c * E_;
+        double ss = 0, sq = 0;
+        for (int i = 0; i < E_; i++) {
+            ss += key[o + i] * key[o + i];
+            sq += res[o + i] * res[o + i];
+        }
+        double ik = 1.0 / sqrt(ss / E_ + eps);
+        double iq = 1.0 / sqrt(sq / E_ + eps);
+        double acc = 0;
+        for (int i = 0; i < E_; i++)
+            acc += (key[o + i] * ik * nk[o + i]) *
+                   (res[o + i] * iq * nq[o + i]);
+        double sc = acc * inv_sqrt;
+        double mag = sqrt(fabs(sc) > 1e-6 ? fabs(sc) : 1e-6);
+        double g = 1.0 / (1.0 + exp(-(sc < 0 ? -mag : (sc > 0 ? mag : 0))));
+        for (int i = 0; i < E_; i++)
+            gated[o + i] = val[i] * g;
+    }
+    for (int c = 0; c < hc; c++) {
+        size_t o = (size_t)c * E_;
+        double ss = 0;
+        for (int i = 0; i < E_; i++)
+            ss += gated[o + i] * gated[o + i];
+        double inv = 1.0 / sqrt(ss / E_ + eps);
+        for (int i = 0; i < E_; i++)
+            normed[o + i] = gated[o + i] * inv * nc[o + i];
+    }
+    if (!q4e_ple_convw(l, cw))
+        exit(1);
+    for (int c = 0; c < HCD; c++) {
+        const float *w = cw + (size_t)c * K;
+        const double *wn = pconv + (size_t)c * hist;
+        double sum = 0;
+        for (int k = 0; k < K; k++) {
+            int j = hist - (K - 1 - k) * dil;
+            sum += w[k] * (j == hist ? normed[c] : wn[j]);
+        }
+        co[c] = sum / (1.0 + exp(-sum));
+    }
+    for (int i = 0; i < HCD; i++)
+        res[i] += gated[i] + co[i];
+    for (int c = 0; c < HCD; c++) {
+        double *wn = pconv + (size_t)c * hist;
+        for (int j = 0; j + 1 < hist; j++)
+            wn[j] = wn[j + 1];
+        wn[hist - 1] = normed[c];
+    }
+    free(emb); free(key); free(val); free(gated); free(normed); free(co);
+    free(cw); free(raw);
+}
+
+/* one layer at position pos over the hc-stream residual res; rK/rV hold
+ * [n_attn][T][KD] attention caches, cst/sst the layer's delta-net state,
+ * iring/ipool the QSA indexer's raw-key ring / pooled-block cache (NULL on
+ * delta layers), pconv/phist the shared PLE conv window / token history */
+static void ref4e_layer(int l, double *res, double *rK, double *rV,
+                        double *cst, double *sst, double *iring, double *ipool,
+                        double *pconv, const int32_t *phist, int pos, int T)
+{
+    int E_ = cfg->n_embd, hc = q4e_hc;
+    int nh = cfg->n_head, nkv = cfg->n_head_kv, hd = cfg->head_dim;
+    int QD = nh * hd, KD = nkv * hd;
+    int S = q35_S, Hk = q35_hk, Hv = q35_hv, K = q35_conv_k;
+    int C = (2 * Hk + Hv) * S, VD = Hv * S;
+    double eps = cfg->rms_eps;
+    double *cur = malloc((size_t)E_ * 8), *blk = malloc((size_t)E_ * 8);
+    double inj[Q4E_MAX_HC];
+    if (!cur || !blk)
+        exit(1);
+    /* PLE over the residual before the hc_attn mix (the host path) */
+    if (q4e_ple_ngram && q4e_ple_layer[l] && !getenv("LLM_Q4E_PLE_OFF"))
+        ref4e_ple(l, res, pconv, phist);
+    ref4e_mix(&w_hc_attn_norm[l], &w_hc_attn_down[l], &w_hc_attn_up[l],
+              res, cur, inj, 1);
+    if (q4e_rec[l]) {
+        const float *cw = (const float *)weight_host(&w_ssm_conv[l]);
+        const float *dt = (const float *)weight_host(&w_ssm_dt[l]);
+        const float *a = (const float *)weight_host(&w_ssm_a[l]);
+        double *qkv = malloc((size_t)C * 8), *cv = malloc((size_t)C * 8);
+        double *z = malloc((size_t)VD * 8), *o = malloc((size_t)VD * 8);
+        double *al = malloc((size_t)Hv * 8), *be = malloc((size_t)Hv * 8);
+        if (!qkv || !cv || !z || !o || !al || !be)
+            exit(1);
+        ref_w_gemv(&w_ssm_qkv[l], cur, qkv, C, E_);
+        ref_w_gemv(&w_ssm_z[l], cur, z, VD, E_);
+        ref_w_gemv(&w_ssm_beta[l], cur, be, Hv, E_);
+        ref_w_gemv(&w_ssm_alpha[l], cur, al, Hv, E_);
+        /* conv over the last K inputs, then shift the window */
+        for (int c = 0; c < C; c++) {
+            double *st = cst + (size_t)c * (K - 1);
+            double s = qkv[c] * cw[c * K + K - 1];
+            for (int k = 0; k < K - 1; k++)
+                s += st[k] * cw[c * K + k];
+            for (int k = 0; k + 1 < K - 1; k++)
+                st[k] = st[k + 1];
+            st[K - 2] = qkv[c];
+            cv[c] = s / (1.0 + exp(-s));
+        }
+        /* l2-normalize each key-head row of q and of k */
+        for (int hh = 0; hh < 2 * Hk; hh++) {
+            double *v = cv + (size_t)hh * S, ss = 0;
+            for (int i = 0; i < S; i++)
+                ss += v[i] * v[i];
+            double inv = 1.0 / sqrt(ss + eps);
+            for (int i = 0; i < S; i++)
+                v[i] *= inv;
+        }
+        /* gated delta rule; value head h reads key head h % Hk */
+        for (int h = 0; h < Hv; h++) {
+            const double *qh = cv + (size_t)(h % Hk) * S;
+            const double *kh = cv + (size_t)(Hk + h % Hk) * S;
+            const double *vh = cv + (size_t)(2 * Hk + h) * S;
+            double x = al[h] + dt[h];
+            double g = (x > 20.0 ? x : log(1.0 + exp(x))) * a[h];
+            double decay = exp(g), b = 1.0 / (1.0 + exp(-be[h]));
+            double *Sm = sst + (size_t)h * S * S;   /* [j*S+i] = S[i][j] */
+            for (int j = 0; j < S; j++) {
+                double *col = Sm + (size_t)j * S, sk = 0;
+                for (int i = 0; i < S; i++) {
+                    col[i] *= decay;
+                    sk += col[i] * kh[i];
+                }
+                double d = b * (vh[j] - sk), acc = 0;
+                for (int i = 0; i < S; i++) {
+                    col[i] += kh[i] * d;
+                    acc += col[i] * qh[i];
+                }
+                o[h * S + j] = acc / sqrt((double)S);
+            }
+        }
+        ref_rms(o, &w_ssm_norm[l], o, Hv, S);
+        for (int i = 0; i < VD; i++)
+            o[i] *= z[i] / (1.0 + exp(-z[i]));
+        ref_w_gemv(&w_ssm_out[l], o, blk, E_, VD);
+        free(qkv); free(cv); free(z); free(o); free(al); free(be);
+    } else {
+        double *qg = malloc((size_t)2 * QD * 8), *q = malloc((size_t)QD * 8);
+        double *ra = malloc((size_t)QD * 8);
+        if (!qg || !q || !ra)
+            exit(1);
+        size_t kvoff = (size_t)q4e_slot[l] * T * KD;
+        double *kt = rK + kvoff + (size_t)pos * KD;
+        double *vt = rV + kvoff + (size_t)pos * KD;
+        ref_w_gemv(&w_q[l], cur, qg, 2 * QD, E_);
+        ref_w_gemv(&w_k[l], cur, kt, KD, E_);
+        ref_w_gemv(&w_v[l], cur, vt, KD, E_);
+        for (int h = 0; h < nh; h++)
+            memcpy(q + (size_t)h * hd, qg + (size_t)h * 2 * hd,
+                   (size_t)hd * 8);
+        ref_rms(q, &w_q_norm[l], q, nh, hd);
+        ref_rms(kt, &w_k_norm[l], kt, nkv, hd);
+        ref_rope_part(q, nh, nh, pos);
+        ref_rope_part(kt, nkv, nkv, pos);
+        /* lightning indexer in double (the q4e_idx_attend host path):
+         * raw-key ring, block pooling at the block's first position,
+         * relu scores, selection; scores are computed in double but
+         * compared as float, the precision the host path selects on */
+        int kpool = q4e_kpool[l], D = q4e_idx_dim, IH = q4e_idx_heads;
+        int n_cells = pos + 1, n_pool = n_cells / kpool;
+        double *kraw = malloc((size_t)D * 8);
+        double *qidx = malloc((size_t)D * IH * 8);
+        if (!kraw || !qidx)
+            exit(1);
+        ref_w_gemv(&w_idx_k[l], cur, kraw, D, E_);
+        memcpy(iring + (size_t)(pos % (2 * kpool)) * D, kraw,
+               (size_t)D * 8);
+        if (n_cells % kpool == 0) {
+            int p = n_pool - 1;
+            const double *raw = iring +
+                                (size_t)((p * kpool) % (2 * kpool)) * D;
+            double *mean = ipool + (size_t)p * D;
+            for (int i = 0; i < D; i++) {
+                double m = 0;
+                for (int j = 0; j < kpool; j++)
+                    m += raw[(size_t)j * D + i];
+                mean[i] = m / kpool;
+            }
+            ref_rms(mean, &w_idx_kn[l], mean, 1, D);
+            ref4e_idx_rope(mean, 1, D, p * kpool);
+        }
+        if (getenv("LLM_Q4E_IDX_OFF") ||
+            n_pool <= q4e_idx_topk / kpool) {
+            /* identity: full causal attention, every cell ascending */
+            ref_gqa(q, rK + kvoff, rV + kvoff, ra, pos + 1);
+        } else {
+            ref_w_gemv(&w_idx_q[l], cur, qidx, D * IH, E_);
+            for (int h = 0; h < IH; h++)
+                ref_rms(qidx + (size_t)h * D, &w_idx_qn[l],
+                        qidx + (size_t)h * D, 1, D);
+            ref4e_idx_rope(qidx, IH, D, pos);
+            double w_idx = 1.0 / sqrt((double)D);
+            float *fs = malloc((size_t)n_pool * 4);
+            int *cells = malloc((size_t)(q4e_idx_topk + kpool - 1 +
+                                         Q4E_RECENCY_BLOCKS * kpool) *
+                                sizeof(int));
+            if (!fs || !cells)
+                exit(1);
+            for (int p = 0; p < n_pool; p++) {
+                const double *kp = ipool + (size_t)p * D;
+                double acc = 0;
+                for (int h = 0; h < IH; h++) {
+                    const double *qh = qidx + (size_t)h * D;
+                    double dot = 0;
+                    for (int i = 0; i < D; i++)
+                        dot += kp[i] * qh[i];
+                    acc += (dot > 0 ? dot : 0) * w_idx;
+                }
+                fs[p] = (float)acc;
+            }
+            int n_sel = 0;
+            q4e_idx_select(fs, n_pool, kpool, q4e_idx_topk, n_cells,
+                           cells, &n_sel);
+            ref_gqa_cells(q, rK + kvoff, rV + kvoff, cells, n_sel, ra);
+            free(fs); free(cells);
+        }
+        free(kraw); free(qidx);
+        for (int h = 0; h < nh; h++)
+            for (int d = 0; d < hd; d++) {
+                double gt = qg[(size_t)h * 2 * hd + hd + d];
+                ra[h * hd + d] /= 1.0 + exp(-gt);
+            }
+        ref_w_gemv(&w_o[l], ra, blk, E_, QD);
+        free(qg); free(q); free(ra);
+    }
+    for (int c = 0; c < hc; c++) {
+        double w = 2.0 / (1.0 + exp(-inj[c]));
+        for (int i = 0; i < E_; i++)
+            res[(size_t)c * E_ + i] += blk[i] * w;
+    }
+    ref4e_mix(&w_hc_ffn_norm[l], &w_hc_ffn_down[l], &w_hc_ffn_up[l],
+              res, cur, inj, 1);
+    /* MoE mixture: router top-k, routed experts, shared expert */
+    ref4e_moe(l, cur, blk);
+    for (int c = 0; c < hc; c++) {
+        double w = 2.0 / (1.0 + exp(-inj[c]));
+        for (int i = 0; i < E_; i++)
+            res[(size_t)c * E_ + i] += blk[i] * w;
+    }
+    free(cur); free(blk);
+}
+
+/* the qwen4exp trunk over T tokens from position 0; logits of the last one */
+static void ref_forward4e(const int *toks, int T, double *logits)
+{
+    int E_ = cfg->n_embd, hc = q4e_hc;
+    int KD = cfg->n_head_kv * cfg->head_dim;
+    size_t cf = q35_conv_floats(), sf = q35_ssm_floats();
+    double *res = malloc((size_t)hc * E_ * 8);
+    double *cur = malloc((size_t)E_ * 8);
+    double *rK = calloc((size_t)q35_n_attn * T * KD, 8);
+    double *rV = calloc((size_t)q35_n_attn * T * KD, 8);
+    double *cst = calloc((size_t)q35_n_rec * cf + 1, 8);
+    double *sst = calloc((size_t)q35_n_rec * sf + 1, 8);
+    /* indexer caches: per-QSA-layer raw-key ring (2*kpool rows) and
+     * pooled-block cache, packed at per-layer offsets (kpool varies) */
+    size_t roff[Q4E_MAX_LAYERS], poff[Q4E_MAX_LAYERS];
+    size_t rsz = 0, psz = 0;
+    for (int l = 0; l < cfg->n_layers; l++) {
+        if (q4e_rec[l])
+            continue;
+        roff[l] = rsz;
+        rsz += (size_t)2 * q4e_kpool[l] * q4e_idx_dim;
+        poff[l] = psz;
+        psz += (size_t)(T / q4e_kpool[l] + 1) * q4e_idx_dim;
+    }
+    double *ri = calloc(rsz + 1, 8), *rp = calloc(psz + 1, 8);
+    /* the shared PLE conv window and the token history (q4o PleState /
+     * ple_hist_), reset at position 0 like the device path */
+    size_t ph = (size_t)(q4e_ple_conv - 1) * q4e_ple_ngram;
+    double *pconv = q4e_ple_ngram ?
+                    calloc((size_t)hc * E_ * ph + 1, 8) : NULL;
+    int32_t phist[Q4E_MAX_NGRAM];
+    for (int s = 0; s < Q4E_MAX_NGRAM; s++)
+        phist[s] = -1;
+    if (!res || !cur || !rK || !rV || !cst || !sst || !ri || !rp ||
+        (q4e_ple_ngram && !pconv))
+        exit(1);
+    for (int t = 0; t < T; t++) {
+        ref_emb_row(toks[t], res);
+        for (int c = 1; c < hc; c++)
+            memcpy(res + (size_t)c * E_, res, (size_t)E_ * 8);
+        if (q4e_ple_ngram) {
+            for (int s = q4e_ple_ngram - 1; s > 0; s--)
+                phist[s] = phist[s - 1];
+            phist[0] = toks[t];
+        }
+        for (int l = 0; l < cfg->n_layers; l++) {
+            double *lc = q4e_rec[l] ? cst + (size_t)q4e_slot[l] * cf : NULL;
+            double *ls = q4e_rec[l] ? sst + (size_t)q4e_slot[l] * sf : NULL;
+            double *lr = q4e_rec[l] ? NULL : ri + roff[l];
+            double *lp = q4e_rec[l] ? NULL : rp + poff[l];
+            ref4e_layer(l, res, rK, rV, lc, ls, lr, lp, pconv, phist, t, T);
+        }
+    }
+    ref4e_mix(&w_ohc_norm, &w_ohc_down, &w_ohc_up, res, cur, NULL, 0);
+    weight *head = w_output.ti ? &w_output : &w_emb;
+    ref_w_gemv(head, cur, logits, cfg->n_vocab, E_);
+    free(res); free(cur); free(rK); free(rV); free(cst); free(sst);
+    free(ri); free(rp); free(pconv);
+}
+
 static void ref_forward(const int *toks, int T, double *logits)
 {
     if (is_g4()) {
@@ -3489,6 +6560,10 @@ static void ref_forward(const int *toks, int T, double *logits)
     }
     if (is_q35()) {
         ref_forward35(toks, T, logits, NULL);
+        return;
+    }
+    if (is_q4e()) {
+        ref_forward4e(toks, T, logits);
         return;
     }
     int E_ = cfg->n_embd, FF = cfg->n_ff;
@@ -3568,8 +6643,9 @@ static void ref_forward(const int *toks, int T, double *logits)
 
 static int kv_alloc(int with_batch, int T)
 {
-    /* qwen35: KV slots for the full attention layers (and MTP block) only */
-    size_t kvn = (size_t)(is_q35() ? q35_n_attn + q35_mtp : cfg->n_layers) *
+    /* qwen35 / qwen4exp: KV slots for the full attention layers only */
+    size_t kvn = (size_t)((is_q35() || is_q4e()) ?
+                          q35_n_attn + q35_mtp : cfg->n_layers) *
                  kv_layer_stride();
     dK = allocf(kvn);
     dV = allocf(kvn);
@@ -3580,7 +6656,7 @@ static int kv_alloc(int with_batch, int T)
     dx = allocf(E_); dxn = allocf(E_); dq = allocf(QD);
     dqkv = allocf(QD + 2 * KD);
     dao = allocf(QD); dao2 = allocf(E_); dx2 = allocf(E_);
-    dxn2 = allocf(E_); dgate = allocf(FF); dup = allocf(FF);
+    dxn2 = allocf(E_); dgate = allocf(FF); d_up = allocf(FF);
     dgu = allocf(2 * FF); dhid = allocf(FF);
     dff = allocf(E_); dxa = allocf(E_); dxb = allocf(E_);
     dlogits = allocf(cfg->n_vocab);
@@ -3645,8 +6721,8 @@ static int kv_alloc(int with_batch, int T)
         d_ple_scale = upload_const(sqrtf((float)g4_ple / 2.0f), 8 * LP);
         d_ones4 = upload_const(1.0f, cfg->n_head_kv * cfg->head_dim);
     }
-    if (is_q35()) {
-        /* q35_forward runs on the batch scratch: it needs T-row buffers */
+    if (is_q35() || is_q4e()) {
+        /* q35_forward / q4e_forward run on the batch scratch: T-row buffers */
         if (!with_batch)
             return 0;
         int C = (2 * q35_hk + q35_hv) * q35_S, VD = q35_hv * q35_S;
@@ -3663,7 +6739,7 @@ static int kv_alloc(int with_batch, int T)
         q35_ssm_snap = allocf((size_t)q35_n_rec * (Q35_VERIFY_T - 1) *
                               q35_ssm_floats() + 1);
         q35_last_T = 0;
-        if (q35_mtp) {
+        if (is_q35() && q35_mtp) {
             q35_hrows = allocf((size_t)T * E_);
             q35_hprev = allocf((size_t)E_);
             q35_hin = allocf((size_t)T * E_);
@@ -3671,21 +6747,149 @@ static int kv_alloc(int with_batch, int T)
             CHECK(kuMemsetD32(q35_hprev, 0, (size_t)E_));
         }
         /* prompt-reuse checkpoints: LLM_CKPT of them (0 keeps only the
-         * live state) */
-        const char *cn = getenv("LLM_CKPT");
-        q35_n_ck = cn ? atoi(cn) : 4;
-        if (q35_n_ck < 0)
-            q35_n_ck = 0;
-        if (q35_n_ck > Q35_CKPT_MAX)
-            q35_n_ck = Q35_CKPT_MAX;
-        for (int i = 0; i < q35_n_ck; i++) {
-            q35_ck[i].pos = 0;
-            q35_ck[i].conv = allocf((size_t)q35_n_rec * q35_conv_floats() + 1);
-            q35_ck[i].ssm = allocf((size_t)q35_n_rec * q35_ssm_floats() + 1);
-            q35_ck[i].h = q35_mtp ? allocf((size_t)E_) : 0;
+         * live state); qwen4exp has no checkpoint resume yet (stage 1) */
+        if (is_q35()) {
+            const char *cn = getenv("LLM_CKPT");
+            q35_n_ck = cn ? atoi(cn) : 4;
+            if (q35_n_ck < 0)
+                q35_n_ck = 0;
+            if (q35_n_ck > Q35_CKPT_MAX)
+                q35_n_ck = Q35_CKPT_MAX;
+            for (int i = 0; i < q35_n_ck; i++) {
+                q35_ck[i].pos = 0;
+                q35_ck[i].conv = allocf((size_t)q35_n_rec * q35_conv_floats() + 1);
+                q35_ck[i].ssm = allocf((size_t)q35_n_rec * q35_ssm_floats() + 1);
+                q35_ck[i].h = q35_mtp ? allocf((size_t)E_) : 0;
+            }
         }
         q35_live = -1;
         q35_mtp_cov = 0;
+    }
+    if (is_q4e()) {
+        /* wide residual planes + the host mirrors the hc ops run on */
+        int HCD = q4e_hc * E_;
+        q4e_res = allocf((size_t)HCD);
+        q4e_xn = allocf((size_t)HCD);
+        q4e_dlo = allocf((size_t)q4e_lo + q4e_hc);
+        q4e_act = allocf((size_t)q4e_lo);
+        q4e_gate = allocf((size_t)HCD);
+        q4e_hres = malloc((size_t)HCD * 4);
+        q4e_hxn = malloc((size_t)HCD * 4);
+        q4e_hgate = malloc((size_t)HCD * 4);
+        q4e_hcur = malloc((size_t)E_ * 4);
+        q4e_hblk = malloc((size_t)E_ * 4);
+        q4e_hlo = malloc((size_t)(q4e_lo + q4e_hc) * 4);
+        q4e_hact = malloc((size_t)q4e_lo * 4);
+        if (!q4e_hres || !q4e_hxn || !q4e_hgate || !q4e_hcur || !q4e_hblk ||
+            !q4e_hlo || !q4e_hact) {
+            printf("llm: oom qwen4exp scratch\n");
+            return 0;
+        }
+        /* MoE correctness-path scratch: one expert's gate+up F32 rows (the
+         * down rows reuse the front), the projection vectors sized for the
+         * larger of routed / shared FF, and the host gather buffers */
+        int FFM = cfg->n_ff > q4e_ff_sh ? cfg->n_ff : q4e_ff_sh;
+        int MO = 2 * FFM > E_ ? 2 * FFM : E_;
+        q4e_mw = allocf((size_t)2 * E_ * cfg->n_ff);
+        q4e_mo = allocf((size_t)2 * FFM);
+        q4e_mh = allocf((size_t)FFM);
+        q4e_md = allocf((size_t)E_);
+        q4e_ml = allocf((size_t)q4e_n_expert);
+        q4e_hf = malloc((size_t)2 * E_ * cfg->n_ff * 4);
+        q4e_ho = malloc((size_t)MO * 4);
+        q4e_hh = malloc((size_t)FFM * 4);
+        q4e_hd = malloc((size_t)q4e_n_used * E_ * 4);
+        q4e_hmoe = malloc((size_t)E_ * 4);
+        q4e_hlog = malloc((size_t)q4e_n_expert * 4);
+        /* q4e_hraw holds a whole [gate][up][down] expert slot: the stage-9
+         * quantized path gathers the three GGUF slices into the pool layout
+         * before the single HtoD (the F32 path still reads one part at a
+         * time into its front) */
+        uint64_t raw = 0;
+        int any_iq = 0;
+        for (int l = 0; l < cfg->n_layers; l++) {
+            uint64_t slotb = q4e_exps[l][0].nbytes + q4e_exps[l][1].nbytes +
+                             q4e_exps[l][2].nbytes;
+            if (slotb > raw)
+                raw = slotb;
+            if (q4e_iq_layer(l))
+                any_iq = 1;
+        }
+        q4e_hraw = malloc((size_t)raw);
+        if (!q4e_hf || !q4e_ho || !q4e_hh || !q4e_hd || !q4e_hmoe ||
+            !q4e_hlog || !q4e_hraw) {
+            printf("llm: oom qwen4exp MoE scratch\n");
+            return 0;
+        }
+        /* stage-9 i-quant GEMV: quantized expert staging + uploaded codebook
+         * (only when the kernel and IQ2_S experts are both present) */
+        if (f_iq2s_gemv && any_iq) {
+            CHECK(kuMemAlloc(&q4e_mq, (size_t)raw));
+            CHECK(kuMemAlloc(&d_iq2s_grid, 8192));
+            CHECK(kuMemcpyHtoD(d_iq2s_grid, ggml_iq2s_grid(), 8192));
+        }
+        /* lightning-indexer state (stage 4): per-QSA-layer raw-key ring
+         * (2*kpool rows) and pooled-block cache, the projection outputs and
+         * the cell-list gather buffers.  n_sel <= top_k + kpool - 1 +
+         * Q4E_RECENCY_BLOCKS*kpool (top blocks + tail + forced recency). */
+        int kpm = 0;
+        for (int l = 0; l < cfg->n_layers; l++)
+            if (!q4e_rec[l] && q4e_kpool[l] > kpm)
+                kpm = q4e_kpool[l];
+        q4e_cells_max = q4e_idx_topk + kpm - 1 + Q4E_RECENCY_BLOCKS * kpm;
+        for (int l = 0; l < cfg->n_layers; l++) {
+            if (q4e_rec[l])
+                continue;
+            int kp = q4e_kpool[l];
+            q4e_iring[l] = malloc((size_t)2 * kp * q4e_idx_dim * 4);
+            q4e_ipool[l] = calloc((size_t)(ctx_max / kp + 1) * q4e_idx_dim, 4);
+            if (!q4e_iring[l] || !q4e_ipool[l]) {
+                printf("llm: oom qwen4exp indexer state\n");
+                return 0;
+            }
+        }
+        q4e_ik = allocf((size_t)q4e_idx_dim);
+        q4e_iq = allocf((size_t)q4e_idx_dim * q4e_idx_heads);
+        q4e_gK = allocf((size_t)q4e_cells_max * KD);
+        q4e_gV = allocf((size_t)q4e_cells_max * KD);
+        q4e_hik = malloc((size_t)q4e_idx_dim * 4);
+        q4e_hiq = malloc((size_t)q4e_idx_dim * q4e_idx_heads * 4);
+        q4e_hscore = malloc((size_t)(ctx_max / 2 + 1) * 4);
+        q4e_hcells = malloc((size_t)q4e_cells_max * sizeof(int));
+        if (!q4e_hik || !q4e_hiq || !q4e_hscore || !q4e_hcells) {
+            printf("llm: oom qwen4exp indexer scratch\n");
+            return 0;
+        }
+        /* PLE n-gram scratch (stage 6): the shared conv window and history,
+         * the gathered rows / GEMV staging and the host gate/conv buffers */
+        if (q4e_ple_ngram) {
+            size_t hist = (size_t)(q4e_ple_conv - 1) * q4e_ple_ngram;
+            uint32_t bs = ggml_block_size(w_ple_emb.ti->type);
+            uint32_t tsz = ggml_type_size(w_ple_emb.ti->type);
+            q4e_ple_dx = allocf((size_t)E_);
+            q4e_ple_kd = allocf((size_t)HCD);
+            q4e_ple_vd = allocf((size_t)E_);
+            q4e_ple_convst = calloc((size_t)HCD * hist, 4);
+            q4e_ple_embf = malloc((size_t)E_ * 4);
+            q4e_ple_kh = malloc((size_t)HCD * 4);
+            q4e_ple_vh = malloc((size_t)E_ * 4);
+            q4e_ple_kn = malloc((size_t)HCD * 4);
+            q4e_ple_qn = malloc((size_t)HCD * 4);
+            q4e_ple_g = malloc((size_t)HCD * 4);
+            q4e_ple_n = malloc((size_t)HCD * 4);
+            q4e_ple_co = malloc((size_t)HCD * 4);
+            q4e_ple_cw = malloc((size_t)q4e_ple_conv * HCD * 4);
+            q4e_ple_raw = malloc((size_t)q4e_ple_dim / bs * tsz);
+            if (!q4e_ple_convst || !q4e_ple_embf || !q4e_ple_kh ||
+                !q4e_ple_vh || !q4e_ple_kn || !q4e_ple_qn || !q4e_ple_g ||
+                !q4e_ple_n || !q4e_ple_co || !q4e_ple_cw || !q4e_ple_raw) {
+                printf("llm: oom qwen4exp PLE scratch\n");
+                return 0;
+            }
+            q4e_ple_reset();
+        }
+        /* expert hot-cache pool + prefetch (LLM_EXPERT_POOL_MB; 0 = off) */
+        q4e_pool_init_env();
     }
     return 1;
 }
@@ -3693,7 +6897,7 @@ static int kv_alloc(int with_batch, int T)
 static void dev_free(int with_batch)
 {
     CUdeviceptr ps[] = { dK, dV, dx, dxn, dq, dqkv, dao, dao2, dx2, dxn2,
-        dgate, dup, dgu, dhid, dff, dxa, dxb, dlogits, d_ff_ones, d_escale };
+        dgate, d_up, dgu, dhid, dff, dxa, dxb, dlogits, d_ff_ones, d_escale };
     for (size_t i = 0; i < sizeof(ps) / sizeof(ps[0]); i++)
         CHECK(kuMemFree(ps[i]));
     if (d_rope_cs) {
@@ -3708,7 +6912,7 @@ static void dev_free(int with_batch)
         CHECK(kuMemFree(d_ple_src));
         d_ple_src = 0;
     }
-    if (is_q35()) {
+    if (is_q35() || is_q4e()) {
         CUdeviceptr qs[] = { q35_conv, q35_ssm, bc35, bz35, bal35, bbe35,
                              bo35, bqg35, q35_conv_snap, q35_ssm_snap };
         for (size_t i = 0; i < sizeof(qs) / sizeof(qs[0]); i++)
@@ -3730,6 +6934,27 @@ static void dev_free(int with_batch)
         memset(q35_ck, 0, sizeof(q35_ck));
         q35_n_ck = 0;
         q35_live = -1;
+    }
+    if (is_q4e()) {
+        CUdeviceptr es[] = { q4e_res, q4e_xn, q4e_dlo, q4e_act, q4e_gate,
+                             q4e_mw, q4e_mo, q4e_mh, q4e_md, q4e_ml,
+                             q4e_ik, q4e_iq, q4e_gK, q4e_gV };
+        for (size_t i = 0; i < sizeof(es) / sizeof(es[0]); i++)
+            CHECK(kuMemFree(es[i]));
+        q4e_res = q4e_xn = q4e_dlo = q4e_act = q4e_gate = 0;
+        q4e_mw = q4e_mo = q4e_mh = q4e_md = q4e_ml = 0;
+        q4e_ik = q4e_iq = q4e_gK = q4e_gV = 0;
+        if (q4e_mq) {
+            CHECK(kuMemFree(q4e_mq));
+            CHECK(kuMemFree(d_iq2s_grid));
+            q4e_mq = d_iq2s_grid = 0;
+        }
+        if (q4e_ple_dx) {
+            CHECK(kuMemFree(q4e_ple_dx));
+            CHECK(kuMemFree(q4e_ple_kd));
+            CHECK(kuMemFree(q4e_ple_vd));
+            q4e_ple_dx = q4e_ple_kd = q4e_ple_vd = 0;
+        }
     }
     if (with_batch) {
         CUdeviceptr bs[] = { bx, bxn, bq, bqkv, bao, bx2, bxn2, bg, bu,
@@ -3777,6 +7002,14 @@ static int kuda_setup(const char *cubin_path)
     }
     CHECK(kuCtxCreate(&ctx_handle, 0, dev));
     CHECK(kuStreamCreate(&stream, KU_STREAM_DEFAULT));
+#ifdef LLM_HOST
+    /* host selftest: a prebuilt cubin may predate kernels (the qwen35 /
+     * qwen4exp delta-net ops).  LLM_SIM_OPS=1 loads the sim descriptor with
+     * the current C twins instead of the binary image. */
+    if (getenv("LLM_SIM_OPS"))
+        CHECK(kuModuleLoadData(&mod_handle, &kuda_sim_module_ops));
+    else
+#endif
     CHECK(kuModuleLoad(&mod_handle, cubin_path));
     CUmodule mod = mod_handle;
     CHECK(kuModuleGetFunction(&f_rms, mod, "rmsnorm"));
@@ -3790,7 +7023,7 @@ static int kuda_setup(const char *cubin_path)
     CHECK(kuModuleGetFunction(&f_gqa, mod, "attention_decode_gqa"));
     if (E.attn_softcap > 0)
         CHECK(kuModuleGetFunction(&f_gqa_sc, mod, "attention_decode_gqa_sc"));
-    if (is_q35()) {
+    if (is_q35() || is_q4e()) {
         static const struct { CUfunction *f; const char *name; } q35k[] = {
             { &f_ssm_conv, "ssm_conv_silu" }, { &f_gdn, "gdn_step" },
             { &f_rope_part, "rope_neox_part" },
@@ -3799,8 +7032,8 @@ static int kuda_setup(const char *cubin_path)
         for (unsigned i = 0; i < sizeof(q35k) / sizeof(q35k[0]); i++)
             if (kuModuleGetFunction(q35k[i].f, mod, q35k[i].name) !=
                 KUDA_SUCCESS) {
-                printf("llm: qwen35 needs kernel %s, absent from %s\n",
-                       q35k[i].name, cubin_path);
+                printf("llm: %s needs kernel %s, absent from %s\n",
+                       ad->arch, q35k[i].name, cubin_path);
                 return 0;
             }
     }
@@ -3845,6 +7078,7 @@ static int kuda_setup(const char *cubin_path)
         { &f_q6k_gemvc3, "q6k_gemvc3" },
         { &f_add_rms_rows, "add_rmsnorm_rows" },
         { &f_gqa_rows, "attention_decode_gqa_rows" },
+        { &f_iq2s_gemv, "iq2s_gemv" },
     };
     for (unsigned i = 0; i < sizeof(opt) / sizeof(opt[0]); i++)
         if (kuModuleGetFunction(opt[i].f, mod, opt[i].name) != KUDA_SUCCESS)
@@ -4145,14 +7379,16 @@ static int generate_ids(const int32_t *ids, int n_ids, const llm_params *p,
      * anyway (same output, no speedup: for checks on the host sim). */
     const char *sf = getenv("LLM_SPEC_FORCE");
     int spec_force = sf && atoi(sf) != 0;
-    int spec_on = p->draft && gpu_greedy &&
+    int spec_on = p->draft && gpu_greedy && !is_q4e() &&
                   ((f_q4k_gemv2 && f_q6k_gemv2) || spec_force);
     /* drafting by MTP needs the block's KV over every position the trunk
      * runs, the prompt included */
     q35_mtp_on = q35_mtp_user || (spec_on && p->draft == llm_draft_mtp &&
                                   is_q35() && q35_mtp);
+    /* qwen4exp keeps its delta state for one position only and has no
+     * checkpoints yet (stage 1): every prompt prefills from position 0 */
     int reuse = is_q35() ? q35_resume(ids, n_ids, cap_now)
-                         : kv_reuse_len(ids, n_ids, cap_now);
+                         : is_q4e() ? 0 : kv_reuse_len(ids, n_ids, cap_now);
     kv_n = 0;   /* the positions past the kept prefix are about to change */
     st->prompt_cached = reuse;
     double t0 = now_ms();
@@ -4608,6 +7844,7 @@ llm_engine *llm_load(const char *gguf_path, const char *cubin_path, int ctx)
     memset(&E, 0, sizeof(E));
     gpu_greedy = 0;
     greedy_tok = 0;
+    snprintf(llm_model_path, sizeof(llm_model_path), "%s", gguf_path);
     gguf = gguf_open(gguf_path);
     if (!gguf) {
         printf("llm: cannot parse GGUF: %s\n", gguf_path);
@@ -4615,8 +7852,9 @@ llm_engine *llm_load(const char *gguf_path, const char *cubin_path, int ctx)
     }
     E.gguf = gguf;
     if (getenv("LLM_DBG"))
-        printf("DBG gguf data_offset=%llu n_tensors=%u\n",
-               (unsigned long long)gguf->data_offset, gguf->n_tensors);
+        printf("DBG gguf data_offset=%llu n_tensors=%llu\n",
+               (unsigned long long)gguf->data_offset,
+               (unsigned long long)gguf->n_tensors);
     const char *arch = gguf_str(gguf, "general.architecture");
     ad = NULL;
     if (arch)
@@ -4631,7 +7869,9 @@ llm_engine *llm_load(const char *gguf_path, const char *cubin_path, int ctx)
     }
     E.ad = ad;
     cfg = &E.cfg;
-    if (!cfg_read() || !g4_config() || !q35_config() || !weights_bind()) {
+    if (!cfg_read() || !g4_config() || !q35_config() || !q4e_config() ||
+        !weights_bind()) {
+        q4e_ple_shard_close();
         gguf_close(gguf);
         gguf = NULL;
         return NULL;
@@ -4651,6 +7891,7 @@ llm_engine *llm_load(const char *gguf_path, const char *cubin_path, int ctx)
            llm_name(NULL), ad->arch, cfg->n_layers, cfg->n_embd,
            cfg->n_head, cfg->n_head_kv, cfg->head_dim, cfg->n_vocab, ctx_max);
     if (!kuda_setup(cubin_path)) {
+        q4e_ple_shard_close();
         gguf_close(gguf);
         gguf = NULL;
         return NULL;
@@ -4664,6 +7905,7 @@ llm_engine *llm_load(const char *gguf_path, const char *cubin_path, int ctx)
     }
 #endif
     if (!kv_alloc(1, 8) || !weights_upload()) {
+        q4e_ple_shard_close();
         gguf_close(gguf);
         gguf = NULL;
         return NULL;
@@ -4682,6 +7924,7 @@ void llm_free(llm_engine *e)
     (void)e;
     if (!e_loaded)
         return;
+    q4e_pool_destroy();   /* join prefetch workers, free pool arenas */
     dev_free(1);
     CHECK(kuStreamDestroy(stream));
     CHECK(kuModuleUnload(mod_handle));
@@ -4703,6 +7946,12 @@ void llm_free(llm_engine *e)
     FREEW(w_ssm_qkv); FREEW(w_ssm_z); FREEW(w_ssm_conv); FREEW(w_ssm_dt);
     FREEW(w_ssm_a); FREEW(w_ssm_alpha); FREEW(w_ssm_beta); FREEW(w_ssm_norm);
     FREEW(w_ssm_out);
+    FREEW(w_hc_attn_norm); FREEW(w_hc_attn_down); FREEW(w_hc_attn_up);
+    FREEW(w_hc_ffn_norm); FREEW(w_hc_ffn_down); FREEW(w_hc_ffn_up);
+    FREEW(w_router); FREEW(w_shexp_gate); FREEW(w_shexp_up); FREEW(w_shexp_down);
+    FREEW(w_shexp_ginp); FREEW(w_idx_q); FREEW(w_idx_k); FREEW(w_idx_qn);
+    FREEW(w_idx_kn); FREEW(w_ple_key); FREEW(w_ple_value); FREEW(w_ple_nk);
+    FREEW(w_ple_nq); FREEW(w_ple_nc); FREEW(w_ple_conv);
 #undef FREEW
     free(w_qg);   /* aliases of w_q: their host copies are w_q's */
     w_qg = NULL;
@@ -4711,6 +7960,36 @@ void llm_free(llm_engine *e)
     free(w_ple_emb.host); free(w_ple_proj.host); free(w_ple_norm.host);
     w_emb.host = w_out_norm.host = w_output.host = w_rope_freqs.host = NULL;
     w_ple_emb.host = w_ple_proj.host = w_ple_norm.host = NULL;
+    free(w_ohc_norm.host); free(w_ohc_down.host); free(w_ohc_up.host);
+    memset(&w_ohc_norm, 0, sizeof(weight));
+    memset(&w_ohc_down, 0, sizeof(weight));
+    memset(&w_ohc_up, 0, sizeof(weight));
+    free(q4e_hres); free(q4e_hxn); free(q4e_hgate); free(q4e_hcur);
+    free(q4e_hblk); free(q4e_hlo); free(q4e_hact);
+    q4e_hres = q4e_hxn = q4e_hgate = q4e_hcur = NULL;
+    q4e_hblk = q4e_hlo = q4e_hact = NULL;
+    free(q4e_hf); free(q4e_ho); free(q4e_hh); free(q4e_hd);
+    free(q4e_hmoe); free(q4e_hlog); free(q4e_hraw);
+    q4e_hf = q4e_ho = q4e_hh = q4e_hd = NULL;
+    q4e_hmoe = q4e_hlog = NULL;
+    q4e_hraw = NULL;
+    for (int l = 0; l < Q4E_MAX_LAYERS; l++) {
+        free(q4e_iring[l]); free(q4e_ipool[l]);
+        q4e_iring[l] = q4e_ipool[l] = NULL;
+    }
+    free(q4e_hik); free(q4e_hiq); free(q4e_hscore); free(q4e_hcells);
+    q4e_hik = q4e_hiq = q4e_hscore = NULL;
+    q4e_hcells = NULL;
+    free(q4e_ple_convst); free(q4e_ple_embf); free(q4e_ple_kh);
+    free(q4e_ple_vh); free(q4e_ple_kn); free(q4e_ple_qn);
+    free(q4e_ple_g); free(q4e_ple_n); free(q4e_ple_co);
+    free(q4e_ple_cw); free(q4e_ple_raw);
+    q4e_ple_convst = q4e_ple_embf = q4e_ple_kh = q4e_ple_vh = NULL;
+    q4e_ple_kn = q4e_ple_qn = q4e_ple_g = q4e_ple_n = NULL;
+    q4e_ple_co = q4e_ple_cw = NULL;
+    q4e_ple_raw = NULL;
+    q4e_ple_shard_close();
+    memset(&w_ple_emb, 0, sizeof(weight));
     weight *mtpw[] = { &w_eh_proj, &w_enorm, &w_hnorm, &w_shnorm,
                        &w_mtp_head, &w_draft_head };
     for (size_t i = 0; i < sizeof(mtpw) / sizeof(mtpw[0]); i++) {

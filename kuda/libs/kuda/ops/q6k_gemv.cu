@@ -676,6 +676,19 @@ __device__ __forceinline__ void t6_run(const uint8_t *W0, float *y0, int N0,
 
 extern "C" {
 
+#ifdef KUDACC_PORTABLE
+/* Portable scalar path (kudacc): one thread per row, grid-stride, same
+ * q6k_row_dot dequant-dot as the mma path's alignment fallback. */
+__global__ void q6k_gemv(const uint8_t *W, const float *x, float *y,
+                         int N, int K)
+{
+    int nb = K / 256;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < N;
+         i += gridDim.x * blockDim.x)
+        y[i] = q6k_row_dot(W + (size_t)i * nb * 210, x, nb);
+}
+#else
+
 __global__ void q6k_gemv(const uint8_t *W, const float *x, float *y,
                          int N, int K)
 {
@@ -734,6 +747,8 @@ __global__ void q6k_gemvc8r(const uint8_t *W, const float *x, float *y,
 {
     t6_runT<4, 8>(W, y, N, x, K);
 }
+
+#endif /* KUDACC_PORTABLE */
 
 #endif
 

@@ -283,6 +283,17 @@ init_context(struct gl_context *ctx, unsigned glsl_version, bool is_es,
    /* Adreno 6xx runs f16 ALU at twice the f32 rate; the GEMV inner loops
     * are ALU-bound once several x columns share one weight read. */
    ctx->Extensions.AMD_gpu_shader_half_float = true;
+   /* Hardware subgroup shuffle for the compute route: kudacc lowers CUDA
+    * warp shuffles to GL_KHR_shader_subgroup_shuffle (the nv backend emits
+    * SHFL, ir3 lowers subgroup ops).  Enable the feature/stage bits the
+    * extension availability predicate checks. */
+   ctx->Extensions.KHR_shader_subgroup = true;
+   ctx->Const.ShaderSubgroupSupportedStages |= GL_COMPUTE_SHADER_BIT;
+   ctx->Const.ShaderSubgroupSupportedFeatures |=
+      GL_SUBGROUP_FEATURE_BASIC_BIT_KHR | GL_SUBGROUP_FEATURE_VOTE_BIT_KHR |
+      GL_SUBGROUP_FEATURE_BALLOT_BIT_KHR | GL_SUBGROUP_FEATURE_SHUFFLE_BIT_KHR |
+      GL_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT_KHR |
+      GL_SUBGROUP_FEATURE_ARITHMETIC_BIT_KHR;
    /* initialize_context_to_defaults() advertises ARB_tessellation_shader, and
     * gl_nir_linker's prelink_lowering() asserts that a backend whose nir
     * options set compact_arrays (ir3 does; V3D does not) also lowers tess

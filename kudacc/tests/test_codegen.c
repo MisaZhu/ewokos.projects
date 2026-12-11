@@ -259,8 +259,9 @@ static void run(const char *name, const char *body, int dump)
     }
     if (!strcmp(name, "shfl_sum")) {
         check(meta.uses_shuffle == 1, "  shuffle flagged");
-        check(meta.shared_size >= 4 * meta.local_size[0], "  shuffle scratch counted");
-        check(strstr(glsl, "barrier()") != NULL, "  exchange barriers emitted");
+        check(strstr(glsl, "subgroupShuffleDown") != NULL,
+              "  hardware subgroup shuffle emitted");
+        check(meta.shared_size == 0, "  no shared scratch for hardware shuffle");
     }
     if (!strcmp(name, "shdev")) {
         check(meta.shared_size >= 128, "  shared array counted");
@@ -269,10 +270,9 @@ static void run(const char *name, const char *body, int dump)
     if (!strcmp(name, "rmsnorm")) {
         check(meta.uses_shuffle == 1, "  shuffle flagged");
         check(meta.grid_dim_present == 1, "  gridDim flagged");
-        check(meta.shared_size >= 128 + 4 * meta.local_size[0],
-              "  shared + shuffle scratch counted");
-        check(strstr(glsl, "bool s") != NULL, "  if-conversion predicate emitted");
-        check(strstr(glsl, "barrier()") != NULL, "  exchange barriers emitted");
+        check(meta.shared_size >= 128, "  shared array counted");
+        check(strstr(glsl, "subgroupShuffle") != NULL,
+              "  hardware subgroup shuffle emitted");
     }
     if (!strcmp(name, "gap_vec")) {
         check(strstr(glsl, "vec4 s") != NULL, "  typedef struct shaped to vec4");

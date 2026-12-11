@@ -47,7 +47,7 @@
 | `scripts/build_host_server.sh` | host 编译 llm_server（shim + 真 tinyjson/mstr 源码） |
 | `scripts/test_openai.sh` | 协议回归 13 项（urllib） |
 | `tests/host/shim` + `vfs_shim.c` | host 兼容层（ewokos_config.h / vfs_readfile） |
-| `projects/kuda/libs/kuda/ops` | 算子核（单源：nvcc 出 cubin，`-DKUDA_SIM` 出 C 孪生）。llm 专用：`attention_decode_gqa_sc`（attn softcap，gemma2）、`attention_decode_gqa3`（每 KV 头一个 block）、`argmax_f32`（设备端贪心）、`gemv_an.cu`（add+norm / silu×mul 并入 GEMV 的融合核，见 §4a）|
+| `projects/kuda/libs/kuda/ops` | 算子核（单源：nvcc 出 cubin，`-DKUDA_SIM` 出 C 孪生）。llm 专用：`attention_decode_gqa_sc`（attn softcap，gemma2）、`attention_decode_gqa3`（每 KV 头一个 block）、`argmax_f32`（设备端贪心）、`gemv_an.cu`（add+norm / silu×mul 并入 GEMV 的融合核，见 §4a）、`iq2s_gemv.cu`（q4e MoE IQ2_S 专家量化直传 GEMV，见 §4a）|
 
 产物名与 qwen/llama 项目不冲突：`libllmgguf.a / libllmtok.a / libllm.a`，头文件 `gguf.h / tok.h / llm.h`。
 
@@ -108,6 +108,13 @@
 - 约束：K ≤ 2048 且 %256，指针 16 字节对齐，packed 权重布局；不满足、`--prof` 开启或 cubin 里没有这些核时，引擎自动走原来的分离路径。
 - `*_an_2560` 变体（模板 KMAX=2560，2048 变体 codegen 不变）：覆盖 E=2560 的 qwen3 类模型，按 E 自动选择，旧 cubin 无变体时回退分离路径。qk_norm 模型传 cs=NULL 跳过核内 rope，per-head norm 与 rope_qk 保持分离 launch（顺序：融合 QKV → qk_norm → rope_qk）。mixed Q4/Q6 核按 block 静态分割 Q/K 与 V，需全部 warps 驻留（qwen3 需 384），原 192 上限解除。
 - 配套上限：`KUBIN_MAX_KERNELS` 40 → 64（cubin 现 46 个核）、`KUDA_SIM_MAX_PARAMS` 16 → 32（新核 17 个参数）。**gpud 链接同一份 `cubin.h`，必须同代重编**，旧 gpud 会拒收当前 cubin。
+
+**q4e MoE i-quant 专家 GEMV（stage 9，host sim 已测，未板测）**
+
+- 新核 `iq2s_gemv`（`ops/iq2s_gemv.cu`，单源 + KUDA_SIM C 孪生）：IQ2_S 权重按量化字节上传（82 B/256 权重，较 F32 展开省 12.5× 流量），核内按超块即时反量化做点积；码本 `iq2s_grid`（8192 B）经 `ggml_iq2s_grid()` 一次性上传为参数缓冲（不依赖 device-global 重定位）。GPU 路径一 warp 一行、lane 负责一个 8 权重组 + shuffle 归约；sim 孪生为 lane 0 标量参考，反量化数学与 FP 顺序与 `iquant.c deq_iq2_s` 逐位一致（sim 内 `#pragma STDC FP_CONTRACT OFF`，避免 FMA 收缩改变舍入）。
+- 引擎接线：q4e MoE 在三层专家张量均为 IQ2_S 且核存在时，整槽 [gate][up][down] 一次 HtoD，gate+up 视作 [2FF,E] 单矩阵；`LLM_Q4E_IQ_GEMV_OFF=1` 强制原 host 反量化→F32 GEMV 正确性路径（cubin 缺核时自动回退）。
+- 验证（`LLM_SIM_OPS=1 sh scripts/run_sim_selftest.sh`）：1024 过 / 13 败（13 项为既有失败，无新增）；iq2s 孪生 vs host 反量化+F32 点积逐位一致，iq 路径 vs F32 路径 logits 0 差，q4e IQ2_S logits vs double 参考 ≤2.1e-6，pool ON==OFF 逐位一致。
+- **板端前提**：`ops.cubin` 需以 `kuda/scripts/build_cubins.sh`（OrbStack debian VM + nvcc sm_87）同代重建（现 47 核 ≤ 64 上限），gpud 同代重编；本机无 nvcc，GPU 分支仅做 C++ 语法检查，板测未做。其余 i-quant 类型（IQ2_XXS/XS、IQ3_XXS/S、IQ1_S/M、IQ4_XS/NL）、专家 group GEMV、设备端 top-k 等仍走 F32 正确性路径。
 
 **每步预算（已测，短基准，gpud prof）**
 

@@ -5,8 +5,10 @@
  *   llm --selftest <cubin-dir|file>
  *       synthetic tiny GGUF per architecture family (llama+freqs, mistral,
  *       qwen2+bias+untied head, qwen3 QK-norm, gemma, gemma2 softcaps+post
- *       norms, phi3 fused projections), F32 and Q4_K/Q6_K mixes: logits vs
- *       double reference + incremental KV vs batch recompute.
+ *       norms, phi3 fused projections, qwen35 hybrid+MTP, qwen4exp wide
+ *       hyper-connection residual + MoE), F32 and Q4_K/Q6_K mixes (qwen4exp
+ *       also an IQ2_S routed-expert variant):
+ *       logits vs double reference + incremental KV vs batch recompute.
  *   llm --gen <model.gguf> [options]     one-shot chat-template generation
  *   llm --raw <model.gguf> --prompt ...  raw completion (BOS per policy)
  * options: --cubin path --prompt text --system text --turn --tokens N
@@ -15,6 +17,7 @@
  */
 #include <llm.h>
 #include "fp16.h"
+#include "kernels.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -145,7 +148,7 @@ static const fam_def fams[] = {
 typedef struct {
     const char *name;
     uint32_t type;
-    uint64_t d0, d1;
+    uint64_t d0, d1, d2;
     int nd;
 } tsyn;
 
@@ -711,6 +714,268 @@ static int syn35_write(const char *path, int quantized, int ctx, int mtp)
     return 1;
 }
 
+/* Synthetic qwen4exp (q4o Qwen4 MoE): 4 layers, layer 3 QSA full attention
+ * and layers 0..2 gated delta net; hc=2 wide residual streams, low rank 64;
+ * routed experts (read per token by the MoE correctness path), shared
+ * expert, F32 router; PLE on layers 1/2 with the table in an EXTERNAL
+ * "ngram-" shard (syn4e_shard_path), like the real model's second shard.
+ * iq 0: F32 experts, 256 of tiny FF=32.  iq 1: IQ2_S routed experts (the
+ * dequant -> F32 GEMV path), FF=256 so every row is a whole block, 32
+ * experts to keep the file small; the PLE table shard is Q8_0 like the real
+ * ngram-Qwen4-...-Q8_0.gguf.  No feed_forward_length metadata: n_ff
+ * must come from the ffn_gate_exps dims.  ctx / topk: context length and
+ * indexer top_k; the long-context check shrinks topk so the lightning
+ * indexer's block selection leaves its identity regime early. */
+static void k4_au(FILE *f, const char *key, const uint32_t *v, int n)
+{
+    wr_str(f, key); wr_u32(f, GGUF_TYPE_ARRAY);
+    wr_u32(f, GGUF_TYPE_UINT32); wr_u64(f, (uint64_t)n);
+    fwrite(v, 4, (size_t)n, f);
+}
+
+/* the external PLE table shard path: "ngram-" + the main GGUF's basename,
+ * same directory (the engine's external-shard derivation) */
+static void syn4e_shard_path(const char *path, char *out, size_t cap)
+{
+    const char *slash = strrchr(path, '/');
+    if (slash)
+        snprintf(out, cap, "%.*s/ngram-%s", (int)(slash - path), path,
+                 slash + 1);
+    else
+        snprintf(out, cap, "ngram-%s", path);
+}
+
+static int syn4e_write(const char *path, int iq, int ctx, int topk)
+{
+    enum { L = 4, E = 256, HC = 2, LO = 64, HCD = HC * E,
+           NH = 2, NKV = 1, HD = 128, ROT = 32,
+           HK = 2, HV = 4, S = 64, CK = 4,
+           C = (2 * HK + HV) * S, VD = HV * S,
+           QD = NH * HD, KD = NKV * HD,
+           NU = 8, V = 256,
+           IDXD = 32, IDXH = 2,
+           PD = 64, NG = 3, HPN = 2, NHDS = (NG - 1) * HPN, PCK = 3,
+           PV = 64, PTROWS = NHDS * PV,
+           MAXT = 6 + L * 28 };
+    const int FF = iq ? 256 : 32;
+    const int NE = iq ? 32 : 256;
+    uint32_t et = iq ? GGML_TYPE_IQ2_S : GGML_TYPE_F32;
+    tsyn ts[MAXT];
+    int nt = 0;
+    static char names[L][28][48];
+#define ADD(nm, t, ndims, a, b) do { ts[nt].name = nm; ts[nt].type = t; \
+    ts[nt].nd = ndims; ts[nt].d0 = a; ts[nt].d1 = b; ts[nt].d2 = 0; \
+    nt++; } while (0)
+#define ADD3(nm, t, a, b, c) do { ts[nt].name = nm; ts[nt].type = t; \
+    ts[nt].nd = 3; ts[nt].d0 = a; ts[nt].d1 = b; ts[nt].d2 = c; \
+    nt++; } while (0)
+    ADD("token_embd.weight", GGML_TYPE_F32, 2, E, V);
+    ADD("output.weight", GGML_TYPE_F32, 2, E, V);
+    ADD("output_hc_norm.weight", GGML_TYPE_F32, 1, HCD, 0);
+    ADD("output_hc_down.weight", GGML_TYPE_F32, 2, HCD, LO);
+    ADD("output_hc_up.weight", GGML_TYPE_F32, 2, LO, HCD);
+    /* per_layer_token_embd.weight lives in the external ngram shard,
+     * written after the main file below */
+    for (int l = 0; l < L; l++) {
+        int k = 0;
+#define NM(suf) (snprintf(names[l][k], sizeof(names[l][k]), \
+                          "blk.%d.%s", l, suf), names[l][k])
+        ADD(NM("hc_attn_norm.weight"), GGML_TYPE_F32, 1, HCD, 0); k++;
+        ADD(NM("hc_attn_down_inject.weight"), GGML_TYPE_F32, 2, HCD, LO + HC); k++;
+        ADD(NM("hc_attn_up.weight"), GGML_TYPE_F32, 2, LO, HCD); k++;
+        ADD(NM("hc_ffn_norm.weight"), GGML_TYPE_F32, 1, HCD, 0); k++;
+        ADD(NM("hc_ffn_down_inject.weight"), GGML_TYPE_F32, 2, HCD, LO + HC); k++;
+        ADD(NM("hc_ffn_up.weight"), GGML_TYPE_F32, 2, LO, HCD); k++;
+        if (l == 3) {   /* QSA full attention */
+            ADD(NM("attn_q.weight"), GGML_TYPE_F32, 2, E, 2 * QD); k++;
+            ADD(NM("attn_k.weight"), GGML_TYPE_F32, 2, E, KD); k++;
+            ADD(NM("attn_v.weight"), GGML_TYPE_F32, 2, E, KD); k++;
+            ADD(NM("attn_output.weight"), GGML_TYPE_F32, 2, QD, E); k++;
+            ADD(NM("attn_q_norm.weight"), GGML_TYPE_F32, 1, HD, 0); k++;
+            ADD(NM("attn_k_norm.weight"), GGML_TYPE_F32, 1, HD, 0); k++;
+            ADD(NM("indexer.q_proj.weight"), GGML_TYPE_F32, 2, E, IDXD * IDXH); k++;
+            ADD(NM("indexer.k_proj.weight"), GGML_TYPE_F32, 2, E, IDXD); k++;
+            ADD(NM("indexer.q_norm.weight"), GGML_TYPE_F32, 1, IDXD, 0); k++;
+            ADD(NM("indexer.k_norm.weight"), GGML_TYPE_F32, 1, IDXD, 0); k++;
+        } else {        /* gated delta net */
+            ADD(NM("attn_qkv_gate.weight"), GGML_TYPE_F32, 2, E, C + VD); k++;
+            ADD(NM("ssm_beta_alpha.weight"), GGML_TYPE_F32, 2, E, 2 * HV); k++;
+            ADD(NM("ssm_conv1d.weight"), GGML_TYPE_F32, 2, CK, C); k++;
+            ADD(NM("ssm_dt.bias"), GGML_TYPE_F32, 1, HV, 0); k++;
+            ADD(NM("ssm_a"), GGML_TYPE_F32, 1, HV, 0); k++;
+            ADD(NM("ssm_norm.weight"), GGML_TYPE_F32, 1, S, 0); k++;
+            ADD(NM("ssm_out.weight"), GGML_TYPE_F32, 2, VD, E); k++;
+        }
+        ADD(NM("ffn_gate_inp.weight"), GGML_TYPE_F32, 2, E, NE); k++;
+        ADD3(NM("ffn_gate_exps.weight"), et, E, FF, NE); k++;
+        ADD3(NM("ffn_up_exps.weight"), et, E, FF, NE); k++;
+        ADD3(NM("ffn_down_exps.weight"), et, FF, E, NE); k++;
+        ADD(NM("ffn_gate_shexp.weight"), GGML_TYPE_F32, 2, E, FF); k++;
+        ADD(NM("ffn_up_shexp.weight"), GGML_TYPE_F32, 2, E, FF); k++;
+        ADD(NM("ffn_down_shexp.weight"), GGML_TYPE_F32, 2, FF, E); k++;
+        ADD(NM("ffn_gate_inp_shexp.weight"), GGML_TYPE_F32, 2, E, 1); k++;
+        if (l == 1 || l == 2) {   /* PLE layers */
+            ADD(NM("ple_key.weight"), GGML_TYPE_F32, 2, E, HCD); k++;
+            ADD(NM("ple_value.weight"), GGML_TYPE_F32, 2, E, E); k++;
+            ADD(NM("ple_norm_key.weight"), GGML_TYPE_F32, 1, HCD, 0); k++;
+            ADD(NM("ple_norm_query.weight"), GGML_TYPE_F32, 1, HCD, 0); k++;
+            ADD(NM("ple_norm_conv.weight"), GGML_TYPE_F32, 1, HCD, 0); k++;
+            ADD(NM("ple_conv1d.weight"), GGML_TYPE_F32, 2, PCK, HCD); k++;
+        }
+#undef NM
+    }
+#undef ADD3
+#undef ADD
+    FILE *f = fopen(path, "wb");
+    if (!f)
+        return 0;
+    wr_u32(f, GGUF_MAGIC); wr_u32(f, 3);
+    wr_u64(f, (uint64_t)nt); wr_u64(f, 33);
+    k4_s(f, "general.architecture", "qwen4exp");
+    k4_s(f, "general.name", "synthetic qwen4exp");
+    k4_u(f, "qwen4exp.block_count", L);
+    k4_u(f, "qwen4exp.context_length", (uint32_t)ctx);
+    k4_u(f, "qwen4exp.embedding_length", E);
+    k4_u(f, "qwen4exp.attention.head_count", NH);
+    k4_u(f, "qwen4exp.attention.head_count_kv", NKV);
+    k4_u(f, "qwen4exp.attention.key_length", HD);
+    k4_u(f, "qwen4exp.rope.dimension_count", ROT);
+    k4_f(f, "qwen4exp.rope.freq_base", 10000.0f);
+    k4_f(f, "qwen4exp.attention.layer_norm_rms_epsilon", 1e-6f);
+    k4_u(f, "qwen4exp.attention.indexer.key_length", IDXD);
+    k4_u(f, "qwen4exp.attention.indexer.head_count", IDXH);
+    k4_u(f, "qwen4exp.attention.indexer.top_k", (uint32_t)topk);
+    const uint32_t cr[L] = { 0, 0, 0, 4 };
+    k4_au(f, "qwen4exp.attention.compress_ratios", cr, L);
+    k4_u(f, "qwen4exp.hyper_connection.count", HC);
+    k4_u(f, "qwen4exp.hyper_connection.low_rank", LO);
+    k4_u(f, "qwen4exp.ssm.conv_kernel", CK);
+    k4_u(f, "qwen4exp.ssm.state_size", S);
+    k4_u(f, "qwen4exp.ssm.group_count", HK);
+    k4_u(f, "qwen4exp.ssm.time_step_rank", HV);
+    k4_u(f, "qwen4exp.ssm.inner_size", VD);
+    k4_u(f, "qwen4exp.expert_count", NE);
+    k4_u(f, "qwen4exp.expert_used_count", NU);
+    k4_u(f, "qwen4exp.embedding_length_per_layer_input", PD);
+    k4_u(f, "qwen4exp.ple.ngram_size", NG);
+    k4_u(f, "qwen4exp.ple.heads_per_ngram", HPN);
+    k4_u(f, "qwen4exp.ple.conv_kernel", PCK);
+    k4_u(f, "qwen4exp.ple.eos_token_id", 1);
+    const uint32_t mult[NG] = { 1000003, 1000033, 1000037 };
+    k4_au(f, "qwen4exp.ple.layer_multipliers", mult, NG);
+    const uint32_t hoff[NHDS] = { 0, PV, 2 * PV, 3 * PV };
+    k4_au(f, "qwen4exp.ple.head_offsets", hoff, NHDS);
+    const uint32_t hvoc[NHDS] = { PV, PV, PV, PV };
+    k4_au(f, "qwen4exp.ple.head_vocab_sizes", hvoc, NHDS);
+    const uint32_t pl[2] = { 1, 2 };
+    k4_au(f, "qwen4exp.ple.layers", pl, 2);
+    uint64_t off = 0, offs[MAXT];
+    for (int i = 0; i < nt; i++) {
+        offs[i] = off;
+        uint64_t ne = ts[i].d0 * (ts[i].nd > 1 ? ts[i].d1 : 1) *
+                      (ts[i].nd > 2 ? ts[i].d2 : 1);
+        uint64_t nb = ne / ggml_block_size(ts[i].type) * ggml_type_size(ts[i].type);
+        off += (nb + 31) & ~(uint64_t)31;
+    }
+    for (int i = 0; i < nt; i++) {
+        wr_str(f, ts[i].name); wr_u32(f, (uint32_t)ts[i].nd);
+        wr_u64(f, ts[i].d0);
+        if (ts[i].nd > 1) wr_u64(f, ts[i].d1);
+        if (ts[i].nd > 2) wr_u64(f, ts[i].d2);
+        wr_u32(f, ts[i].type); wr_u64(f, offs[i]);
+    }
+    long pos = ftell(f);
+    while (pos % 32) { fputc(0, f); pos++; }
+    for (int i = 0; i < nt; i++) {
+        uint64_t ne = ts[i].d0 * (ts[i].nd > 1 ? ts[i].d1 : 1) *
+                      (ts[i].nd > 2 ? ts[i].d2 : 1);
+        uint32_t bs = ggml_block_size(ts[i].type);
+        uint32_t tsz = ggml_type_size(ts[i].type);
+        uint64_t nb = ne / bs * tsz;
+        uint8_t *buf = calloc(1, (size_t)nb);
+        if (!buf) { fclose(f); return 0; }
+        const char *nm = ts[i].name;
+        size_t nl = strlen(nm);
+        int is_a = nl > 6 && strcmp(nm + nl - 6, ".ssm_a") == 0;
+        int is_norm = strstr(nm, "_norm.weight") != NULL ||
+                      strstr(nm, "ple_norm_") != NULL;
+        if (ts[i].type == GGML_TYPE_IQ2_S) {
+            /* valid pseudo-random IQ2_S blocks: every bit pattern is a
+             * legal grid index / sign mask / sub-scale, only d needs a sane
+             * f16.  The double ref dequantizes the same bytes, so both
+             * paths see identical weights. */
+            for (uint64_t b = 0; b < ne / bs; b++) {
+                uint8_t *blk = buf + b * tsz;
+                for (uint32_t j = 0; j < tsz; j++)
+                    blk[j] = rbyte();
+                uint16_t d = f2h(0.004f + (frand() + 0.5f) * 0.004f);
+                memcpy(blk, &d, 2);
+            }
+        } else {
+            float *fp = (float *)buf;
+            for (uint64_t j = 0; j < ne; j++) {
+                if (is_norm)
+                    fp[j] = 1.0f + frand() * 0.2f;
+                else if (is_a)
+                    fp[j] = -(0.5f + frand() + 0.5f);   /* -exp(A_log) < 0 */
+                else if (strstr(nm, "ssm_dt"))
+                    fp[j] = frand() * 0.5f;
+                else if (strstr(nm, "conv1d"))
+                    fp[j] = frand() * 0.6f;
+                else if (strstr(nm, "ffn_gate_inp.weight"))
+                    fp[j] = frand() * 0.5f;   /* spread the router logits */
+                else
+                    fp[j] = frand() * 0.1f;
+            }
+        }
+        fwrite(buf, 1, (size_t)nb, f);
+        free(buf);
+        uint64_t pad = ((nb + 31) & ~(uint64_t)31) - nb;
+        for (uint64_t j = 0; j < pad; j++) fputc(0, f);
+    }
+    fclose(f);
+    /* the external PLE table shard: one tensor, F32 rows (iq 0) or Q8_0
+     * blocks (iq 1, the real second shard's type).  Q8_0: pseudo-random qs
+     * bytes with a sane f16 d, like syn35_write's Q8_0 tensors. */
+    char spath[256];
+    syn4e_shard_path(path, spath, sizeof(spath));
+    FILE *sf = fopen(spath, "wb");
+    if (!sf)
+        return 0;
+    uint32_t pt = iq ? GGML_TYPE_Q8_0 : GGML_TYPE_F32;
+    wr_u32(sf, GGUF_MAGIC); wr_u32(sf, 3);
+    wr_u64(sf, 1); wr_u64(sf, 2);
+    k4_s(sf, "general.architecture", "qwen4exp");
+    k4_s(sf, "general.name", "synthetic qwen4exp ngram shard");
+    uint64_t pne = (uint64_t)PD * PTROWS;
+    uint32_t pbs = ggml_block_size(pt), ptsz = ggml_type_size(pt);
+    uint64_t pnb = pne / pbs * ptsz;
+    wr_str(sf, "per_layer_token_embd.weight"); wr_u32(sf, 2);
+    wr_u64(sf, PD); wr_u64(sf, PTROWS);
+    wr_u32(sf, pt); wr_u64(sf, 0);
+    long spos = ftell(sf);
+    while (spos % 32) { fputc(0, sf); spos++; }
+    uint8_t *pbuf = calloc(1, (size_t)pnb);
+    if (!pbuf) { fclose(sf); return 0; }
+    if (pt == GGML_TYPE_F32) {
+        float *fp = (float *)pbuf;
+        for (uint64_t j = 0; j < pne; j++)
+            fp[j] = frand() * 0.5f;
+    } else {
+        for (uint64_t b = 0; b < pne / pbs; b++) {
+            uint8_t *blk = pbuf + b * ptsz;
+            for (uint32_t j = 0; j < ptsz; j++)
+                blk[j] = rbyte();
+            uint16_t d = f2h(0.002f + (frand() + 0.5f) * 0.004f);
+            memcpy(blk, &d, 2);
+        }
+    }
+    fwrite(pbuf, 1, (size_t)pnb, sf);
+    free(pbuf);
+    fclose(sf);
+    return 1;
+}
+
 /* ---------------- check driver ---------------- */
 
 static int argmaxf(const float *x, int n)
@@ -880,6 +1145,712 @@ static int run_checks(llm_engine *e, const char *label)
            got >= 0 && got < c->n_vocab && gl[got] >= gl[want] - 2e-3f);
     free(li); free(lr); free(lb);
     return 1;
+}
+
+/* route_topk unit checks (no model needed): tie-break, top-k order, renorm
+ * and the llama.cpp weight-sum floor */
+static void run_q4e_route_checks(void)
+{
+    printf("== qwen4exp route_topk unit checks ==\n");
+    int ids[8];
+    float w[8];
+    /* all logits equal: lowest ids win the ties, uniform renorm */
+    float lg[16];
+    for (int i = 0; i < 16; i++)
+        lg[i] = 0.5f;
+    llm_q4e_route_topk(lg, 16, 8, ids, w);
+    int ok = 1;
+    float ws = 0;
+    for (int j = 0; j < 8; j++) {
+        ok = ok && ids[j] == j && fabsf(w[j] - 0.125f) < 1e-6f;
+        ws += w[j];
+    }
+    ocheck("route_topk ties: lowest ids, uniform weights",
+           ok && fabsf(ws - 1.0f) < 1e-5f);
+    /* a tie at the top and a clear third: order by prob, tie by index */
+    float lg2[6] = { 1.0f, 3.0f, 3.0f, 2.0f, -1.0f, 0.0f };
+    llm_q4e_route_topk(lg2, 6, 3, ids, w);
+    ocheck("route_topk tie-break and order",
+           ids[0] == 1 && ids[1] == 2 && ids[2] == 3);
+    /* distinct logits: ids sorted by logit, weights = softmax renorm */
+    float lg3[10] = { 0.3f, -1.2f, 2.5f, 0.1f, 1.7f,
+                      -0.4f, 0.9f, 2.5f, -2.0f, 0.6f };
+    llm_q4e_route_topk(lg3, 10, 4, ids, w);
+    int want[4] = { 2, 7, 4, 6 };   /* 2.5 ties 2.5: id 2 first */
+    double mx = 2.5, sum = 0, ps[10], selsum = 0;
+    for (int i = 0; i < 10; i++) {
+        ps[i] = exp((double)lg3[i] - mx);
+        sum += ps[i];
+    }
+    for (int j = 0; j < 4; j++)
+        selsum += ps[want[j]] / sum;
+    ok = 1;
+    ws = 0;
+    for (int j = 0; j < 4; j++) {
+        ok = ok && ids[j] == want[j] &&
+             fabs((double)w[j] - ps[want[j]] / sum / selsum) < 1e-5;
+        ws += w[j];
+    }
+    ocheck("route_topk selection and renorm vs double",
+           ok && fabsf(ws - 1.0f) < 1e-5f);
+    /* the sum floor: 200000 equal experts give a top-8 sum of 4e-5, below
+     * the 6.1035e-5 clamp, so the weights renorm to less than 1 */
+    int ne = 200000;
+    float *big = calloc((size_t)ne, 4);
+    if (!big) {
+        ocheck("route_topk renorm sum floor (oom)", 0);
+        return;
+    }
+    llm_q4e_route_topk(big, ne, 8, ids, w);
+    float expect = (1.0f / (float)ne) / 6.103515625e-5f;
+    ok = 1;
+    ws = 0;
+    for (int j = 0; j < 8; j++) {
+        ok = ok && ids[j] == j && fabsf(w[j] - expect) < 1e-6f;
+        ws += w[j];
+    }
+    ocheck("route_topk renorm sum floor",
+           ok && fabsf(ws - 8.0f * expect) < 1e-5f && ws < 0.9f);
+    free(big);
+}
+
+/* float-float max abs diff (the identity / mutation comparisons) */
+static double fdiff(const float *a, const float *b, int n)
+{
+    double m = 0;
+    for (int i = 0; i < n; i++) {
+        double d = fabs((double)a[i] - (double)b[i]);
+        if (d > m)
+            m = d;
+    }
+    return m;
+}
+
+/* qwen4exp indexer unit checks (no model needed): selection order and its
+ * mutation-sensitive properties (tie-break -> lower block index, tail
+ * newest-first, the 8 forced recency blocks and their cap), and block
+ * pooling (mean of RAW keys -> k-norm -> rope at the block FIRST position;
+ * pooling at the last position or pre-norming the raw keys must differ) */
+static void run_q4e_idx_checks(void)
+{
+    printf("== qwen4exp indexer selection / pooling unit checks ==\n");
+    int cells[128], n_sel, ok;
+    /* all scores tie: the top blocks are the lowest indices; the recency
+     * blocks follow newest-first (a >= tie-break mutation flips both) */
+    float sc[20];
+    for (int i = 0; i < 20; i++)
+        sc[i] = 1.0f;
+    llm_q4e_idx_select(sc, 10, 4, 8, 40, cells, &n_sel);
+    ok = n_sel == 40;
+    for (int j = 0; j < 8 && ok; j++)
+        ok = cells[j] == j;                       /* blocks 0,1 */
+    for (int b = 0; b < 8 && ok; b++)
+        for (int j = 0; j < 4 && ok; j++)
+            ok = cells[8 + b * 4 + j] == (9 - b) * 4 + j;
+    ocheck("idx select ties: lowest blocks, recency newest-first", ok);
+    /* distinct scores with a tie at the top: order by score, tie by index */
+    float sc2[6] = { 0.1f, 5.0f, 2.0f, 5.0f, -1.0f, 3.0f };
+    llm_q4e_idx_select(sc2, 6, 4, 8, 24, cells, &n_sel);
+    ok = n_sel == 24 && cells[0] == 4 && cells[4] == 12;  /* blocks 1,3 */
+    int want2[16] = { 20, 21, 22, 23, 16, 17, 18, 19,
+                      8, 9, 10, 11, 0, 1, 2, 3 };        /* blocks 5,4,2,0 */
+    for (int j = 0; j < 16 && ok; j++)
+        ok = cells[8 + j] == want2[j];
+    ocheck("idx select score order and tie-break", ok);
+    /* the incomplete tail rides newest-first right after the top blocks */
+    llm_q4e_idx_select(sc2, 6, 4, 8, 26, cells, &n_sel);
+    ok = n_sel == 26 && cells[8] == 25 && cells[9] == 24 &&
+         cells[10] == 20;
+    ocheck("idx select tail newest-first", ok);
+    /* recency cap: 20 blocks, top_k=4 keeps block 0 plus exactly the 8
+     * newest (19..12); block 11 must NOT be forced in */
+    float sc3[20];
+    for (int i = 0; i < 20; i++)
+        sc3[i] = i == 0 ? 9.0f : 0.0f;
+    llm_q4e_idx_select(sc3, 20, 4, 4, 80, cells, &n_sel);
+    ok = n_sel == 36 && cells[0] == 0 && cells[4] == 76 &&
+         cells[32] == 48;
+    for (int j = 0; j < n_sel && ok; j++)
+        ok = cells[j] < 44 || cells[j] >= 48;     /* block 11 absent */
+    ocheck("idx select recency cap 8 newest blocks", ok);
+    /* the newest blocks are forced even with the worst scores */
+    float sc4[10];
+    for (int i = 0; i < 10; i++)
+        sc4[i] = i < 6 ? 100.0f - i : -100.0f;
+    llm_q4e_idx_select(sc4, 10, 4, 8, 40, cells, &n_sel);
+    ok = n_sel == 40 && cells[8] == 36 && cells[12] == 32 &&
+         cells[16] == 28 && cells[20] == 24;      /* blocks 9,8,7,6 */
+    ocheck("idx select recency forced despite worst scores", ok);
+    /* pooling: mean of the RAW keys -> k-norm RMSnorm -> rope at the
+     * block's FIRST position, vs an independent double computation */
+    enum { D = 8, KP = 4, ROT = 4 };
+    float raw[KP * D], kn[D], out[D], out2[D];
+    for (int j = 0; j < KP; j++)
+        for (int i = 0; i < D; i++)
+            raw[j * D + i] = (j + 1) * 0.25f + i * 0.125f - 0.5f;
+    for (int i = 0; i < D; i++)
+        kn[i] = 1.0f + 0.1f * i;
+    llm_q4e_idx_pool(raw, kn, out, D, KP, 8, ROT, 10000.0f, 1e-6f);
+    double mean[D], v[D], ss = 0;
+    for (int i = 0; i < D; i++) {
+        double m = 0;
+        for (int j = 0; j < KP; j++)
+            m += raw[j * D + i];
+        mean[i] = m / KP;
+        ss += mean[i] * mean[i];
+    }
+    double inv = 1.0 / sqrt(ss / D + 1e-6);
+    for (int i = 0; i < D; i++)
+        v[i] = mean[i] * inv * kn[i];
+    for (int j = 0; j < ROT / 2; j++) {
+        double ang = 8.0 * pow(10000.0, -2.0 * j / ROT);
+        double c = cos(ang), s = sin(ang);
+        double x0 = v[j], x1 = v[j + ROT / 2];
+        v[j] = x0 * c - x1 * s;
+        v[j + ROT / 2] = x0 * s + x1 * c;
+    }
+    double m = 0;
+    for (int i = 0; i < D; i++) {
+        double d = fabs((double)out[i] - v[i]);
+        if (d > m)
+            m = d;
+    }
+    report("idx pool mean->norm->rope vs double", m, 1e-5);
+    /* mutation: rope at the block's LAST member position must differ */
+    llm_q4e_idx_pool(raw, kn, out2, D, KP, 11, ROT, 10000.0f, 1e-6f);
+    ocheck("idx pool rope position sensitive (first != last)",
+           fdiff(out, out2, D) > 1e-4);
+    /* mutation: pre-norming each raw key before the mean must differ */
+    float preri[KP * D];
+    for (int j = 0; j < KP; j++) {
+        double s2 = 0;
+        for (int i = 0; i < D; i++)
+            s2 += (double)raw[j * D + i] * raw[j * D + i];
+        double iv = 1.0 / sqrt(s2 / D + 1e-6);
+        for (int i = 0; i < D; i++)
+            preri[j * D + i] = (float)(raw[j * D + i] * iv * kn[i]);
+    }
+    llm_q4e_idx_pool(preri, kn, out2, D, KP, 8, ROT, 10000.0f, 1e-6f);
+    ocheck("idx pool pools RAW keys (pre-norm mutation differs)",
+           fdiff(out, out2, D) > 1e-4);
+}
+
+/* qwen4exp PLE n-gram unit checks (no model needed).  The row-index goldens
+ * below were generated by calling q4o::ple_context / q4o::ple_rows (spark
+ * engine/src/ple.cpp, linked from libq4o.a) over these histories: config A
+ * is the synthetic model's (ngram 3, 2 heads/gram, eos 1, small primes),
+ * config B exercises uint64 wraparound (64-bit multipliers, tokens up to
+ * 2^20, non-power-of-2 vocab sizes) and EOS / missing-predecessor cuts. */
+/* ple_ga: 32 histories, ngram 3 heads 4 (q4o ple.cpp golden) */
+static const int32_t ple_ga_hist[32][3] = {
+    {0, 126, -1},
+    {122, 161, 93},
+    {43, 267, -1},
+    {216, 244, 113},
+    {292, 236, 256},
+    {154, 289, 95},
+    {51, 130, 156},
+    {1, 10, 243},
+    {43, 235, 168},
+    {63, 100, 196},
+    {253, 125, 66},
+    {244, 181, 125},
+    {266, 21, -1},
+    {1, 1, 246},
+    {0, 40, 289},
+    {216, -1, 115},
+    {12, 286, 27},
+    {109, -1, 243},
+    {216, 132, 166},
+    {106, 291, 298},
+    {1, 208, 211},
+    {6, 1, 191},
+    {149, 132, 214},
+    {1, 242, 289},
+    {105, 197, -1},
+    {132, 29, 16},
+    {283, 229, -1},
+    {96, 111, -1},
+    {249, 48, 137},
+    {97, 188, 292},
+    {15, 81, 173},
+    {220, 208, 207},
+};
+static const uint32_t ple_ga_rows[32][4] = {
+    {62u, 126u, 155u, 219u},
+    {47u, 111u, 158u, 222u},
+    {42u, 106u, 143u, 207u},
+    {60u, 124u, 169u, 233u},
+    {0u, 64u, 128u, 192u},
+    {15u, 79u, 180u, 244u},
+    {27u, 91u, 151u, 215u},
+    {9u, 73u, 150u, 214u},
+    {10u, 74u, 130u, 194u},
+    {25u, 89u, 141u, 205u},
+    {42u, 106u, 160u, 224u},
+    {9u, 73u, 152u, 216u},
+    {43u, 107u, 142u, 206u},
+    {34u, 98u, 135u, 199u},
+    {40u, 104u, 173u, 237u},
+    {41u, 105u, 140u, 204u},
+    {58u, 122u, 157u, 221u},
+    {38u, 102u, 131u, 195u},
+    {12u, 76u, 178u, 242u},
+    {61u, 125u, 175u, 239u},
+    {19u, 83u, 172u, 236u},
+    {51u, 115u, 150u, 214u},
+    {59u, 123u, 149u, 213u},
+    {49u, 113u, 180u, 244u},
+    {30u, 94u, 187u, 251u},
+    {49u, 113u, 161u, 225u},
+    {20u, 84u, 177u, 241u},
+    {47u, 111u, 138u, 202u},
+    {27u, 91u, 150u, 214u},
+    {31u, 95u, 171u, 235u},
+    {28u, 92u, 157u, 221u},
+    {4u, 68u, 175u, 239u},
+};
+/* ple_gb: 32 histories, ngram 4 heads 9 (q4o ple.cpp golden) */
+static const int32_t ple_gb_hist[32][4] = {
+    {624048, 90470, 425493, -1},
+    {685511, 2, 2, -1},
+    {493866, 2, 487449, 404691},
+    {167951, 166242, 697582, 767389},
+    {353258, 1003567, 2, -1},
+    {1039213, 792084, 773666, 467888},
+    {720526, -1, -1, 2},
+    {359040, 590070, 607699, 875548},
+    {2, 734588, 13300, 651077},
+    {713703, -1, 121761, 567808},
+    {64005, 235876, 295405, 329298},
+    {2, 576974, 938796, -1},
+    {823320, -1, 145138, -1},
+    {496694, 526340, 1041428, 206517},
+    {741520, 20567, 734372, 304776},
+    {126044, 282858, -1, 516037},
+    {1017870, -1, -1, 802288},
+    {471384, 556706, 554106, 377550},
+    {333616, 110670, 660624, 346721},
+    {130505, 666442, 960313, -1},
+    {258711, 2, 704010, 1010940},
+    {16462, 144644, 350677, 911178},
+    {172771, 920137, 605872, 944863},
+    {899977, -1, 100334, 578302},
+    {574644, 262104, 359460, 961835},
+    {951833, 2, -1, 474411},
+    {100522, -1, 790532, 639232},
+    {625309, -1, 657687, -1},
+    {930662, 2, -1, 710527},
+    {198583, 2, 497511, 765295},
+    {564614, -1, -1, 2},
+    {462854, 249858, -1, -1},
+};
+static const uint32_t ple_gb_rows[32][9] = {
+    {106u, 1771u, 2775u, 5172u, 9268u, 15771u, 16129u, 38262u, 103798u},
+    {637u, 1048u, 2970u, 5132u, 9228u, 15799u, 16486u, 46542u, 112078u},
+    {524u, 1214u, 2745u, 6379u, 14571u, 15510u, 16157u, 74413u, 107181u},
+    {165u, 1711u, 2514u, 4936u, 9032u, 15596u, 15942u, 38817u, 104353u},
+    {739u, 1679u, 2432u, 5646u, 13838u, 15709u, 16311u, 67420u, 100188u},
+    {557u, 1019u, 2986u, 4764u, 12956u, 15524u, 16018u, 23732u, 89268u},
+    {752u, 1135u, 2821u, 6295u, 10391u, 15717u, 15998u, 69857u, 102625u},
+    {826u, 1980u, 2359u, 4126u, 12318u, 15455u, 16411u, 21338u, 86874u},
+    {886u, 1845u, 2363u, 3335u, 11527u, 15370u, 16500u, 23914u, 89450u},
+    {325u, 1927u, 2874u, 3180u, 11372u, 15798u, 16318u, 77102u, 109870u},
+    {429u, 1543u, 2946u, 5885u, 9981u, 15816u, 16587u, 51035u, 83803u},
+    {272u, 1666u, 2181u, 4417u, 12609u, 15463u, 16109u, 51847u, 84615u},
+    {398u, 1921u, 2867u, 4193u, 12385u, 15389u, 16076u, 18727u, 84263u},
+    {50u, 1897u, 2335u, 6643u, 14835u, 15338u, 16360u, 66734u, 99502u},
+    {697u, 1067u, 2006u, 5978u, 10074u, 15336u, 16354u, 56810u, 89578u},
+    {42u, 1485u, 2439u, 4629u, 8725u, 15591u, 16256u, 56163u, 88931u},
+    {544u, 1756u, 2949u, 4119u, 12311u, 15585u, 16561u, 51553u, 84321u},
+    {262u, 1129u, 2451u, 3385u, 11577u, 15600u, 15866u, 67995u, 100763u},
+    {658u, 1766u, 2223u, 4287u, 12479u, 15656u, 16087u, 50758u, 83526u},
+    {211u, 1879u, 2168u, 4007u, 12199u, 15819u, 16256u, 61425u, 94193u},
+    {165u, 1518u, 2250u, 6876u, 10972u, 15435u, 16401u, 46238u, 111774u},
+    {930u, 1249u, 2599u, 5956u, 10052u, 15458u, 15883u, 63422u, 96190u},
+    {168u, 1391u, 2789u, 4597u, 12789u, 15313u, 16248u, 61674u, 94442u},
+    {947u, 1242u, 2160u, 5918u, 14110u, 15644u, 15833u, 67692u, 100460u},
+    {532u, 1322u, 2361u, 5685u, 9781u, 15785u, 16474u, 56478u, 89246u},
+    {867u, 1948u, 2656u, 5422u, 13614u, 15636u, 16386u, 42620u, 108156u},
+    {660u, 1552u, 2873u, 5227u, 9323u, 15521u, 16106u, 79149u, 111917u},
+    {423u, 1346u, 2124u, 7002u, 11098u, 15648u, 16354u, 21536u, 87072u},
+    {856u, 1474u, 2445u, 5631u, 13823u, 15579u, 16118u, 75721u, 108489u},
+    {541u, 1789u, 2154u, 3900u, 7996u, 15675u, 16123u, 32894u, 98430u},
+    {232u, 1138u, 2349u, 4703u, 12895u, 15329u, 16224u, 60201u, 92969u},
+    {888u, 1297u, 2733u, 6367u, 10463u, 15404u, 15829u, 53929u, 86697u},
+};
+
+static void run_q4e_ple_checks(void)
+{
+    printf("== qwen4exp PLE n-gram hash / dilated conv unit checks ==\n");
+    uint32_t ctx[8], rows[64];
+    /* config A: the synthetic model's hash config, goldens from q4o */
+    const uint64_t ma[3] = { 1000003, 1000033, 1000037 };
+    const uint64_t oa[4] = { 0, 64, 128, 192 };
+    const uint64_t va[4] = { 64, 64, 64, 64 };
+    int ok = 1;
+    for (int i = 0; i < 32 && ok; i++) {
+        llm_q4e_ple_context(3, 1, ple_ga_hist[i], ctx);
+        llm_q4e_ple_rows(3, 2, ma, oa, va, ctx, rows);
+        for (int h = 0; h < 4 && ok; h++)
+            ok = rows[h] == ple_ga_rows[i][h];
+    }
+    ocheck("ple_rows hash == q4o (ngram 3, EOS cut, missing preds)", ok);
+    /* config B: 64-bit multipliers wrap uint64, mixed vocab sizes */
+    const uint64_t mb[4] = { 0x9E3779B97F4A7C15ull, 0xC2B2AE3D27D4EB4Full,
+                             0x165667B19E3779F9ull, 0x85EBCA77C2B2AE63ull };
+    const uint64_t ob[9] = { 0, 1000, 1997, 3021, 7117, 15309, 15820,
+                             16597, 82133 };
+    const uint64_t vb[9] = { 1000, 997, 1024, 4096, 8192, 511, 777,
+                             65536, 32768 };
+    ok = 1;
+    for (int i = 0; i < 32 && ok; i++) {
+        llm_q4e_ple_context(4, 2, ple_gb_hist[i], ctx);
+        llm_q4e_ple_rows(4, 3, mb, ob, vb, ctx, rows);
+        for (int h = 0; h < 9 && ok; h++)
+            ok = rows[h] == ple_gb_rows[i][h];
+    }
+    ocheck("ple_rows hash == q4o (uint64 wrap, ngram 4, 9 heads)", ok);
+    /* context semantics: the token's own EOS does not cut its context; a
+     * missing predecessor reads as EOS from there on */
+    int32_t h1[3] = { 1, 7, 8 }, h2[3] = { 5, -1, 9 }, h3[3] = { 5, 1, 9 };
+    llm_q4e_ple_context(3, 1, h1, ctx);
+    ok = ctx[0] == 1 && ctx[1] == 7 && ctx[2] == 8;
+    llm_q4e_ple_context(3, 1, h2, ctx);
+    ok = ok && ctx[0] == 5 && ctx[1] == 1 && ctx[2] == 1;
+    llm_q4e_ple_context(3, 1, h3, ctx);
+    ok = ok && ctx[0] == 5 && ctx[1] == 1 && ctx[2] == 1;
+    ocheck("ple_context EOS cut semantics", ok);
+    /* dilated depthwise conv + SiLU vs an independent double computation,
+     * including the window shift (oldest column drops, normed appends) */
+    enum { CH = 4, KK = 3, DIL = 3, HH = (KK - 1) * DIL };
+    float cw[CH * KK], nx[CH], win[CH * HH], out[CH], keep[CH * HH];
+    for (int c = 0; c < CH; c++) {
+        nx[c] = 0.3f * c - 0.45f;
+        for (int k = 0; k < KK; k++)
+            cw[c * KK + k] = 0.2f * (k + 1) - 0.15f * c;
+        for (int j = 0; j < HH; j++)
+            win[c * HH + j] = 0.1f * j - 0.05f * c + 0.02f;
+    }
+    memcpy(keep, win, sizeof(win));
+    llm_q4e_ple_conv(cw, nx, win, CH, KK, DIL, out);
+    double m = 0;
+    ok = 1;
+    for (int c = 0; c < CH; c++) {
+        double sum = 0;
+        for (int k = 0; k < KK; k++) {
+            int j = HH - (KK - 1 - k) * DIL;
+            sum += cw[c * KK + k] *
+                   (j == HH ? nx[c] : keep[c * HH + j]);
+        }
+        double want = sum / (1.0 + exp(-sum));
+        double d = fabs((double)out[c] - want);
+        if (d > m)
+            m = d;
+        for (int j = 0; j + 1 < HH && ok; j++)
+            ok = win[c * HH + j] == keep[c * HH + j + 1];
+        ok = ok && win[c * HH + HH - 1] == nx[c];
+    }
+    report("ple dilated conv + shift vs double", m, 1e-5);
+    ocheck("ple conv window shifts one column, appends normed", ok);
+    /* mutation: dilation 1 reads different columns and must differ */
+    float win1[CH * (KK - 1)], out1[CH];
+    for (int c = 0; c < CH; c++)
+        for (int j = 0; j < KK - 1; j++)
+            win1[c * (KK - 1) + j] = keep[c * HH + j];
+    llm_q4e_ple_conv(cw, nx, win1, CH, KK, 1, out1);
+    ocheck("ple conv dilation sensitive (dil 3 != dil 1)",
+           fdiff(out, out1, CH) > 1e-4);
+    /* mutation: a zeroed history must differ from the primed window */
+    float win0[CH * HH], out0[CH];
+    memset(win0, 0, sizeof(win0));
+    llm_q4e_ple_conv(cw, nx, win0, CH, KK, DIL, out0);
+    ocheck("ple conv history sensitive (zeroed != primed)",
+           fdiff(out, out0, CH) > 1e-4);
+}
+
+/* qwen4exp: per-token logits vs the double reference (now including the
+ * MoE mixture: router top-k, routed experts, shared expert, and the PLE
+ * n-gram gather / gated value / dilated conv from the external shard),
+ * batch==incr, pair==incr (the per-token graph makes multi-token steps
+ * exact, the PLE conv window carries across incremental steps) and greedy
+ * generation.  This short sequence stays in the indexer's identity regime
+ * (top_k=2048); tokens[0]=1 is the PLE EOS, so the early contexts exercise
+ * the EOS cut.  The PLE-off A/B replay proves the n-gram path is live. */
+/* qwen4exp expert hot-cache pool (q4o expert_pool.cpp / prefetch.cpp): the
+ * encapsulation gate (pool ON == OFF BIT-identical logits, since the MoE
+ * weighted sum stays in canonical routing order via reduce_order even though
+ * experts are staged resident-first), a small-pool eviction stress, and a
+ * hit-rate sanity check (warm pool hits > cold).  The double reference stays
+ * pool-independent, so ON == OFF == double ref. */
+static void run_q4e_pool_checks(llm_engine *e, const int *tokens, int T)
+{
+    const llm_cfg *c = llm_config(e);
+    int V = c->n_vocab;
+    printf("== qwen4exp expert pool: ON==OFF encapsulation + eviction + hits ==\n");
+    float *off = malloc((size_t)T * V * 4);
+    float *on = malloc((size_t)T * V * 4);
+    float *st = malloc((size_t)T * V * 4);
+    double *lr = malloc((size_t)V * 8);
+    if (!off || !on || !st || !lr)
+        exit(1);
+    /* OFF baseline: the per-token GGUF read path (no pool, no prefetch) */
+    llm_q4e_pool_set(0, 8.0, 0);
+    ocheck("q4e pool OFF disabled", !llm_q4e_pool_enabled());
+    for (int p = 0; p < T; p++)
+        llm_step(e, tokens[p], p, off + (size_t)p * V);
+    /* ON generous pool: hot experts resident, staged resident-first */
+    llm_q4e_pool_set(128, 8.0, 2);
+    ocheck("q4e pool ON enabled", llm_q4e_pool_enabled());
+    llm_q4e_pool_reset_stats();
+    for (int p = 0; p < T; p++)
+        llm_step(e, tokens[p], p, on + (size_t)p * V);
+    double m = 0;
+    for (int p = 0; p < T; p++) {
+        double d = fdiff(on + (size_t)p * V, off + (size_t)p * V, V);
+        if (d > m) m = d;
+    }
+    ocheck("q4e pool ON==OFF bit-identical (encapsulation)", m == 0.0);
+    uint64_t hits, misses, ev, rej, ins, ph, bu, bc;
+    llm_q4e_pool_stats(&hits, &misses, &ev, &rej, &ins, &ph, &bu, &bc);
+    printf("  pool ON: hits=%llu misses=%llu evict=%llu rejected=%llu "
+           "inserts=%llu prewarm_hits=%llu used=%lluKiB cap=%lluKiB\n",
+           (unsigned long long)hits, (unsigned long long)misses,
+           (unsigned long long)ev, (unsigned long long)rej,
+           (unsigned long long)ins, (unsigned long long)ph,
+           (unsigned long long)(bu >> 10), (unsigned long long)(bc >> 10));
+    ocheck("q4e pool warm hits > 0", hits > 0);
+    /* ON vs the pool-independent double reference at the last position */
+    llm_ref_forward(e, tokens, T, lr);
+    report("q4e pool ON logits vs double ref",
+           max_diff(on + (size_t)(T - 1) * V, lr, V), 2e-3);
+    /* small-pool eviction stress: a tiny arena forces misses/evictions/
+     * rejects, yet the canonical reduction keeps the output identical */
+    llm_q4e_pool_set(1, 1.0, 0);
+    llm_q4e_pool_reset_stats();
+    for (int p = 0; p < T; p++)
+        llm_step(e, tokens[p], p, st + (size_t)p * V);
+    m = 0;
+    for (int p = 0; p < T; p++) {
+        double d = fdiff(st + (size_t)p * V, off + (size_t)p * V, V);
+        if (d > m) m = d;
+    }
+    ocheck("q4e small-pool stress==OFF bit-identical", m == 0.0);
+    llm_q4e_pool_stats(&hits, &misses, &ev, &rej, &ins, &ph, &bu, &bc);
+    printf("  pool stress: hits=%llu misses=%llu evict=%llu rejected=%llu\n",
+           (unsigned long long)hits, (unsigned long long)misses,
+           (unsigned long long)ev, (unsigned long long)rej);
+    ocheck("q4e small-pool eviction stress exercised", ev + rej > 0);
+    /* hit-rate sanity: cold first token vs the warm continuation */
+    llm_q4e_pool_set(128, 8.0, 2);
+    llm_q4e_pool_clear();
+    llm_q4e_pool_reset_stats();
+    llm_step(e, tokens[0], 0, NULL);
+    uint64_t ch, cm;
+    llm_q4e_pool_stats(&ch, &cm, NULL, NULL, NULL, NULL, NULL, NULL);
+    for (int p = 1; p < T; p++)
+        llm_step(e, tokens[p], p, NULL);
+    uint64_t wh, wm;
+    llm_q4e_pool_stats(&wh, &wm, NULL, NULL, NULL, NULL, NULL, NULL);
+    printf("  pool hit-rate: cold hits=%llu misses=%llu | "
+           "warm hits=%llu misses=%llu\n",
+           (unsigned long long)ch, (unsigned long long)cm,
+           (unsigned long long)wh, (unsigned long long)wm);
+    ocheck("q4e warm hits > cold hits", wh > ch);
+    /* restore the default OFF path for any later checks */
+    llm_q4e_pool_set(0, 8.0, 0);
+    free(off); free(on); free(st); free(lr);
+}
+
+/* stage-9 IQ2_S GEMV kernel unit check (no model needed): the sim twin's
+ * on-the-fly dequant dot must equal host dequant (iquant.c) followed by the
+ * sequential F32 dot BIT-EXACTLY -- same dequant math, same FP order. */
+static void run_q4e_iq_gemv_checks(void)
+{
+#ifdef KUDA_SIM
+    enum { N = 6, K = 512, NB = K / 256 };
+    static uint8_t W[N * NB * 82];
+    float x[K], frow[K];
+    for (size_t i = 0; i < sizeof(W); i++)
+        W[i] = rbyte();
+    /* every bit pattern is a legal IQ2_S block; only d needs a sane f16 */
+    for (int r = 0; r < N; r++)
+        for (int b = 0; b < NB; b++) {
+            uint16_t d = f2h(0.004f + (frand() + 0.5f) * 0.004f);
+            memcpy(W + ((size_t)r * NB + b) * 82, &d, 2);
+        }
+    for (int k = 0; k < K; k++)
+        x[k] = frand();
+    int exact = 1;
+    for (int r = 0; r < N; r++) {
+        const uint8_t *row = W + (size_t)r * NB * 82;
+        if (ggml_dequantize(GGML_TYPE_IQ2_S, row, frow, K))
+            exact = 0;
+        float acc = 0.0f;
+        for (int k = 0; k < K; k++)
+            acc += frow[k] * x[k];
+        float got = iq2s_row_dot_sim(row, x, NB, ggml_iq2s_grid());
+        if (got != acc)
+            exact = 0;
+    }
+    ocheck("q4e iq2s GEMV twin == dequant+F32 dot (bit-exact)", exact);
+#endif
+}
+
+static void run_q4e_checks(llm_engine *e, const char *label, int iq)
+{
+    const llm_cfg *c = llm_config(e);
+    printf("== %s: wide-residual + MoE embd=%d L=%d vocab=%d ctx=%d ==\n",
+           label, c->n_embd, c->n_layers, c->n_vocab, llm_ctx(e));
+    int T = T_SEQ;
+    int tokens[T_SEQ];
+    tokens[0] = 1; tokens[1] = 5; tokens[2] = 9;
+    float *li = malloc((size_t)T * c->n_vocab * 4);
+    double *lr = malloc((size_t)c->n_vocab * 8);
+    float *lb = malloc((size_t)c->n_vocab * 4);
+    for (int p = 0; p < T; p++) {
+        if (p >= T_PROMPT)
+            tokens[p] = argmaxf(li + (size_t)(p - 1) * c->n_vocab, c->n_vocab);
+        llm_step(e, tokens[p], p, li + (size_t)p * c->n_vocab);
+        llm_ref_forward(e, tokens, p + 1, lr);
+        char lbl[64];
+        snprintf(lbl, sizeof(lbl), "q4e logits pos %d vs double ref", p);
+        report(lbl, max_diff(li + (size_t)p * c->n_vocab, lr, c->n_vocab),
+               2e-3);
+    }
+    printf("sequence:");
+    for (int p = 0; p < T; p++)
+        printf(" %d", tokens[p]);
+    printf("\n");
+    for (int p = 0; p < T; p++) {
+        llm_batch(e, tokens, p + 1, lb);
+        char lbl[64];
+        snprintf(lbl, sizeof(lbl), "q4e batch==incr pos %d", p);
+        double m = 0;
+        for (int i = 0; i < c->n_vocab; i++) {
+            double d = fabs((double)lb[i] - li[(size_t)p * c->n_vocab + i]);
+            if (d > m)
+                m = d;
+        }
+        report(lbl, m, 1e-5);
+    }
+    float *lp = malloc((size_t)2 * c->n_vocab * 4);
+    for (int p = 0; p + 1 < T; p++) {
+        replay_prefix(e, tokens, p);
+        llm_pair(e, tokens[p], tokens[p + 1], p, lp);
+        for (int col = 0; col < 2; col++) {
+            char lbl[64];
+            snprintf(lbl, sizeof(lbl), "q4e pair==incr pos %d col %d", p, col);
+            double m = 0;
+            for (int i = 0; i < c->n_vocab; i++) {
+                double d = fabs((double)lp[(size_t)col * c->n_vocab + i] -
+                                li[(size_t)(p + col) * c->n_vocab + i]);
+                if (d > m)
+                    m = d;
+            }
+            report(lbl, m, 1e-5);
+        }
+    }
+    free(lp);
+    /* expert pool A/B (before the greedy generate, which leaves gpu_greedy
+     * set and would divert llm_step away from writing logits) */
+    run_q4e_pool_checks(e, tokens, T);
+    /* stage-9 i-quant GEMV A/B: the quantized-upload / on-the-fly dequant
+     * path must equal the host-dequant -> F32 GEMV correctness path
+     * (bit-identical in the sim; a stub that skips experts would differ) */
+    int iq_on = llm_q4e_iq_gemv_enabled();
+    setenv("LLM_Q4E_IQ_GEMV_OFF", "1", 1);
+    for (int p = 0; p < T; p++)
+        llm_step(e, tokens[p], p, p == T - 1 ? lb : NULL);
+    unsetenv("LLM_Q4E_IQ_GEMV_OFF");
+    ocheck("q4e iq GEMV == F32 path (0 diff)",
+           fdiff(lb, li + (size_t)(T - 1) * c->n_vocab, c->n_vocab) == 0.0);
+    if (iq && getenv("LLM_SIM_OPS"))
+        ocheck("q4e iq2s GEMV path active (quantized upload)", iq_on);
+    /* PLE A/B: with the gather / gate / conv disabled the logits must
+     * differ (a no-op stub would pass the ref checks silently) */
+    setenv("LLM_Q4E_PLE_OFF", "1", 1);
+    for (int p = 0; p < T; p++)
+        llm_step(e, tokens[p], p, p == T - 1 ? lb : NULL);
+    unsetenv("LLM_Q4E_PLE_OFF");
+    ocheck("q4e PLE active (logits differ with PLE off)",
+           fdiff(lb, li + (size_t)(T - 1) * c->n_vocab, c->n_vocab) > 1e-6);
+    int want = argmaxf(li + (size_t)(T_PROMPT - 1) * c->n_vocab, c->n_vocab);
+    int got = -1, ngot = 0;
+    llm_params gp = { 0 };
+    gp.max_tokens = 1;
+    gp.out_ids = &got;
+    gp.n_out_ids = &ngot;
+    gp.out_ids_cap = 1;
+    llm_stats gs;
+    int grc = llm_generate_ids(e, tokens, T_PROMPT, &gp, &gs);
+    const float *gl = li + (size_t)(T_PROMPT - 1) * c->n_vocab;
+    ocheck("q4e greedy generate~=logits argmax", grc == 0 && ngot == 1 &&
+           got >= 0 && got < c->n_vocab && gl[got] >= gl[want] - 2e-3f);
+    free(li); free(lr); free(lb);
+}
+
+/* qwen4exp long context (top_k=16, kpool=4): the lightning indexer leaves
+ * its identity regime at pos 19 (n_pool > top_k/kpool = 4; identity holds
+ * through pos 18).  (a) identity positions must stay BIT-identical to the
+ * dense path (LLM_Q4E_IDX_OFF A/B replay, 0 diff); (b) long logits vs the
+ * double reference across the boundary, with every tail phase, and deep in
+ * the selection regime; (c) the selection must actually drop blocks (pos 99
+ * differs from dense); pair==incr stays exact past the boundary. */
+static void run_q4e_long_checks(llm_engine *e, const char *label)
+{
+    const llm_cfg *c = llm_config(e);
+    int V = c->n_vocab, T = T_LONG;
+    printf("== %s: QSA indexer long ctx=%d ==\n", label, llm_ctx(e));
+    int tokens[T_LONG];
+    for (int p = 0; p < T; p++)
+        tokens[p] = (p * 37 + 11) % V;
+    float *li = malloc((size_t)T * V * 4);
+    float *ld = malloc((size_t)T * V * 4);
+    double *lr = malloc((size_t)V * 8);
+    float *lp = malloc((size_t)2 * V * 4);
+    if (!li || !ld || !lr || !lp)
+        exit(1);
+    for (int p = 0; p < T; p++)
+        llm_step(e, tokens[p], p, li + (size_t)p * V);
+    static const int at[] = { 17, 18, 19, 20, 41, 42, 63, T_LONG - 1 };
+    for (size_t k = 0; k < sizeof(at) / sizeof(at[0]); k++) {
+        int p = at[k];
+        llm_ref_forward(e, tokens, p + 1, lr);
+        char lbl[64];
+        snprintf(lbl, sizeof(lbl), "q4e long logits pos %d vs double ref", p);
+        report(lbl, max_diff(li + (size_t)p * V, lr, V), 2e-3);
+    }
+    /* dense A/B replay: identity positions bit-exact, selection active */
+    setenv("LLM_Q4E_IDX_OFF", "1", 1);
+    for (int p = 0; p < T; p++)
+        llm_step(e, tokens[p], p, ld + (size_t)p * V);
+    unsetenv("LLM_Q4E_IDX_OFF");
+    double m = 0;
+    for (int p = 0; p <= 18; p++) {
+        double d = fdiff(li + (size_t)p * V, ld + (size_t)p * V, V);
+        if (d > m)
+            m = d;
+    }
+    ocheck("q4e identity == dense attention (0 diff)", m == 0.0);
+    ocheck("q4e long selection active (pos 99 differs from dense)",
+           fdiff(li + (size_t)(T - 1) * V, ld + (size_t)(T - 1) * V, V) >
+           1e-6);
+    /* pair==incr across the boundary and deep in the selection regime */
+    static const int pat[] = { 17, 18, 62, T_LONG - 2 };
+    for (size_t k = 0; k < sizeof(pat) / sizeof(pat[0]); k++) {
+        int p = pat[k];
+        replay_prefix(e, tokens, p);
+        llm_pair(e, tokens[p], tokens[p + 1], p, lp);
+        for (int col = 0; col < 2; col++) {
+            char lbl[64];
+            snprintf(lbl, sizeof(lbl), "q4e long pair==incr pos %d col %d",
+                     p, col);
+            report(lbl, fdiff(lp + (size_t)col * V,
+                              li + (size_t)(p + col) * V, V), 1e-5);
+        }
+    }
+    free(li); free(ld); free(lr); free(lp);
 }
 
 /* Attention over many positions: with 4 query heads per KV head and plen
@@ -1353,6 +2324,54 @@ static int selftest(const char *cubin_arg)
         run_mtp_checks(e, lbl);
         llm_free(e);
         remove(path);
+    }
+    /* qwen4exp: F32 experts and IQ2_S routed experts (stage-9 quantized
+     * iq2s_gemv path + the dequant -> F32 GEMV correctness path as A/B);
+     * the router / indexer / PLE / iq-GEMV unit checks need no model */
+    run_q4e_route_checks();
+    run_q4e_idx_checks();
+    run_q4e_ple_checks();
+    run_q4e_iq_gemv_checks();
+    for (int q = 0; q < 2; q++) {
+        const char *path = "llm_selftest_qwen4exp.gguf";
+        char spath[256];
+        syn4e_shard_path(path, spath, sizeof(spath));
+        lcg = 777;
+        if (!syn4e_write(path, q, T_SEQ, 2048)) {
+            printf("cannot write %s\n", path);
+            return 1;
+        }
+        llm_engine *e = llm_load(path, cubin, T_SEQ);
+        if (!e) {
+            printf("load failed: %s\n", path);
+            return 1;
+        }
+        run_q4e_checks(e, q ? "qwen4exp IQ2_S experts" : "qwen4exp F32", q);
+        llm_free(e);
+        remove(path);
+        remove(spath);
+    }
+    /* qwen4exp long context: a small indexer top_k so the block selection
+     * leaves its identity regime early (pos 19); F32 experts keep the sim
+     * runtime of the 100-token replays sane */
+    {
+        const char *path = "llm_selftest_qwen4exp_long.gguf";
+        char spath[256];
+        syn4e_shard_path(path, spath, sizeof(spath));
+        lcg = 777;
+        if (!syn4e_write(path, 0, T_LONG, 16)) {
+            printf("cannot write %s\n", path);
+            return 1;
+        }
+        llm_engine *e = llm_load(path, cubin, T_LONG);
+        if (!e) {
+            printf("load failed: %s\n", path);
+            return 1;
+        }
+        run_q4e_long_checks(e, "qwen4exp long top_k=16");
+        llm_free(e);
+        remove(path);
+        remove(spath);
     }
     T_H = 4 * T_KV;
     T_CTX = T_LONG;

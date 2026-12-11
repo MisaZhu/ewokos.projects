@@ -44,7 +44,29 @@ typedef struct {
     int          has_pending_wg;
     struct { int line; int rows; } pragmas[64]; /* q8b_rows_per_group scan   */
     int          npragmas;
+    /* ---- function templates (constant integer parameters only) ---------- */
+    struct {
+        char *name;
+        char *params[4];
+        int   nparams;
+        int   tok_start, tok_end;  /* definition span in L->toks            */
+    } tmpls[32];
+    int ntmpls;
+    struct {
+        char *base;
+        long long args[4];
+        int   nargs;
+        kfe_function *fn;
+    } insts[64];
+    int ninsts;
+    int inst_depth;
+    int in_targs;     /* parsing template arguments: '>' closes, not compares */
 } Parser;
+
+static int find_template(Parser *P, const char *name);
+static kfe_function *instantiate_template(Parser *P, int ti,
+                                          const long long *args, int nargs);
+static int const_int(kfe_expr *e, long long *out);
 
 /* ---- error / token helpers ---------------------------------------------- */
 static void perr(Parser *P, const char *fmt, ...)
@@ -811,6 +833,32 @@ static kfe_expr *parse_primary(Parser *P)
             }
         }
         adv(P);
+        /* function template instantiation: name<const, ...>(args) */
+        {
+            kfe_function *tmpl_fn = NULL;
+            if (is_punct(P, P_LT)) {
+                int ti = find_template(P, name);
+                if (ti >= 0) {
+                    long long ta[4]; int nt = 0;
+                    adv(P); /* '<' */
+                    P->in_targs++;
+                    for (;;) {
+                        kfe_expr *ce = parse_assignment(P);
+                        long long v;
+                        if (!ce || !const_int(ce, &v)) {
+                            perr(P, "template argument must be a constant integer");
+                            break;
+                        }
+                        if (nt < 4) ta[nt++] = v;
+                        if (!eat_punct(P, P_COMMA)) break;
+                    }
+                    P->in_targs--;
+                    if (!P->has_err) {
+                        expect_punct(P, P_GT, "'>'");
+                        tmpl_fn = instantiate_template(P, ti, ta, nt);
+                    }
+                }
+            }
         /* function/builtin call? */
         if (is_punct(P, P_LPAREN)) {
             kfe_expr *e = new_expr(E_CALL);
@@ -828,7 +876,10 @@ static kfe_expr *parse_primary(Parser *P)
             }
             expect_punct(P, P_RPAREN, "')'");
             /* resolve builtin vs user function */
-            {
+            if (tmpl_fn) {
+                e->callee = tmpl_fn;
+                e->type = tmpl_fn->ret;
+            } else {
                 int id = kfe_builtin_lookup(name);
                 if (id != BI_NONE) {
                     e->is_builtin = 1;
@@ -866,6 +917,7 @@ static kfe_expr *parse_primary(Parser *P)
                 }
             }
             return parse_postfix(P, e);
+        }
         }
         /* variable reference */
         {
@@ -1072,7 +1124,7 @@ static kfe_expr *parse_shift(Parser *P)
 static kfe_expr *parse_rel(Parser *P)
 {
     kfe_expr *a = parse_shift(P);
-    while (a && (is_punct(P,P_LT)||is_punct(P,P_GT)||is_punct(P,P_LE)||is_punct(P,P_GE))) {
+    while (a && (is_punct(P,P_LT)||(is_punct(P,P_GT)&&!P->in_targs)||is_punct(P,P_LE)||is_punct(P,P_GE))) {
         kfe_op op = is_punct(P,P_LT)?OP_LT:(is_punct(P,P_GT)?OP_GT:(is_punct(P,P_LE)?OP_LE:OP_GE));
         kfe_expr *b; adv(P);
         b = parse_shift(P);
@@ -1916,6 +1968,152 @@ static void skip_qualifier_idents(Parser *P, int *is_kernel, int *is_device)
     }
 }
 
+/* ---- function templates (constant integer parameters) -------------------
+ * A template<int SEG, ...> __device__ definition is kept as a token span.
+ * At a call site name<const, ...>(args) the span is re-parsed with the
+ * parameter identifiers substituted by integer literals, so array sizes and
+ * arithmetic fold exactly as in a hand-written specialization. */
+static int find_template(Parser *P, const char *name)
+{
+    int i;
+    for (i = 0; i < P->ntmpls; i++)
+        if (!strcmp(P->tmpls[i].name, name)) return i;
+    return -1;
+}
+
+/* declarator name of a definition span: first identifier directly followed
+ * by '(' (attribute parenthesised groups are skipped) */
+static char *template_span_name(Parser *P, int start, int end)
+{
+    int i;
+    for (i = start; i + 1 < end; i++) {
+        kfe_token *t = &P->L->toks[i];
+        if (t->kind != TK_IDENT) continue;
+        if (!strcmp(t->text, "__launch_bounds__") ||
+            !strcmp(t->text, "__attribute__") || !strcmp(t->text, "__attribute")) {
+            if (i + 1 < end && P->L->toks[i + 1].kind == TK_PUNCT &&
+                P->L->toks[i + 1].punct == P_LPAREN) {
+                int depth = 1;
+                i += 2;
+                while (i < end && depth > 0) {
+                    if (P->L->toks[i].kind == TK_PUNCT) {
+                        if (P->L->toks[i].punct == P_LPAREN) depth++;
+                        else if (P->L->toks[i].punct == P_RPAREN) depth--;
+                    }
+                    i++;
+                }
+            }
+            continue;
+        }
+        if (P->L->toks[i + 1].kind == TK_PUNCT &&
+            P->L->toks[i + 1].punct == P_LPAREN)
+            return t->text;
+    }
+    return NULL;
+}
+
+static kfe_function *instantiate_template(Parser *P, int ti,
+                                          const long long *args, int nargs)
+{
+    int i, j, n, nfuncs_before, off;
+    kfe_lexer L2;
+    Parser P2;
+    kfe_function *f = NULL;
+    char mangled[128];
+    int is_kernel = 0, is_device = 0;
+    kfe_type ret; int c = 0;
+    char *name;
+
+    if (nargs != P->tmpls[ti].nparams) {
+        perr(P, "template '%s' expects %d arguments, got %d",
+             P->tmpls[ti].name, P->tmpls[ti].nparams, nargs);
+        return NULL;
+    }
+    for (i = 0; i < P->ninsts; i++) {
+        if (strcmp(P->insts[i].base, P->tmpls[ti].name) ||
+            P->insts[i].nargs != nargs) continue;
+        for (j = 0; j < nargs; j++)
+            if (P->insts[i].args[j] != args[j]) break;
+        if (j == nargs) return P->insts[i].fn;
+    }
+    if (P->inst_depth >= 4) { perr(P, "template instantiation too deep"); return NULL; }
+    if (P->ninsts >= 64) { perr(P, "too many template instantiations"); return NULL; }
+
+    n = P->tmpls[ti].tok_end - P->tmpls[ti].tok_start;
+    memset(&L2, 0, sizeof(L2));
+    L2.toks = (kfe_token *)calloc((size_t)n + 1, sizeof(kfe_token));
+    if (!L2.toks) { perr(P, "out of memory"); return NULL; }
+    for (i = 0; i < n; i++) {
+        kfe_token *t = &P->L->toks[P->tmpls[ti].tok_start + i];
+        L2.toks[i] = *t;
+        if (t->kind == TK_IDENT) {
+            for (j = 0; j < nargs; j++) {
+                if (!strcmp(t->text, P->tmpls[ti].params[j])) {
+                    L2.toks[i].kind = TK_INT;
+                    L2.toks[i].ival = args[j];
+                    L2.toks[i].text = NULL;
+                    break;
+                }
+            }
+            if (L2.toks[i].kind == TK_IDENT)
+                L2.toks[i].text = dupstr(t->text);
+        } else if (t->kind == TK_STRING) {
+            L2.toks[i].text = dupstr(t->text);
+        }
+    }
+    L2.ntoks = n + 1;   /* trailing zeroed entry is TK_EOF */
+
+    nfuncs_before = P->prog->nfuncs;
+    P2 = *P;
+    P2.L = &L2;
+    P2.curfn = NULL;
+    P2.frame_off = 0; P2.local_off = 0;
+    P2.sym_visible = 0; P2.nscope = 0;
+    P2.has_err = 0; P2.err[0] = 0;
+    P2.extern_c_depth = 0;
+    P2.in_targs = 0;
+    P2.inst_depth = P->inst_depth + 1;
+
+    skip_qualifier_idents(&P2, &is_kernel, &is_device);
+    if (!P2.has_err && is_type_start(&P2) && parse_type(&P2, &ret, &c) &&
+        tk(&P2)->kind == TK_IDENT) {
+        name = expect_ident(&P2, "template function name");
+        if (name) {
+            off = snprintf(mangled, sizeof mangled, "%s", P->tmpls[ti].name);
+            for (j = 0; j < nargs && off < (int)sizeof mangled - 4; j++)
+                off += snprintf(mangled + off, sizeof mangled - (size_t)off,
+                                "$%lld", args[j]);
+            f = parse_function_rest(&P2, 0, 1, ret, mangled);
+        }
+    }
+    if (P2.has_err || !f || !f->body) {
+        pwarn(P, "skipping template '%s' instantiation: %s",
+              P->tmpls[ti].name, P2.has_err ? P2.err : "bad declaration");
+        while (P->prog->nfuncs > nfuncs_before)
+            free_function(P->prog->funcs[--P->prog->nfuncs]);
+        f = NULL;
+    }
+    /* nested instantiations and constants discovered in the body persist */
+    P->ninsts = P2.ninsts;
+    memcpy(P->insts, P2.insts, sizeof(P->insts));
+    P->nconsts = P2.nconsts;
+    memcpy(P->consts, P2.consts, sizeof(P->consts));
+    if (f) {
+        i = P->ninsts++;
+        P->insts[i].base = dupstr(P->tmpls[ti].name);
+        memcpy(P->insts[i].args, args, sizeof(args[0]) * (size_t)nargs);
+        P->insts[i].nargs = nargs;
+        P->insts[i].fn = f;
+    }
+    if (P2.warn[0]) {
+        size_t wn = strlen(P->warn);
+        snprintf(P->warn + wn, sizeof(P->warn) - wn, "%s%s",
+                 wn ? "\n" : "", P2.warn);
+    }
+    kfe_lex_free(&L2);
+    return f;
+}
+
 /* ---- fixup pass: resolve forward function calls ------------------------- */
 static void fixup_expr(kfe_program *prog, kfe_expr *e)
 {
@@ -2050,8 +2248,52 @@ kfe_program *kfe_parse(const char *source, char *errbuf, size_t errsz)
             if (is_punct(&P, P_RBRACE) && P.extern_c_depth > 0) {
                 adv(&P); P.extern_c_depth--; continue;
             }
-            /* templates / using-declarations: out of M1 subset (M3 scope) */
+            /* function templates with constant integer parameters are
+             * recorded as token spans and instantiated at call sites;
+             * anything else stays out of subset (M3 scope) */
             if (is_ident(&P,"template")) {
+                int start_pos = P.L->pos;
+                char *params[4]; int np = 0; int bad = 0;
+                adv(&P);
+                if (!is_punct(&P, P_LT)) bad = 1;
+                else {
+                    adv(&P);
+                    for (;;) {
+                        if (is_ident(&P,"int")) adv(&P);
+                        else if (is_ident(&P,"unsigned")) {
+                            adv(&P);
+                            if (is_ident(&P,"int")) adv(&P);
+                        } else { bad = 1; break; }
+                        if (tk(&P)->kind != TK_IDENT) { bad = 1; break; }
+                        if (np < 4) params[np++] = dupstr(tk(&P)->text);
+                        adv(&P);
+                        if (!eat_punct(&P, P_COMMA)) break;
+                    }
+                    if (!bad && !is_punct(&P, P_GT)) bad = 1;
+                    if (!bad) adv(&P);
+                }
+                if (!bad && np > 0) {
+                    int ts = P.L->pos, te;
+                    char *nm;
+                    skip_declaration(&P);
+                    te = P.L->pos;
+                    nm = template_span_name(&P, ts, te);
+                    if (nm && P.ntmpls < 32) {
+                        int ti = P.ntmpls++;
+                        P.tmpls[ti].name = dupstr(nm);
+                        memcpy(P.tmpls[ti].params, params,
+                               sizeof(params[0]) * (size_t)np);
+                        P.tmpls[ti].nparams = np;
+                        P.tmpls[ti].tok_start = ts;
+                        P.tmpls[ti].tok_end = te;
+                        continue;
+                    }
+                    pwarn(&P, "skipping template declaration (unsupported form)");
+                    while (np > 0) free(params[--np]);
+                    continue;
+                }
+                while (np > 0) free(params[--np]);
+                P.L->pos = start_pos;
                 pwarn(&P, "skipping template declaration (M3 scope)");
                 adv(&P);
                 skip_balanced(&P, P_LT, P_GT);
