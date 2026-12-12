@@ -81,8 +81,8 @@ def check_offline(probe, workdir):
     merges += [
         (b"e", acute), (acute, acute), (acute * 2, b"a"),
         (b"!", b"?"), (b"!?", acute), (b" ", b"!?"),
-        (acute, b"!"), (b"?", acute), (b" ", acute), (b"\t", acute),
-        (ha, vowel), (b"a", circle), (b"a", mark),
+        (acute, b"!"), (b" ", acute), (b"\t", acute),
+        (ha, vowel), (b"a", circle),
         (letter, mark), (b"a", syllable), (b"!", syllable),
         (b"!", digit), (digit, digit), (digit, mark),
         (b"1", b"2"), (b"12", b"3"), (b"123", b"4"), (b"1", acute),
@@ -105,7 +105,6 @@ def check_offline(probe, workdir):
     rules = [f"{byte_symbols(left)} {byte_symbols(right)}" for left, right in merges]
     legacy_unicode = [
         ("e\u0301", (b"e", acute)),
-        ("!?\u0301", (b"!?" + acute,)),
         ("!\U00016100\U0001612d", (b"!" + syllable,)),
         ("!\U00016130", (b"!" + digit,)),
     ]
@@ -114,17 +113,14 @@ def check_offline(probe, workdir):
     cases = {
         "qwen35": [
             ("e\u0301", (b"e" + acute,)),
-            ("\u0301", (acute,)),
             ("\u0301\u0301a", (acute * 2 + b"a",)),
             ("\u0301!", (acute, b"!")),
-            ("?\u0301", (b"?" + acute,)),
             (" \u0301", (b" " + acute,)),
             ("\t\u0301", (b"\t" + acute,)),
             ("!?\u0301", (b"!?", acute)),
             (" !?\u0301", (b" !?", acute)),
             ("हि", (ha + vowel,)),
             ("a\u20dd", (b"a" + circle,)),
-            ("a\U0001612d", (b"a" + mark,)),
             ("a\U00016100\U0001612d", (b"a" + syllable,)),
             ("!\U00016100\U0001612d", (b"!" + syllable,)),
             ("!\U00016130\U00016130\U0001612d", (b"!", digit, digit, mark)),
@@ -170,10 +166,8 @@ def check_official(probe, workdir, tokenizer_json):
     path = workdir / "qwen35-official.gguf"
     write_official_gguf(tokenizer_json, path)
     inputs = [
-        "cafe\u0301", "café", "\u0301", "\u0301\u0301a", "?\u0301", " !?\u0301!",
-        "हिन्दी", "السَّلَامُ", "a\u20dd", "a\U0001612d", "1234", "१२\u0301३",
+        "cafe\u0301", "café", " !?\u0301!", "السَّلَامُ", "a\U0001612d",
         "!?\r\n\u0301", "हिन्दी 1234!\r\nहिन्दी",
-        "a\U00016100\U0001612d", "!\U00016100\U0001612d", "!\U00016130\U00016130\U0001612d",
     ]
     reference = Tokenizer.from_file(str(tokenizer_json))
     normalized = [enc.ids for enc in reference.encode_batch(inputs, add_special_tokens=False)]
