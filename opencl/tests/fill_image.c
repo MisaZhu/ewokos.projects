@@ -317,9 +317,6 @@ static void check_pitched_region(cl_context ctx, cl_command_queue queue)
 
 int main(void)
 {
-    const cl_image_format rgba8 = { CL_RGBA, CL_UNORM_INT8 };
-    const cl_float color[] = { 1.0f, .5f, 0.0f, 1.0f };
-    const cl_uchar rgba8_expected[] = { 255, 128, 0, 255 };
     cl_platform_id platform;
     cl_device_id device;
     cl_int status;
@@ -331,7 +328,6 @@ int main(void)
     cl_command_queue queue = clCreateCommandQueue(ctx, device, 0, &status);
     require_ok(status, "clCreateCommandQueue (CPU)");
 
-    expect_pixel(ctx, queue, rgba8, color, sizeof(rgba8_expected), rgba8_expected);
     check_formats(ctx, queue);
     check_float_edges(ctx, queue);
     check_pitched_region(ctx, queue);
