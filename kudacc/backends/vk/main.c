@@ -142,7 +142,10 @@ static int classify_pc_field(const char *name, uint16_t *kind_out, uint16_t *ord
  *     {
  *         sY += subgroupShuffleDown(sY, uint(sX));
  *     }
- * into a single hardware `sY = subgroupAdd(sY);` instruction.
+ * into `subgroupAdd(sY)` when `gl_SubgroupSize == 32u`, keeping the original
+ * shuffle-down loop for other subgroup widths (e.g. wave64) so two warps are
+ * never summed together.  Because `gl_SubgroupSize` is subgroup-uniform, GPU
+ * drivers constant-fold the branch to zero overhead on 32-wide hardware.
  */
 static int match_shfl_for_hdr(const char *t, char iv[32])
 {
@@ -227,10 +230,17 @@ static char *rewrite_subgroup_add(const char *body, int *out_used)
                 match_shfl_add_stmt(t2, iv, acc)) {
                 size_t ind = (size_t)(t0 - lines[i]);
                 sb_append(&sb, lines[i], ind);
+                sb_puts(&sb, "if (gl_SubgroupSize == 32u) { ");
                 sb_puts(&sb, acc);
                 sb_puts(&sb, " = subgroupAdd(");
                 sb_puts(&sb, acc);
-                sb_puts(&sb, ");\n");
+                sb_puts(&sb, "); } else {\n");
+                sb_puts(&sb, lines[i]);     sb_puts(&sb, "\n");
+                sb_puts(&sb, lines[i + 1]); sb_puts(&sb, "\n");
+                sb_puts(&sb, lines[i + 2]); sb_puts(&sb, "\n");
+                sb_puts(&sb, lines[i + 3]); sb_puts(&sb, "\n");
+                sb_append(&sb, lines[i], ind);
+                sb_puts(&sb, "}\n");
                 *out_used = 1;
                 i += 3;
                 continue;
