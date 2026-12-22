@@ -27,6 +27,7 @@ DIRS = sdl2 \
 	camera \
 	browser \
 	git \
+	kllm \
 	lighttpd \
 	bash \
 	nx11 \

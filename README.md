@@ -22,6 +22,9 @@ Highlights:
 - **kuda** (`kuda/`) — CUDA-driver-API-compatible compute layer (CPU sim +
   per-machine BSP back ends)
 - **llm** (`llm/`) — on-device quantized LLM inference over KUDA
+- **kllm** (`kllm/`) — ported q4o dense/legacy LLM engine on KUDA; Orin
+  fused decode path (QKV/FFN/norm+RoPE/attention/argmax) builds by default
+  with `make projs` and stages `bin/kllm` + `models/kllm_ops.cubin`
 - GPU API stacks (`opengl/`, `vulkan/`, `opencl/`), `sdl2`, `imgui`, `nx11`,
   browser, `lighttpd`, `git`, emulators (`macemu`, `minivmac`, `nesemu`,
   `re3`) and games
