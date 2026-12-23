@@ -13,10 +13,11 @@
 extern "C" {
 #endif
 
-__global__ void q4q6k_gemv3r(const uint8_t *W0, float *y0, int N0,
-                             const uint8_t *W1, float *y1, int N1,
-                             const uint8_t *W2, float *y2, int N2,
-                             const float *x, int K)
+__global__ void __launch_bounds__(256, 3)
+q4q6k_gemv3r(const uint8_t *W0, float *y0, int N0,
+             const uint8_t *W1, float *y1, int N1,
+             const uint8_t *W2, float *y2, int N2,
+             const float *x, int K)
 {
 #ifdef KUDA_SIM
     q4k_gemv3r(W0, y0, N0, W1, y1, N1, NULL, NULL, 0, x, K);

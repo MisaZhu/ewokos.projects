@@ -318,6 +318,27 @@ class Backend {
     (void)s; (void)gamma; (void)cols; (void)eps; (void)gelu;
     return false;
   }
+  // Gemma4 fused tail ops: post-attention rms_add in front of the FFN kernel
+  // and post-FFN rms_add in front of the PLE gate GEMV. Return false to let
+  // the caller use the separate kernels.
+  virtual bool matvec_gemma_ffn_pre_norm(
+      const void* wg, const void* wu, float* h, uint64_t rows,
+      const float* oproj, const float* xres, const float* post_gamma,
+      float* out_res, const float* ffn_gamma, uint64_t cols, float eps,
+      bool gelu) {
+    (void)wg; (void)wu; (void)h; (void)rows; (void)oproj; (void)xres;
+    (void)post_gamma; (void)out_res; (void)ffn_gamma; (void)cols; (void)eps;
+    (void)gelu;
+    return false;
+  }
+  virtual bool matvec_gemma_ple_gate(
+      const void* w, const float* down, const float* ffn_post,
+      const float* proj_new, float* x_res, const float* ple_u, float* out,
+      uint64_t rows, uint64_t cols, float eps) {
+    (void)w; (void)down; (void)ffn_post; (void)proj_new; (void)x_res;
+    (void)ple_u; (void)out; (void)rows; (void)cols; (void)eps;
+    return false;
+  }
   // Per-head RMSNorm + RoPE for q/k and optional V norm in one launch.
   virtual bool rms_rope_qkv_fused(float* q, const float* gq,
                                   float* k, const float* gk,

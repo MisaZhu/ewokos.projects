@@ -1424,34 +1424,54 @@ void DenseEngine::forward_token_gemma(Backend& be, uint32_t token) {
     be.gqa_decode(q, ksrc, vsrc, n_kv, H, KV, hd, 1.0f, attn);
 
     matvec(be, *lw.o, attn, proj, E, QD);
-    be.rms_add(proj, static_cast<const float*>(weight(be, *lw.attn_post_norm)), x, proj, E,
-               cfg_.eps);
+    const float* attn_post = static_cast<const float*>(weight(be, *lw.attn_post_norm));
     const float* ffn_gamma = static_cast<const float*>(weight(be, *lw.ffn_norm));
+    float* proj_res = proj;
     bool did_ffn_an = false;
+    bool fused_ffn = false;
     if (lw.gate && lw.up && lw.gate->type == GGMLType::Q4_K &&
         lw.up->type == GGMLType::Q4_K) {
-      did_ffn_an = be.matvec_ffn_add_norm_silu(
-          weight(be, *lw.gate), weight(be, *lw.up), h, cfg_.n_ff, proj,
-          static_cast<const float*>(dev_.zero->data()), xn2, ffn_gamma, E, cfg_.eps, true);
+      if (be.matvec_gemma_ffn_pre_norm(
+              weight(be, *lw.gate), weight(be, *lw.up), h, cfg_.n_ff, proj, x,
+              attn_post, xn2, ffn_gamma, E, cfg_.eps, true)) {
+        fused_ffn = true;
+        proj_res = xn2;
+      } else {
+        be.rms_add(proj, attn_post, x, proj, E, cfg_.eps);
+        did_ffn_an = be.matvec_ffn_add_norm_silu(
+            weight(be, *lw.gate), weight(be, *lw.up), h, cfg_.n_ff, proj,
+            static_cast<const float*>(dev_.zero->data()), xn2, ffn_gamma, E, cfg_.eps,
+            true);
+      }
+    } else {
+      be.rms_add(proj, attn_post, x, proj, E, cfg_.eps);
     }
-    if (!did_ffn_an) {
+    if (!fused_ffn && !did_ffn_an) {
       be.rms_norm_grouped(proj, ffn_gamma, xn2, 1, E, cfg_.eps, 1);
       matvec(be, *lw.gate, xn2, gate, cfg_.n_ff, E);
       matvec(be, *lw.up, xn2, up, cfg_.n_ff, E);
       be.gelu_mul(gate, up, h, cfg_.n_ff);
     }
     matvec(be, *lw.down, h, down, E, cfg_.n_ff);
-    be.rms_add(down, static_cast<const float*>(weight(be, *lw.ffn_post_norm)), proj, x, E,
-               cfg_.eps);
-
-    bool did_ple_gate = false;
-    if (lw.ple_gate && lw.ple_gate->type == GGMLType::F32 && !is_special(*lw.ple_gate)) {
-      did_ple_gate = be.matvec_f32_gelu(weight(be, *lw.ple_gate), x, gate,
-                                        ple_u + static_cast<size_t>(il) * P, P, E);
+    const float* ffn_post = static_cast<const float*>(weight(be, *lw.ffn_post_norm));
+    bool fused_ple = false;
+    if (fused_ffn && lw.ple_gate && lw.ple_gate->type == GGMLType::F32 &&
+        !is_special(*lw.ple_gate)) {
+      fused_ple = be.matvec_gemma_ple_gate(
+          weight(be, *lw.ple_gate), down, ffn_post, proj_res, x,
+          ple_u + static_cast<size_t>(il) * P, gate, P, E, cfg_.eps);
     }
-    if (!did_ple_gate) {
-      matvec(be, *lw.ple_gate, x, gate, P, E);
-      be.gelu_mul(gate, ple_u + static_cast<size_t>(il) * P, gate, P);
+    if (!fused_ple) {
+      be.rms_add(down, ffn_post, proj_res, x, E, cfg_.eps);
+      bool did_ple_gate = false;
+      if (lw.ple_gate && lw.ple_gate->type == GGMLType::F32 && !is_special(*lw.ple_gate)) {
+        did_ple_gate = be.matvec_f32_gelu(weight(be, *lw.ple_gate), x, gate,
+                                          ple_u + static_cast<size_t>(il) * P, P, E);
+      }
+      if (!did_ple_gate) {
+        matvec(be, *lw.ple_gate, x, gate, P, E);
+        be.gelu_mul(gate, ple_u + static_cast<size_t>(il) * P, gate, P);
+      }
     }
     matvec(be, *lw.ple_proj, gate, xn, E, P);
 

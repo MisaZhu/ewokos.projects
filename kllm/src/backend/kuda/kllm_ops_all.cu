@@ -8,6 +8,7 @@
 #include "../../../../kuda/libs/kuda/ops/q6k_gemv.cu"
 #include "../../../../kuda/libs/kuda/ops/q46k_gemv.cu"
 #include "../../../../kuda/libs/kuda/ops/gemv_an.cu"
+#include "kllm_gemma.cu"
 #include "../../../../kuda/libs/kuda/ops/q6k_row.cu"
 #include "../../../../kuda/libs/kuda/ops/rope_qk.cu"
 #include "../../../../kuda/libs/kuda/ops/add_rmsnorm.cu"

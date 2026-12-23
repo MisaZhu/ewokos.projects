@@ -194,6 +194,8 @@ class KudaBackend : public Backend {
       LOOKUP_OPT("q4q6k_gemv3r_rope_an_2560", qkv46_an_2560);
       LOOKUP_OPT("q4k_ffn_an", ffn_an);
       LOOKUP_OPT("q4k_ffn_an_2560", ffn_an_2560);
+      LOOKUP_OPT("gemma_ffn_an_2560", gemma_ffn_an);
+      LOOKUP_OPT("gemma_ple_gate_2560", gemma_ple_gate);
       LOOKUP_OPT("rms_rope_qk", rms_rope_qk);
       LOOKUP_OPT("rms_rope_qkv", rms_rope_qkv);
       LOOKUP_OPT("gemv_f32_gelu", gemv_f32_gelu);
@@ -1138,8 +1140,9 @@ class KudaBackend : public Backend {
       warps = ((g4 + 7) & ~7) + g2;
     }
     if (warps <= 0 || warps > 512) return false;
-    const unsigned blk = 256u;
-    const unsigned grid = static_cast<unsigned>((warps * 32 + 255) / 256);
+    unsigned blk = 256u;
+    if (v4 && warps == 192) blk = 384u;
+    const unsigned grid = static_cast<unsigned>((warps * 32 + blk - 1u) / blk);
     check(kuLaunchKernel(f, grid, 1, 1, blk, 1, 1, 0, nullptr, params, nullptr),
           "kuLaunchKernel qkv_an");
     return true;
@@ -1170,6 +1173,7 @@ class KudaBackend : public Backend {
     const int ffg = (ni + 15) / 16;
     int warps = ffg > 192 ? 192 : ffg;
     int fblk = warps == 128 ? 512 : 256;
+    if (warps == 192) fblk = 384;
     if (ffg >= 576 && ffg <= 1024) {
       warps = 160;
       fblk = 320;
@@ -1179,6 +1183,63 @@ class KudaBackend : public Backend {
     check(kuLaunchKernel(f, grid, 1, 1, static_cast<unsigned>(fblk), 1, 1, 0,
                          nullptr, params, nullptr),
           "kuLaunchKernel ffn_an");
+    return true;
+  }
+
+  bool matvec_gemma_ffn_pre_norm(
+      const void* wg, const void* wu, float* h, uint64_t rows,
+      const float* oproj, const float* xres, const float* post_gamma,
+      float* out_res, const float* ffn_gamma, uint64_t cols, float eps,
+      bool gelu) override {
+    if (amd_ || !gemma_ffn_an_ || !wg || !wu || !h || !oproj || !xres ||
+        !post_gamma || !out_res || !ffn_gamma)
+      return false;
+    if (rows == 0 || cols != 2560) return false;
+    auto a16 = [](const void* p) {
+      return (reinterpret_cast<uintptr_t>(p) & 15u) == 0;
+    };
+    if (!a16(wg) || !a16(wu) || !a16(h) || !a16(oproj) || !a16(xres) ||
+        !a16(post_gamma) || !a16(out_res) || !a16(ffn_gamma))
+      return false;
+    CUdeviceptr wgd = dp(wg), wud = dp(wu), hd = dp(h);
+    CUdeviceptr opd = dp(oproj), xrd = dp(xres), pgd = dp(post_gamma);
+    CUdeviceptr ord = dp(out_res), fgd = dp(ffn_gamma);
+    int ni = static_cast<int>(rows), ki = 2560;
+    float eps_f = gelu ? (eps > 0 ? -eps : eps) : eps;
+    void* params[] = {&wgd, &wud, &hd, &ni, &opd, &xrd, &pgd, &ord,
+                      &fgd, &ki, &eps_f};
+    const int ffg = (ni + 15) / 16;
+    int warps = ffg > 192 ? 192 : ffg;
+    int fblk = warps == 128 ? 512 : 256;
+    if (warps == 192) fblk = 384;
+    if (ffg >= 576 && ffg <= 1024) {
+      warps = 160;
+      fblk = 320;
+    }
+    if (warps <= 0) return false;
+    const unsigned grid = static_cast<unsigned>((warps * 32 + fblk - 1) / fblk);
+    check(kuLaunchKernel(gemma_ffn_an_, grid, 1, 1, static_cast<unsigned>(fblk),
+                         1, 1, 0, nullptr, params, nullptr),
+          "kuLaunchKernel gemma ffn an");
+    return true;
+  }
+
+  bool matvec_gemma_ple_gate(
+      const void* w, const float* down, const float* ffn_post,
+      const float* proj_new, float* x_res, const float* ple_u, float* out,
+      uint64_t rows, uint64_t cols, float eps) override {
+    if (amd_ || !gemma_ple_gate_ || !w || !down || !ffn_post || !proj_new ||
+        !x_res || !ple_u || !out)
+      return false;
+    if (rows != 256 || cols != 2560) return false;
+    CUdeviceptr wd = dp(w), dd = dp(down), fpd = dp(ffn_post), pnd = dp(proj_new);
+    CUdeviceptr xd = dp(x_res), pud = dp(ple_u), yd = dp(out);
+    int ni = static_cast<int>(rows), ki = static_cast<int>(cols);
+    float eps_f = eps;
+    void* params[] = {&wd, &dd, &fpd, &pnd, &xd, &pud, &yd, &ni, &ki, &eps_f};
+    check(kuLaunchKernel(gemma_ple_gate_, 16, 1, 1, 512, 1, 1, 0, nullptr,
+                         params, nullptr),
+          "kuLaunchKernel gemma ple gate");
     return true;
   }
 
@@ -2289,6 +2350,7 @@ class KudaBackend : public Backend {
   CUfunction q4k_gemv3r_ = nullptr, q6k_gemv3r_ = nullptr;
   CUfunction q4q6k_gemv3r_ = nullptr, q6k_rowr_ = nullptr;
   CUfunction qkv_an_ = nullptr, qkv_an_2560_ = nullptr;
+  CUfunction gemma_ffn_an_ = nullptr, gemma_ple_gate_ = nullptr;
   CUfunction qkv46_an_ = nullptr, qkv46_an_2560_ = nullptr;
   CUfunction ffn_an_ = nullptr, ffn_an_2560_ = nullptr;
   CUfunction rms_rope_qk_ = nullptr, argmax_f32_ = nullptr;

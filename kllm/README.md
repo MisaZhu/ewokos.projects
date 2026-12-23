@@ -66,10 +66,11 @@ one launch, packed gate/up + SiLU + residual norm in one launch, fused per-head
 Q/K/V norm + RoPE (`rms_rope_qk`/`rms_rope_qkv`), device argmax, and the GQA
 attention kernels (`attention_decode_gqa3`/`gqa3_hd64` for hd<=128 and
 `attention_decode_gqa` block-per-head for hd 256/512).  Gemma4 additionally
-fuses its GELU FFN (`q4k_ffn_an_2560` with negative eps), PLE GELU gate
-(`gemv_f32_gelu`), uses native BF16 GEMV for `per_layer_model_proj`, and
-dequantises the per-token Q5_K PLE row on device (`kllm_q5k_row_fast`) with a
-host row cache.  On EwokOS, shards over 2 GiB bypass the 4 GiB-capped file
+fuses its GELU FFN with the post-attention residual RMSNorm
+(`gemma_ffn_an_2560`), fuses the post-FFN residual RMSNorm into the PLE GELU
+gate (`gemma_ple_gate_2560`), uses native BF16 GEMV for
+`per_layer_model_proj`, and dequantises the per-token Q5_K PLE row on device
+(`kllm_q5k_row_fast`) with a host row cache.  On EwokOS, shards over 2 GiB bypass the 4 GiB-capped file
 `mmap` emulation: tensors are streamed with chunked `pread` and large packed
 matrices are repacked+uploaded in 4096-row tiles, so the host staging
 footprint stays small (Gemma4's 1.8 GiB PLE table is read one 7392-byte row per
@@ -138,9 +139,9 @@ Prompt `Count`, `--raw -n 64 --temp 0 --ignore-eos --quiet`, NVMe models
 
 | Model | Device weights / tensors | Load | Prefill | Decode | Effective weight BW |
 | --- | --- | ---: | ---: | ---: | ---: |
-| **Llama-3.2-1B Q4_K_M** | 0.745 GiB / 146 | 4.6 s | 2 tok in 35.8 ms (55.8 tok/s) | 64 tok in 646 ms (**99.0 tok/s**, 10.10 ms/tok) | 79.2 GB/s |
-| **Qwen3-4B-Instruct-2507 Q4_K_M** | 2.320 GiB / 398 | 9.3 s | 1 tok in 53.8 ms (18.6 tok/s) | 64 tok in 1908 ms (**33.6 tok/s**, 29.80 ms/tok) | 83.6 GB/s |
-| **Gemma-4-E4B-It Q4_K_M** | 2.784 GiB / 622 | 11.2 s | 2 tok in 104.7 ms (19.1 tok/s) | 64 tok in 2364 ms (**27.1 tok/s**, 36.94 ms/tok) | 80.9 GB/s |
+| **Llama-3.2-1B Q4_K_M** | 0.745 GiB / 146 | 4.6 s | 2 tok in 36.0 ms (55.5 tok/s) | 64 tok in 649 ms (**98.6 tok/s**, 10.14 ms/tok) | 78.9 GB/s |
+| **Qwen3-4B-Instruct-2507 Q4_K_M** | 2.320 GiB / 398 | 9.3 s | 1 tok in 54.2 ms (18.5 tok/s) | 64 tok in 1928 ms (**33.2 tok/s**, 30.12 ms/tok) | 82.7 GB/s |
+| **Gemma-4-E4B-It Q4_K_M** | 2.784 GiB / 622 | 11.2 s | 2 tok in 103.9 ms (19.2 tok/s) | 64 tok in 2342 ms (**27.3 tok/s**, 36.60 ms/tok) | 81.7 GB/s |
 
 Effective weight BW is active packed weight bytes (the device-uploaded bytes)
 divided by decode time; the board theoretical HBM roofline is 102.4 GB/s and
@@ -151,6 +152,13 @@ fixed cost; the three models are at 79-84 GB/s effective (77-82 % of the
 theoretical roofline) while LLM reference `projects/llm` on the same board
 reports 92-95 tok/s (Llama), 28-31 tok/s (Qwen3-4B) and 20.6-22.4 tok/s
 (Gemma-4) for the final4 cubin.
+An interleaved same-boot A/B against the preceding kllm build measured
+Llama 654.0 -> 649.6 ms, Qwen 1928.7 -> 1927.9 ms and Gemma 2386.3 -> 2341.3 ms
+(64 tokens): the gains come from 384-thread/16-block geometry for the fused
+`qkv_an`/`ffn_an` kernels, `__launch_bounds__(256,3)` on the mixed Q4/Q6
+`q4q6k_gemv3r` kernel, and Gemma's fused post-attention RMSNorm FFN
+(`gemma_ffn_an_2560`) and post-FFN RMSNorm PLE gate (`gemma_ple_gate_2560`)
+kernels; output tokens match the baseline for all three models.
 
 Verified outputs: greedy output for raw `Count` matches the previous kllm
 baseline token for token on all three models (Llama
