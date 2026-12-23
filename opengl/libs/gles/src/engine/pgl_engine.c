@@ -4701,7 +4701,11 @@ static void rw_gpu_legacy_flush(void)
 int gles_engine_gpu_active(void)
 {
     gpu_entry *e;
-    if (!g_gpu_ready) return 0;
+    if (!g_gpu_ready) {
+        if (!g_gpu_has_eligible) return 0;
+        gpu_bringup();
+        if (!g_gpu_ready) return 0;
+    }
     if (!g_active || !g_active->gp) return 0;
     e = gpu_find_entry(g_active->pgl_id);
     if (!e || e->cpu_latched) return 0;
