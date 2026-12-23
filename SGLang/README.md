@@ -45,10 +45,10 @@ module of its own. Everything SGLang-specific is pure Python.
   waiting queue with its computed full pages still cached, so the
   re-prefill normally hits its own prefix.
 - **Model formats / devices** — inherited from the vLLM subset: GGUF
-  (llama/mistral/qwen2/qwen3 traits, Q4_K/Q6_K kept quantized for
-  256-divisible projections), HF `config.json` + `model.safetensors` +
-  `tokenizer.json`, npz fixtures; `"cpu"` and `"kuda"` (`"cuda"` aliases
-  kuda).
+  (llama/mistral/qwen2/qwen3/gemma/gemma2/phi3 traits, Q4_K/Q6_K kept
+  quantized for 256-divisible projections), HF `config.json` +
+  `model.safetensors` + `tokenizer.json`, npz fixtures; `"cpu"` and
+  `"kuda"` (`"cuda"` aliases kuda).
 - **Server** — `python3 -m sglang.launch_server --model-path PATH
   [--host H] [--port N] [--served-model-name NAME] [--device cpu|kuda]
   [--page-size N] [--num-pages N] [--mem-budget-mb N]
@@ -66,7 +66,7 @@ module of its own. Everything SGLang-specific is pure Python.
 
 | Area | Upstream | This subset |
 |---|---|---|
-| models | dozens of architectures | llama-family only (via the vLLM subset); other archs rejected at load |
+| models | dozens of architectures | dense families only (llama/mistral/qwen2/qwen3/gemma/gemma2/phi3, via the vLLM subset); hybrid/MoE archs rejected at load |
 | RadixAttention | token-level tree (page_size=1), GPU radix kernels | page-granular tree (`page_size`, default 16; 1 gives token-level); attention is the vLLM subset's pure-Python/torch reference over paged KV |
 | frontend language | `sgl.gen`/`select`/`fork`, `@sgl.function`, interpreter | not ported; the Engine/HTTP surface is the promise (multi-turn reuse works through `Engine.chat` + the radix cache) |
 | parallel sampling | `n` / `parallel_sample_num`, fork | rejected honestly (`n=1` only) |
@@ -107,7 +107,7 @@ the EwokOS socket layer); the server always binds a concrete host:port.
 ```bash
 # host selftests (clang + KUDA CPU sim, no SDK needed; builds _torch/_vllm
 # through the vLLM subset's script and shares its tiny fixtures/oracle)
-bash projects/SGLang/scripts/run_host_selftest.sh    # unit suite (38 tests)
+bash projects/SGLang/scripts/run_host_selftest.sh    # unit suite (39 tests)
 bash projects/SGLang/scripts/test_http.sh            # HTTP protocol (16 checks)
 
 # guest build: SGLang installs the pure-Python sglang package into
@@ -117,7 +117,7 @@ make -C porting.qemu/system ARCH=aarch64 HW=virt projs Python PyTorch vLLM SGLan
 make -C porting.qemu/system ARCH=aarch64 HW=virt sd
 
 # in the guest
-python3 /data/test/sglang/run_all.py                 # 38 tests
+python3 /data/test/sglang/run_all.py                 # 39 tests
 python3 /lib/python3.12/site-packages/sglang/examples/generate.py MODEL --device kuda
 python3 -m sglang.launch_server --model-path MODEL --host 0.0.0.0 --port 30000
 ```
@@ -127,23 +127,24 @@ PyTorch); there is no `sglang-ext` target because there is no C module.
 
 ## Verification
 
-- **Host unit suite**: 38 unittest cases — radix cache (page-aligned
+- **Host unit suite**: 39 unittest cases — radix cache (page-aligned
   match/insert, lock refs vs eviction, dedup, LRU order, cascading leaf
   eviction, flush, disabled mode), scheduler (LPM queue-jumping, FCFS
   head blocking, chunked prefill budget, running cap, decode page
   boundaries, retract + cache-hit re-admission, output-page caching),
   engine (greedy vs the pure-Python reference forward, GGUF pair-RoPE,
-  radix reuse `cached_tokens`, cache/no-cache sampling equivalence,
-  stop strings, capacity cap, seeded determinism, batching invariance,
-  input_ids, flush_cache, cpu↔kuda, chat, honest rejections).
+  gemma2 fixture inheritance, radix reuse `cached_tokens`,
+  cache/no-cache sampling equivalence, stop strings, capacity cap,
+  seeded determinism, batching invariance, input_ids, flush_cache,
+  cpu↔kuda, chat, honest rejections).
 - **Host HTTP suite**: `scripts/test_http.sh` drives a real subprocess
   server — health/model_info, /generate schema + determinism + radix
   reuse + flush_cache + input_ids + cumulative SSE, OpenAI models/chat/
   completions non-stream + SSE, usage arithmetic, 400/404 handling,
   concurrent batching (16 checks).
 - **Guest (QEMU virt, aarch64)**: verified — `python3
-  /data/test/sglang/run_all.py` ran the same 38 cases in-process
-  (`Ran 38 tests ... OK`, cpu and kuda devices); the fixtures/oracle
+  /data/test/sglang/run_all.py` ran the same 39 cases in-process
+  (`Ran 39 tests ... OK`, cpu and kuda devices); the fixtures/oracle
   come from the shared `/data/test/vllm` suite (regenerated under
   `/tmp/vllm_guest_fixtures`). Guest loopback HTTP clients are limited
   by the EwokOS TCP stack, so server verification was host→guest over

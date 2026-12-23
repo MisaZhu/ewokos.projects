@@ -53,6 +53,23 @@ class EngineTest(unittest.TestCase):
         want = argmax(helpers.ref_logits(IDS, rope_style="pair"))
         self.assertEqual(out["output_ids"], [want])
 
+    def test_gemma2_fixture_inherited(self):
+        # the dense-family extension is inherited from the vLLM subset:
+        # gemma2 (post-norms + softcaps + query_pre_attn_scalar) greedy
+        # matches the shared reference and radix reuse still hits
+        import os
+        npz = os.path.join(helpers.FIXTURES, "arch", "gemma2", "npz",
+                           "tiny.npz")
+        eng = Engine(npz, page_size=4, num_pages=16)
+        params = {"temperature": 0.0, "max_new_tokens": 1}
+        out = eng.generate("Hello", params)
+        want = argmax(helpers.ref_logits(IDS, rope_style="neox",
+                                         arch="gemma2"))
+        self.assertEqual(out["output_ids"], [want])
+        again = eng.generate("Hello", params)
+        self.assertGreater(again["meta_info"]["cached_tokens"], 0)
+        self.assertEqual(again["output_ids"], out["output_ids"])
+
     def test_radix_reuse_cached_tokens(self):
         eng = self._engine()
         prompt = "Hello world, this is a longer shared prefix"
