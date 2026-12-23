@@ -35,6 +35,161 @@ __global__ void q6k_row(const uint8_t *W, float *y, int row, int K)
         }
     }
 }
+
+/* Same row dequant with the token id read from device memory (greedy chain). */
+__global__ void q6k_row_dev(const uint8_t *W, const int *rowp, float *y, int K)
+{
+    int row = *rowp;
+    int b = blockIdx.x * blockDim.x + threadIdx.x;
+    int nb = K / 256;
+    if (b >= nb)
+        return;
+    const uint8_t *blk = W + ((size_t)row * nb + b) * 210;
+    float d = qk_h2f(qk_rd16(blk + 208));
+    float *yb = y + b * 256;
+    for (int n = 0; n < 256; n += 128) {
+        const uint8_t *ql = blk + n / 2;
+        const uint8_t *qh = blk + 128 + n / 4;
+        const int8_t *sc = (const int8_t *)(blk + 192) + n / 16;
+        for (int l = 0; l < 32; l++) {
+            int is = l / 16;
+            yb[n + l]      = d * (float)sc[is]     * (float)qk_q6q(ql, qh, l, 0);
+            yb[n + l + 32] = d * (float)sc[is + 2] * (float)qk_q6q(ql, qh, l, 1);
+            yb[n + l + 64] = d * (float)sc[is + 4] * (float)qk_q6q(ql, qh, l, 2);
+            yb[n + l + 96] = d * (float)sc[is + 6] * (float)qk_q6q(ql, qh, l, 3);
+        }
+    }
+}
+
+__global__ void q6k_row16(const uint8_t *W, float *y, int row, int K)
+{
+    int b = blockIdx.x * blockDim.x + threadIdx.x;
+    int nb = K / 256;
+    if (b >= nb)
+        return;
+    const uint8_t *blk = W + (((size_t)(row >> 4) * nb + b) * 16 + (row & 15)) * 210;
+    float d = qk_h2f(qk_rd16(blk + 208));
+    float *yb = y + b * 256;
+    for (int n = 0; n < 256; n += 128) {
+        const uint8_t *ql = blk + n / 2;
+        const uint8_t *qh = blk + 128 + n / 4;
+        const int8_t *sc = (const int8_t *)(blk + 192) + n / 16;
+        for (int l = 0; l < 32; l++) {
+            int is = l / 16;
+            yb[n + l]      = d * (float)sc[is]     * (float)qk_q6q(ql, qh, l, 0);
+            yb[n + l + 32] = d * (float)sc[is + 2] * (float)qk_q6q(ql, qh, l, 1);
+            yb[n + l + 64] = d * (float)sc[is + 4] * (float)qk_q6q(ql, qh, l, 2);
+            yb[n + l + 96] = d * (float)sc[is + 6] * (float)qk_q6q(ql, qh, l, 3);
+        }
+    }
+}
+
+__global__ void q6k_row_dev16(const uint8_t *W, const int *rowp, float *y, int K)
+{
+    int row = *rowp;
+    int b = blockIdx.x * blockDim.x + threadIdx.x;
+    int nb = K / 256;
+    if (b >= nb)
+        return;
+    const uint8_t *blk = W + (((size_t)(row >> 4) * nb + b) * 16 + (row & 15)) * 210;
+    float d = qk_h2f(qk_rd16(blk + 208));
+    float *yb = y + b * 256;
+    for (int n = 0; n < 256; n += 128) {
+        const uint8_t *ql = blk + n / 2;
+        const uint8_t *qh = blk + 128 + n / 4;
+        const int8_t *sc = (const int8_t *)(blk + 192) + n / 16;
+        for (int l = 0; l < 32; l++) {
+            int is = l / 16;
+            yb[n + l]      = d * (float)sc[is]     * (float)qk_q6q(ql, qh, l, 0);
+            yb[n + l + 32] = d * (float)sc[is + 2] * (float)qk_q6q(ql, qh, l, 1);
+            yb[n + l + 64] = d * (float)sc[is + 4] * (float)qk_q6q(ql, qh, l, 2);
+            yb[n + l + 96] = d * (float)sc[is + 6] * (float)qk_q6q(ql, qh, l, 3);
+        }
+    }
+}
+
+__global__ void q6k_row_dev16p(const uint8_t *W, const int *rowp, float *y, int K)
+{
+    int row = *rowp;
+    int b = blockIdx.x;
+    int nb = K / 256;
+    if (b >= nb)
+        return;
+    int out = threadIdx.x;
+    if (out >= 256)
+        return;
+    const uint8_t *blk = W + (((size_t)(row >> 4) * nb + b) * 16 + (row & 15)) * 210;
+    float d = qk_h2f(qk_rd16(blk + 208));
+    int half = out >> 7;
+    int o = out & 127;
+    int slot = o >> 5;
+    int l = o & 31;
+    int is = l >> 4;
+    const uint8_t *ql = blk + half * 64;
+    const uint8_t *qh = blk + 128 + half * 32;
+    const int8_t *sc = (const int8_t *)(blk + 192) + half * 8;
+    uint8_t byte = ql[l + (slot & 1) * 32];
+    int v = (slot >> 1) ? (byte >> 4) : (byte & 15);
+    v |= ((qh[l] >> (2 * slot)) & 3) << 4;
+    y[b * 256 + out] = d * (float)sc[is + 2 * slot] * (float)(v - 32);
+}
+
+__global__ void argmax_q6k_embed(const float *pv, const int *pi, int g,
+                                 const uint8_t *W, float *y, int K, int *tok_out)
+{
+    __shared__ float sv[32];
+    __shared__ int si[32];
+    __shared__ int st_tok;
+    int tid = threadIdx.x;
+    int lane = tid & 31;
+    int wid = tid >> 5;
+    int nbw = blockDim.x >> 5;
+    float bv = -3.402823466e38f;
+    int bi = 0x7fffffff;
+    for (int i = tid; i < g; i += blockDim.x) {
+        float v = pv[i]; int idx = pi[i];
+        if (v > bv || (v == bv && idx < bi)) { bv = v; bi = idx; }
+    }
+    for (int o = 16; o > 0; o >>= 1) {
+        float ov = __shfl_down_sync(0xffffffffu, bv, o);
+        int oi = __shfl_down_sync(0xffffffffu, bi, o);
+        if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+    }
+    if (lane == 0) { sv[wid] = bv; si[wid] = bi; }
+    __syncthreads();
+    if (wid == 0) {
+        float rv = (lane < nbw) ? sv[lane] : -3.402823466e38f;
+        int ri = (lane < nbw) ? si[lane] : 0x7fffffff;
+        for (int o = 16; o > 0; o >>= 1) {
+            float ov = __shfl_down_sync(0xffffffffu, rv, o);
+            int oi = __shfl_down_sync(0xffffffffu, ri, o);
+            if (ov > rv || (ov == rv && oi < ri)) { rv = ov; ri = oi; }
+        }
+        if (lane == 0) st_tok = ri == 0x7fffffff ? 0 : ri;
+    }
+    __syncthreads();
+    int tok = st_tok;
+    if (blockIdx.x == 0 && tid == 0) *tok_out = tok;
+    int b = blockIdx.x;
+    int nb = K / 256;
+    if (b >= nb) return;
+    int out = tid;
+    if (out >= 256) return;
+    const uint8_t *blk = W + (((size_t)(tok >> 4) * nb + b) * 16 + (tok & 15)) * 210;
+    float d = qk_h2f(qk_rd16(blk + 208));
+    int half = out >> 7;
+    int o = out & 127;
+    int slot = o >> 5;
+    int l = o & 31;
+    int is = l >> 4;
+    const uint8_t *ql = blk + half * 64;
+    const uint8_t *qh = blk + 128 + half * 32;
+    const int8_t *sc = (const int8_t *)(blk + 192) + half * 8;
+    uint8_t byte = ql[l + (slot & 1) * 32];
+    int v = (slot >> 1) ? (byte >> 4) : (byte & 15);
+    v |= ((qh[l] >> (2 * slot)) & 3) << 4;
+    y[b * 256 + out] = d * (float)sc[is + 2 * slot] * (float)(v - 32);
+}
 #else
 /* Workgroup-cooperative Q6_K row dequant (q6k_row.comp): one unit = 8
  * positions x 4 slots of one half block, 8 units per super-block; threads

@@ -25,6 +25,8 @@ class TokenEmbedding {
 
   // out[n_embd] for `token`.
   void lookup(uint32_t token, float* out) const;
+  // Same, from an already-loaded copy of token_embd.weight when available.
+  void lookup_preloaded(uint32_t token, const void* preloaded, float* out) const;
 
  private:
   const void* data_ = nullptr;

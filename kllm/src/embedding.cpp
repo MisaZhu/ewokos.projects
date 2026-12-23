@@ -29,10 +29,14 @@ TokenEmbedding::TokenEmbedding(const GGUFSet& set, const WeightStore& store) {
   }
 }
 
-void TokenEmbedding::lookup(uint32_t token, float* out) const {
+void TokenEmbedding::lookup_preloaded(uint32_t token, const void* preloaded,
+                                      float* out) const {
   if (token >= n_vocab_) throw std::out_of_range("token id out of range");
   const uint8_t* row;
-  if (data_) {
+  if (preloaded != nullptr) {
+    row = static_cast<const uint8_t*>(preloaded) +
+          static_cast<uint64_t>(token) * row_bytes_;
+  } else if (data_) {
     row = static_cast<const uint8_t*>(data_) + static_cast<uint64_t>(token) * row_bytes_;
   } else {
     store_->read(tensor_->shard, tensor_->file_offset + static_cast<uint64_t>(token) * row_bytes_,
@@ -40,6 +44,10 @@ void TokenEmbedding::lookup(uint32_t token, float* out) const {
     row = row_buf_.data();
   }
   dequantize(type_, row, out, n_embd_);
+}
+
+void TokenEmbedding::lookup(uint32_t token, float* out) const {
+  lookup_preloaded(token, nullptr, out);
 }
 
 OutputHead::OutputHead(const GGUFSet& set, const HcConfig& hc)

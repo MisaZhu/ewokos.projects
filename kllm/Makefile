@@ -18,7 +18,7 @@ OBJDIR = $(ARCH)/$(HW)
 CXXFLAGS += -Iinclude -I$(PROJS_ROOT_DIR)/kuda/include \
             -std=c++17 -fexceptions -fno-threadsafe-statics -DEWOKOS_BUILD=1
 ifeq ($(HW),e300)
-CXXFLAGS += -march=armv8.2-a+dotprod
+CXXFLAGS += -march=armv8.2-a+dotprod -DKLLM_MUSA=1
 endif
 LDFLAGS += -L $(BUILD_DIR)/lib
 
@@ -49,6 +49,8 @@ ifeq ($(HW),orin.nano)
 GPU_LIBS = -lkudabsp -lga10br -lbsp
 else ifeq ($(HW),strix.halo)
 GPU_LIBS = -lkudabsp -lbsp
+else ifeq ($(HW),e300)
+GPU_LIBS = -lbsp -lz
 else ifeq ($(KLLM_CPU_ONLY),1)
 GPU_LIBS =
 else
@@ -83,7 +85,7 @@ $(KLLM_LIB): $(OBJS) $(if $(CPU_STUB_OBJ),$(CPU_STUB_OBJ))
 ifeq ($(KLLM_CPU_ONLY),1)
 $(TASK): $(TASK_OBJ) $(KLLM_LIB) $(SDK_DIR)/lib/libewoksys.a
 	mkdir -p $(TASK_DIR)
-	$(LD) -z norelro -Ttext=100 $(TASK_OBJ) --start-group $(KLLM_LIB) --end-group -o $(TASK_DIR)/$(TASK) $(LDFLAGS) -lsocket -lopenlibm $(EWOK_LIBC) -lewokstl -lcxx
+	$(LD) -z norelro -Ttext=100 $(TASK_OBJ) --start-group $(GPU_LIBS) $(KLLM_LIB) --end-group -o $(TASK_DIR)/$(TASK) $(LDFLAGS) -lsocket -lopenlibm $(EWOK_LIBC) -lewokstl -lcxx
 else
 $(TASK): $(TASK_OBJ) $(KLLM_LIB) $(KUDA_LIB) $(SDK_DIR)/lib/libewoksys.a
 	mkdir -p $(TASK_DIR) $(dir $(CUBIN_OUT))

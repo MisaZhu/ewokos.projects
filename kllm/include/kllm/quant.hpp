@@ -35,9 +35,23 @@ void fake_quant_activation(GGMLType type, const float* x, float* out, uint64_t n
 // Quantise activation `x` (n elements) into ggml Q8_K blocks (292-byte stride,
 // for Q4_K/Q5_K/Q6_K) or Q8_0 blocks (36-byte stride, for Q8_0) at `out`.
 void quantize_activation(GGMLType type, const float* x, uint8_t* out, uint64_t n);
+void quantize_row_q8k(const float* x, uint8_t* out, uint64_t n);
+
+struct CpuMatvecOp {
+  GGMLType type;
+  const void* w;
+  void* y;
+  uint64_t rows;
+};
+
+// Runs up to three independent Q4_K/Q6_K matvecs sharing one activation x
+// under a single row-pool dispatch (Q/K/V and gate/up decode pairs).
+bool cpu_matvec_multi(const CpuMatvecOp* ops, int nops, const float* x,
+                      uint64_t cols);
 
 void set_cpu_matvec_threads(int n);
 void set_cpu_matvec_profile(bool on);
 void cpu_matvec_print_profile();
+void cpu_membw_probe(uint64_t bytes, uint32_t reps);
 
 }  // namespace kllm

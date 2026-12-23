@@ -211,9 +211,15 @@ static uint8_t* fetch_model_to_memory(const std::string& addr, uint64_t* out_siz
   for (int attempt = 0; attempt < 5 && !got_ack; ++attempt) {
     (void)::sendto(ufd, "KLLMGO!!", 8, 0,
                    reinterpret_cast<struct sockaddr*>(&srv), sizeof(srv));
-    const ssize_t n = ::recvfrom(ufd, ctrl, sizeof(ctrl), 0, nullptr, nullptr);
-    if (n >= 8 && std::memcmp(ctrl, "KLLMACK!", 8) == 0)
-      got_ack = true;
+    for (int wait = 0; wait < 4 && !got_ack; ++wait) {
+      const ssize_t n = ::recvfrom(ufd, ctrl, sizeof(ctrl), 0, nullptr, nullptr);
+      if (n >= 8 && std::memcmp(ctrl, "KLLMACK!", 8) == 0) {
+        got_ack = true;
+      } else if (n >= 8 && std::memcmp(ctrl, "KLLMWARM", 8) == 0) {
+        (void)::sendto(ufd, "KLLMWRM!", 8, 0,
+                       reinterpret_cast<struct sockaddr*>(&srv), sizeof(srv));
+      }
+    }
   }
   if (!got_ack) {
     std::fprintf(stderr, "kllm: fetch go ack timeout\n");
@@ -278,8 +284,7 @@ static uint8_t* fetch_model_to_memory(const std::string& addr, uint64_t* out_siz
   *out_size = size;
   return data;
 }
-
-#endif
+#endif  // !defined(__ewokos__)
 
 struct LegacyOptions {
   uint64_t cache_bytes = 4ull << 30;
@@ -341,6 +346,7 @@ int run_qwen4(const std::vector<std::string>& shards, const Tokenizer& tk,
 
   std::unique_ptr<Backend> be;
   if (backend_name == "kuda") be = make_kuda_backend(cubin_path.c_str());
+  else if (backend_name == "musa") be = make_musa_backend();
   else be = make_cpu_backend();
   if (!be) {
     std::fprintf(stderr, "kllm: backend '%s' unavailable\n", backend_name.c_str());
@@ -588,6 +594,43 @@ int main(int argc, char** argv) {
   scfg.top_k = 0;
   scfg.seed = 0;
 
+  if (argc >= 2 && std::string(argv[1]) == "matvec") {
+    const std::string ty = argc > 2 ? argv[2] : "q4";
+    const uint64_t rows = argc > 3 ? std::strtoull(argv[3], nullptr, 10) : 32768;
+    const uint64_t cols = argc > 4 ? std::strtoull(argv[4], nullptr, 10) : 4096;
+    const int reps = argc > 5 ? std::atoi(argv[5]) : 3;
+    const int th = argc > 6 ? std::atoi(argv[6]) : 0;
+    if (th > 0) set_cpu_matvec_threads(th);
+    const GGMLType type = (ty == "q6") ? GGMLType::Q6_K : GGMLType::Q4_K;
+    const uint64_t rbytes = (cols / 256) * (type == GGMLType::Q4_K ? 144 : 210);
+    uint8_t* w = static_cast<uint8_t*>(std::malloc(rows * rbytes));
+    float* x = static_cast<float*>(std::malloc(cols * sizeof(float)));
+    float* y = static_cast<float*>(std::malloc(rows * sizeof(float)));
+    if (!w || !x || !y) {
+      std::fprintf(stderr, "matvec: alloc failed\n");
+      return 1;
+    }
+    std::memset(w, 0x11, rows * rbytes);
+    for (uint64_t i = 0; i < cols; ++i) x[i] = 0.01f * static_cast<float>((i % 13) - 6);
+    matvec_quant(type, w, x, y, rows, cols);
+    const double t0 = now_ms();
+    for (int r = 0; r < reps; ++r)
+      matvec_quant(type, w, x, y, rows, cols);
+    const double dt = now_ms() - t0;
+    const double bytes = static_cast<double>(rows) * rbytes * reps;
+    std::fprintf(stderr, "matvec %s %llux%llu x%d in %.2f ms, %.1f GB/s\n",
+                 ty.c_str(), (unsigned long long)rows,
+                 (unsigned long long)cols, reps, dt, bytes / 1e6 / dt);
+    std::free(w); std::free(x); std::free(y);
+    return 0;
+  }
+  if (argc >= 2 && std::string(argv[1]) == "membw") {
+    uint64_t mb = argc > 2 ? std::strtoull(argv[2], nullptr, 10) : 512;
+    int th = argc > 3 ? std::atoi(argv[3]) : 0;
+    if (th > 0) set_cpu_matvec_threads(th);
+    cpu_membw_probe(mb << 20, 3);
+    return 0;
+  }
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
     auto next = [&]() -> const char* { return i + 1 < argc ? argv[++i] : ""; };
@@ -661,10 +704,11 @@ int main(int argc, char** argv) {
   }
 #else
   if (!fetch_addr.empty()) {
-    std::fprintf(stderr, "kllm: --fetch is not supported on this build\n");
+    std::fprintf(stderr, "kllm: --fetch is not supported on EwokOS\n");
     return 2;
   }
 #endif
+
   if (model_path.empty()) {
     std::fprintf(stderr, "kllm: model path required (pass it as the first argument or --model)\n");
     return 2;
@@ -717,6 +761,7 @@ int main(int argc, char** argv) {
   const double t_load = now_ms();
   DenseOptions dopt;
   dopt.n_ctx = ctx;
+  std::unique_ptr<Backend> be;
   DenseEngine engine(shards, dopt);
   const DenseConfig& cfg = engine.config();
   std::printf("model: %u layers, embd %u, heads %u/%u x %u, ff %u, vocab %u, ctx %u, "
@@ -725,8 +770,8 @@ int main(int argc, char** argv) {
               cfg.n_vocab, cfg.n_ctx, (int)cfg.tied_output,
               cfg.has_rope_freqs ? "scaled" : "plain");
 
-  std::unique_ptr<Backend> be;
   if (backend_name == "kuda") be = make_kuda_backend(cubin_path.c_str());
+  else if (backend_name == "musa") be = make_musa_backend();
   else be = make_cpu_backend();
   if (!be) {
     std::fprintf(stderr, "kllm: backend '%s' unavailable\n", backend_name.c_str());
@@ -762,14 +807,17 @@ int main(int argc, char** argv) {
       "KLLM_SKIP_O","KLLM_SKIP_GATE","KLLM_SKIP_DOWN","KLLM_SKIP_VQ6",
       "KLLM_PACK16_GEN","KLLM_PACK16_I16","KLLM_PACK16_I1664","KLLM_RES_SHX",
       "KLLM_BW_PROBE","KLLM_BW_BYTES","KLLM_BW_REPS","KLLM_FUSED_LLAMA",
+      "KLLM_HEAD16_OFF","KLLM_V6_SEP","KLLM_ONE_DB","KLLM_FUSED_BACK","KLLM_FLUSH_MODE",
+      "KLLM_GATE_GRID","KLLM_ORDER_MODE","KLLM_NO_FLUSH","KLLM_DISP_CTRL",
+      "KLLM_FUSED_OG","KLLM_FUSED_OFF","KLLM_HEAD_CFG","KLLM_NO_SHADOW","KLLM_OG_CFG","KLLM_OG_NOBAR","KLLM_HEAD_V","KLLM_Q6RES_V","KLLM_ATTN_O_OFF","KLLM_AOF_BLK","KLLM_RES_CFG","KLLM_Q6RES_HW","KLLM_SKIP_Q6DOWN","KLLM_SKIP_Q4DOWN","KLLM_DUMMY_REPS","KLLM_GATE_DOWN","KLLM_ATTN32","KLLM_Q4RES2","KLLM_SKIP_QKV_V6","KLLM_SKIP_QKV_V4","KLLM_GATE_BLK","KLLM_ATTN_O_ON",
     };
     std::string spec(ab);
     setenv("KLLM_DYN_ENV", "1", 1);
     {
-      std::vector<uint32_t> wid(60);
+      std::vector<uint32_t> wid(240);
       for (const char* v : kVars) unsetenv(v);
       engine.reset();
-      engine.decode_argmax_batch(*be, 128000, 60, wid.data());
+      engine.decode_argmax_batch(*be, 128000, 240, wid.data());
       be->synchronize();
     }
     size_t pos = 0;
@@ -788,17 +836,17 @@ int main(int argc, char** argv) {
         cp = cm + 1;
       }
       engine.reset();
-      std::vector<uint32_t> ids(60);
+      std::vector<uint32_t> ids(120);
       uint32_t t = 128000;
       for (int w = 0; w < 3; ++w) t = engine.decode_argmax(*be, t);
       engine.reset();
       be->synchronize();
       const double t0 = now_ms();
-      engine.decode_argmax_batch(*be, 128000, 60, ids.data());
+      engine.decode_argmax_batch(*be, 128000, 120, ids.data());
       be->synchronize();
       const double dt = now_ms() - t0;
-      std::printf("AB %-42s %.2f ms/tok %.2f tok/s\n", cfg.c_str(), dt / 60.0,
-                  60000.0 / dt);
+      std::printf("AB %-42s %.3f ms/tok %.2f tok/s\n", cfg.c_str(), dt / 120.0,
+                  120000.0 / dt);
       std::fflush(stdout);
       if (semi == std::string::npos) break;
       pos = semi + 1;
@@ -846,20 +894,48 @@ int main(int argc, char** argv) {
   std::vector<uint32_t> history;
   history.reserve(ids.size() + static_cast<size_t>(max_tokens));
 
+  if (const char* w = std::getenv("KLLM_WARMUP")) {
+    const int wn = std::atoi(w);
+    if (wn > 0 && greedy) {
+      const double tw = now_ms();
+      uint32_t wt = ids.back();
+      bool wpref = ids.size() >= 2 &&
+                   engine.prefill_argmax(*be, ids.data(), static_cast<uint32_t>(ids.size()), &wt);
+      if (!wpref) {
+        for (size_t i = 0; i + 1 < ids.size(); ++i)
+          engine.decode(*be, ids[i], nullptr);
+        wt = engine.decode_argmax(*be, ids.back());
+      }
+      for (int i = 0; i < wn; ++i) wt = engine.decode_argmax(*be, wt);
+      engine.reset();
+      be->synchronize();
+      std::fprintf(stderr, "warmup: prefill + %d decode tokens in %.1f ms\n",
+                   wn, now_ms() - tw);
+    }
+  }
   // Prefill: every token except the last runs with the head skipped.
   const double t_pre0 = now_ms();
-  for (size_t i = 0; i + 1 < ids.size(); ++i) {
-    engine.decode(*be, ids[i], nullptr);
-    history.push_back(ids[i]);
-  }
   uint32_t next = 0;
-  if (greedy) {
-    next = engine.decode_argmax(*be, ids.back());
-  } else {
-    engine.decode(*be, ids.back(), logits.data());
-    next = sampler.sample(logits.data(), cfg.n_vocab, history);
+  bool fast_pref = false;
+  if (greedy && ids.size() >= 2) {
+    if (engine.prefill_argmax(*be, ids.data(), static_cast<uint32_t>(ids.size()), &next)) {
+      for (uint32_t id : ids) history.push_back(id);
+      fast_pref = true;
+    }
   }
-  history.push_back(ids.back());
+  if (!fast_pref) {
+    for (size_t i = 0; i + 1 < ids.size(); ++i) {
+      engine.decode(*be, ids[i], nullptr);
+      history.push_back(ids[i]);
+    }
+    if (greedy) {
+      next = engine.decode_argmax(*be, ids.back());
+    } else {
+      engine.decode(*be, ids.back(), logits.data());
+      next = sampler.sample(logits.data(), cfg.n_vocab, history);
+    }
+    history.push_back(ids.back());
+  }
   const double prefill_ms = now_ms() - t_pre0;
 
   std::vector<uint32_t> out_ids;

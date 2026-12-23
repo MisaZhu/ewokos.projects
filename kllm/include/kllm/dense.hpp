@@ -84,6 +84,12 @@ class DenseEngine {
   // device without copying the full logits vector back to the host.
   uint32_t decode_argmax(Backend& be, uint32_t token);
   bool decode_argmax_batch(Backend& be, uint32_t token, uint32_t count, uint32_t* out);
+  // Batched prompt prefill: processes all tokens through the layers and
+  // returns the greedy next token / host logits of the last prompt token.
+  bool prefill_argmax(Backend& be, const uint32_t* tokens, uint32_t n_tokens,
+                      uint32_t* next_out);
+  bool prefill_logits(Backend& be, const uint32_t* tokens, uint32_t n_tokens,
+                      float* logits_out);
 
   uint64_t uploaded_bytes() const {
     return cache_->uploaded_bytes() + packed_bytes_ + extra_bytes_;
@@ -129,6 +135,8 @@ class DenseEngine {
     std::unique_ptr<Buffer> ff;
     std::unique_ptr<Buffer> pdesc;
     std::unique_ptr<Buffer> pbar;
+    std::unique_ptr<Buffer> out_packed;
+    std::unique_ptr<Buffer> ropecs;
     std::unique_ptr<Buffer> ple_val;
     std::unique_ptr<Buffer> ple_u;
     std::unique_ptr<Buffer> ones;
@@ -142,7 +150,9 @@ class DenseEngine {
 
   void prepare(Backend& be);
   void prepare_persist(Backend& be);
-  void forward_token(Backend& be, uint32_t token, const int* dev_row = nullptr);
+  bool prefill_run(Backend& be, const uint32_t* tokens, uint32_t n_tokens);
+  void forward_token(Backend& be, uint32_t token, const int* dev_row = nullptr,
+                     bool emb_ready = false);
   void forward_token_fused(Backend& be);
   void forward_token_gemma(Backend& be, uint32_t token);
   void output_logits(Backend& be);
@@ -188,6 +198,7 @@ class DenseEngine {
   bool fused_checked_ = false;
   bool fused_ok_ = false;
   bool pack16_ = false;
+  bool kv_half_ = false;
 };
 
 }  // namespace kllm

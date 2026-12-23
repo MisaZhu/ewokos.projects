@@ -621,6 +621,8 @@ static inline void cpu_pause() {
 static std::atomic<uint64_t> g_mv_ns{0};
 static std::atomic<uint64_t> g_mv_quant_ns{0};
 static std::atomic<uint64_t> g_mv_calls{0};
+static std::atomic<uint64_t> g_mv_q4_ns{0};
+static std::atomic<uint64_t> g_mv_q6_ns{0};
 static inline uint64_t mv_now_ns() {
   return static_cast<uint64_t>(
       std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -849,6 +851,226 @@ static float dot_q6_k_q8_k_arm(const uint8_t* x, const Q8KBlock* y,
   return sumf;
 }
 
+static inline void unpack_scales_k4(const uint8_t* q, uint8_t sc[8], uint8_t mn[8]) {
+  for (int j = 0; j < 4; ++j) {
+    sc[j] = q[j] & 63;
+    mn[j] = q[j + 4] & 63;
+    sc[j + 4] = static_cast<uint8_t>((q[j + 8] & 0xF) | ((q[j] >> 6) << 4));
+    mn[j + 4] = static_cast<uint8_t>((q[j + 8] >> 4) | ((q[j + 4] >> 6) << 4));
+  }
+}
+
+static inline void dot_q4_k_q8_k_arm_x2(const uint8_t* x0, const uint8_t* x1,
+                                        const Q8KBlock* y, uint64_t n,
+                                        float* o0, float* o1) {
+  float sumf0 = 0.0f, sumf1 = 0.0f;
+  const uint8x16_t m0f = vdupq_n_u8(0x0f);
+  for (uint64_t i = 0; i < n / 256; ++i) {
+    const uint8_t* blk0 = x0 + i * 144;
+    const uint8_t* blk1 = x1 + i * 144;
+    const float dw0 = half_to_float(read_le16(blk0));
+    const float dminw0 = half_to_float(read_le16(blk0 + 2));
+    const float dw1 = half_to_float(read_le16(blk1));
+    const float dminw1 = half_to_float(read_le16(blk1 + 2));
+    uint8_t sc0[8], mn0[8], sc1[8], mn1[8];
+    unpack_scales_k4(blk0 + 4, sc0, mn0);
+    unpack_scales_k4(blk1 + 4, sc1, mn1);
+    int sumi0 = 0, sumi1 = 0;
+    for (int j = 0; j < 8; ++j) {
+      const int bs = static_cast<int>(y[i].bsums[2 * j]) +
+                     static_cast<int>(y[i].bsums[2 * j + 1]);
+      sumi0 += bs * static_cast<int>(mn0[j]);
+      sumi1 += bs * static_cast<int>(mn1[j]);
+    }
+    const uint8_t* q0 = blk0 + 16;
+    const uint8_t* q1 = blk1 + 16;
+    const uint8_t* yq = reinterpret_cast<const uint8_t*>(y[i].qs);
+    int32x4_t acc0a = vdupq_n_s32(0), acc0b = vdupq_n_s32(0);
+    int32x4_t acc1a = vdupq_n_s32(0), acc1b = vdupq_n_s32(0);
+    for (int j = 0; j < 4; ++j) {
+      const uint8x16_t yv0 = vld1q_u8(yq + j * 64);
+      const uint8x16_t yv1 = vld1q_u8(yq + j * 64 + 16);
+      const uint8x16_t yv2 = vld1q_u8(yq + j * 64 + 32);
+      const uint8x16_t yv3 = vld1q_u8(yq + j * 64 + 48);
+      const uint8x16_t a0 = vld1q_u8(q0 + j * 32);
+      const uint8x16_t a1 = vld1q_u8(q0 + j * 32 + 16);
+      const uint8x16_t b0 = vld1q_u8(q1 + j * 32);
+      const uint8x16_t b1 = vld1q_u8(q1 + j * 32 + 16);
+      const int8x16_t alo0 = vreinterpretq_s8_u8(vandq_u8(a0, m0f));
+      const int8x16_t alo1 = vreinterpretq_s8_u8(vandq_u8(a1, m0f));
+      const int8x16_t ahi0 = vreinterpretq_s8_u8(vshrq_n_u8(a0, 4));
+      const int8x16_t ahi1 = vreinterpretq_s8_u8(vshrq_n_u8(a1, 4));
+      const int8x16_t blo0 = vreinterpretq_s8_u8(vandq_u8(b0, m0f));
+      const int8x16_t blo1 = vreinterpretq_s8_u8(vandq_u8(b1, m0f));
+      const int8x16_t bhi0 = vreinterpretq_s8_u8(vshrq_n_u8(b0, 4));
+      const int8x16_t bhi1 = vreinterpretq_s8_u8(vshrq_n_u8(b1, 4));
+      const int8x16_t y0s = vreinterpretq_s8_u8(yv0);
+      const int8x16_t y1s = vreinterpretq_s8_u8(yv1);
+      const int8x16_t y2s = vreinterpretq_s8_u8(yv2);
+      const int8x16_t y3s = vreinterpretq_s8_u8(yv3);
+      const int32x4_t av = vdupq_n_s32(sc0[2 * j]);
+      const int32x4_t bv = vdupq_n_s32(sc0[2 * j + 1]);
+      const int32x4_t cv = vdupq_n_s32(sc1[2 * j]);
+      const int32x4_t dv = vdupq_n_s32(sc1[2 * j + 1]);
+      acc0a = vmlaq_s32(acc0a,
+          vdot_pair(vdupq_n_s32(0), alo0, y0s, alo1, y1s), av);
+      acc0b = vmlaq_s32(acc0b,
+          vdot_pair(vdupq_n_s32(0), ahi0, y2s, ahi1, y3s), bv);
+      acc1a = vmlaq_s32(acc1a,
+          vdot_pair(vdupq_n_s32(0), blo0, y0s, blo1, y1s), cv);
+      acc1b = vmlaq_s32(acc1b,
+          vdot_pair(vdupq_n_s32(0), bhi0, y2s, bhi1, y3s), dv);
+    }
+    const float d0 = dw0 * y[i].d;
+    const float d1 = dw1 * y[i].d;
+    const int32x4_t a0v = vaddq_s32(acc0a, acc0b);
+    const int32x4_t a1v = vaddq_s32(acc1a, acc1b);
+    sumf0 += d0 * static_cast<float>(vaddvq_s32(a0v)) -
+             (dminw0 * y[i].d) * static_cast<float>(sumi0);
+    sumf1 += d1 * static_cast<float>(vaddvq_s32(a1v)) -
+             (dminw1 * y[i].d) * static_cast<float>(sumi1);
+  }
+  *o0 = sumf0;
+  *o1 = sumf1;
+}
+
+static inline float dot_q4_k_q8_k_arm_opt(const uint8_t* x, const Q8KBlock* y,
+                                         uint64_t n) {
+  float sumf = 0.0f;
+  const uint8x16_t m0f = vdupq_n_u8(0x0f);
+  for (uint64_t i = 0; i < n / 256; ++i) {
+    const uint8_t* blk = x + i * 144;
+    const float dw = half_to_float(read_le16(blk));
+    const float dminw = half_to_float(read_le16(blk + 2));
+    uint8_t sc[8], mn[8];
+    unpack_scales_k4(blk + 4, sc, mn);
+    const int16x8_t b0 = vld1q_s16(reinterpret_cast<const int16_t*>(&y[i].bsums[0]));
+    const int16x8_t b1 = vld1q_s16(reinterpret_cast<const int16_t*>(&y[i].bsums[8]));
+    const int16x8_t bp = vpaddq_s16(b0, b1);
+    const int16x8_t mn16 = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(mn)));
+    const int32x4_t s0 = vmull_s16(vget_low_s16(bp), vget_low_s16(mn16));
+    const int32x4_t s1 = vmull_s16(vget_high_s16(bp), vget_high_s16(mn16));
+    const int sumi = vaddvq_s32(vaddq_s32(s0, s1));
+    const uint8_t* q = blk + 16;
+    const uint8_t* yq = reinterpret_cast<const uint8_t*>(y[i].qs);
+    int32x4_t acc0 = vdupq_n_s32(0), acc1 = vdupq_n_s32(0);
+    for (int j = 0; j < 4; ++j) {
+      const uint8x16_t yv0 = vld1q_u8(yq + j * 64);
+      const uint8x16_t yv1 = vld1q_u8(yq + j * 64 + 16);
+      const uint8x16_t yv2 = vld1q_u8(yq + j * 64 + 32);
+      const uint8x16_t yv3 = vld1q_u8(yq + j * 64 + 48);
+      const uint8x16_t q0v = vld1q_u8(q + j * 32);
+      const uint8x16_t q1v = vld1q_u8(q + j * 32 + 16);
+      const int8x16_t lo0 = vreinterpretq_s8_u8(vandq_u8(q0v, m0f));
+      const int8x16_t lo1 = vreinterpretq_s8_u8(vandq_u8(q1v, m0f));
+      const int8x16_t hi0 = vreinterpretq_s8_u8(vshrq_n_u8(q0v, 4));
+      const int8x16_t hi1 = vreinterpretq_s8_u8(vshrq_n_u8(q1v, 4));
+      const int8x16_t y0s = vreinterpretq_s8_u8(yv0);
+      const int8x16_t y1s = vreinterpretq_s8_u8(yv1);
+      const int8x16_t y2s = vreinterpretq_s8_u8(yv2);
+      const int8x16_t y3s = vreinterpretq_s8_u8(yv3);
+      acc0 = vmlaq_s32(acc0,
+          vdot_pair(vdupq_n_s32(0), lo0, y0s, lo1, y1s),
+          vdupq_n_s32(sc[2 * j]));
+      acc1 = vmlaq_s32(acc1,
+          vdot_pair(vdupq_n_s32(0), hi0, y2s, hi1, y3s),
+          vdupq_n_s32(sc[2 * j + 1]));
+    }
+    const int32x4_t acc = vaddq_s32(acc0, acc1);
+    const float d = dw * y[i].d;
+    sumf += d * static_cast<float>(vaddvq_s32(acc)) -
+            (dminw * y[i].d) * static_cast<float>(sumi);
+  }
+  return sumf;
+}
+
+static inline void unpack_q6_group16(uint8x16_t ql0, uint8x16_t ql1,
+                                     uint8x16_t qhv, uint8x16_t m30,
+                                     uint8x16_t m0f, uint8x16_t b32,
+                                     int8x16_t* q1, int8x16_t* q2,
+                                     int8x16_t* q3, int8x16_t* q4) {
+  const uint8x16_t lo1 = vandq_u8(ql0, m0f);
+  const uint8x16_t lo2 = vandq_u8(ql1, m0f);
+  const uint8x16_t lo3 = vshrq_n_u8(ql0, 4);
+  const uint8x16_t lo4 = vshrq_n_u8(ql1, 4);
+  const uint8x16_t h1 = vandq_u8(vshlq_n_u8(qhv, 4), m30);
+  const uint8x16_t h2 = vandq_u8(vshlq_n_u8(qhv, 2), m30);
+  const uint8x16_t h3 = vandq_u8(qhv, m30);
+  const uint8x16_t h4 = vandq_u8(vshrq_n_u8(qhv, 2), m30);
+  *q1 = vreinterpretq_s8_u8(vsubq_u8(vorrq_u8(lo1, h1), b32));
+  *q2 = vreinterpretq_s8_u8(vsubq_u8(vorrq_u8(lo2, h2), b32));
+  *q3 = vreinterpretq_s8_u8(vsubq_u8(vorrq_u8(lo3, h3), b32));
+  *q4 = vreinterpretq_s8_u8(vsubq_u8(vorrq_u8(lo4, h4), b32));
+}
+
+static inline void dot_q6_k_q8_k_arm_x2(const uint8_t* x0, const uint8_t* x1,
+                                        const Q8KBlock* y, uint64_t n,
+                                        float* o0, float* o1) {
+  float sumf0 = 0.0f, sumf1 = 0.0f;
+  const uint8x16_t m0f = vdupq_n_u8(0x0f);
+  const uint8x16_t m30 = vdupq_n_u8(0x30);
+  const uint8x16_t b32 = vdupq_n_u8(32);
+  for (uint64_t i = 0; i < n / 256; ++i) {
+    const uint8_t* blk0 = x0 + i * 210;
+    const uint8_t* blk1 = x1 + i * 210;
+    const float dw0 = half_to_float(read_le16(blk0 + 208));
+    const float dw1 = half_to_float(read_le16(blk1 + 208));
+    const int8_t* sc0 = reinterpret_cast<const int8_t*>(blk0 + 192);
+    const int8_t* sc1 = reinterpret_cast<const int8_t*>(blk1 + 192);
+    const int8_t* yqs = y[i].qs;
+    int32x4_t a0 = vdupq_n_s32(0), a1 = vdupq_n_s32(0);
+    int32x4_t a2 = vdupq_n_s32(0), a3 = vdupq_n_s32(0);
+    int32x4_t b0 = vdupq_n_s32(0), b1 = vdupq_n_s32(0);
+    int32x4_t b2 = vdupq_n_s32(0), b3 = vdupq_n_s32(0);
+    for (int h = 0; h < 2; ++h) {
+      const uint8_t* ql0b = blk0 + h * 64;
+      const uint8_t* qh0b = blk0 + 128 + h * 32;
+      const uint8_t* ql1b = blk1 + h * 64;
+      const uint8_t* qh1b = blk1 + 128 + h * 32;
+      const int8_t* sc0b = sc0 + h * 8;
+      const int8_t* sc1b = sc1 + h * 8;
+      const int8_t* yb = yqs + h * 128;
+      for (int lv = 0; lv < 2; ++lv) {
+        const int8x16_t y0 = vld1q_s8(yb + lv * 16);
+        const int8x16_t y1 = vld1q_s8(yb + 32 + lv * 16);
+        const int8x16_t y2 = vld1q_s8(yb + 64 + lv * 16);
+        const int8x16_t y3 = vld1q_s8(yb + 96 + lv * 16);
+        int8x16_t qa1, qa2, qa3, qa4, qb1, qb2, qb3, qb4;
+        unpack_q6_group16(vld1q_u8(ql0b + lv * 16),
+                          vld1q_u8(ql0b + 32 + lv * 16),
+                          vld1q_u8(qh0b + lv * 16), m30, m0f, b32,
+                          &qa1, &qa2, &qa3, &qa4);
+        unpack_q6_group16(vld1q_u8(ql1b + lv * 16),
+                          vld1q_u8(ql1b + 32 + lv * 16),
+                          vld1q_u8(qh1b + lv * 16), m30, m0f, b32,
+                          &qb1, &qb2, &qb3, &qb4);
+        a0 = vmlaq_s32(a0, vdotq_s32(vdupq_n_s32(0), qa1, y0),
+                       vdupq_n_s32(sc0b[lv]));
+        a1 = vmlaq_s32(a1, vdotq_s32(vdupq_n_s32(0), qa2, y1),
+                       vdupq_n_s32(sc0b[2 + lv]));
+        a2 = vmlaq_s32(a2, vdotq_s32(vdupq_n_s32(0), qa3, y2),
+                       vdupq_n_s32(sc0b[4 + lv]));
+        a3 = vmlaq_s32(a3, vdotq_s32(vdupq_n_s32(0), qa4, y3),
+                       vdupq_n_s32(sc0b[6 + lv]));
+        b0 = vmlaq_s32(b0, vdotq_s32(vdupq_n_s32(0), qb1, y0),
+                       vdupq_n_s32(sc1b[lv]));
+        b1 = vmlaq_s32(b1, vdotq_s32(vdupq_n_s32(0), qb2, y1),
+                       vdupq_n_s32(sc1b[2 + lv]));
+        b2 = vmlaq_s32(b2, vdotq_s32(vdupq_n_s32(0), qb3, y2),
+                       vdupq_n_s32(sc1b[4 + lv]));
+        b3 = vmlaq_s32(b3, vdotq_s32(vdupq_n_s32(0), qb4, y3),
+                       vdupq_n_s32(sc1b[6 + lv]));
+      }
+    }
+    const int32x4_t av = vaddq_s32(vaddq_s32(a0, a1), vaddq_s32(a2, a3));
+    const int32x4_t bv = vaddq_s32(vaddq_s32(b0, b1), vaddq_s32(b2, b3));
+    sumf0 += (dw0 * y[i].d) * static_cast<float>(vaddvq_s32(av));
+    sumf1 += (dw1 * y[i].d) * static_cast<float>(vaddvq_s32(bv));
+  }
+  *o0 = sumf0;
+  *o1 = sumf1;
+}
+
 struct Q8KMatvecJob {
   GGMLType type;
   const uint8_t* w;
@@ -862,21 +1084,121 @@ struct Q8KMatvecJob {
 
 static void q8k_matvec_rows(void* vp, int tid, int nthreads) {
   Q8KMatvecJob* j = static_cast<Q8KMatvecJob*>(vp);
-  for (uint64_t r = static_cast<uint64_t>(tid); r < j->rows;
-       r += static_cast<uint64_t>(nthreads)) {
-    const uint8_t* row = j->w + r * j->row_bytes;
-    if (j->type == GGMLType::Q4_K) {
-      for (uint32_t t = 0; t < j->n_tokens; ++t)
+  const uint64_t nb = j->cols / 256;
+  const uint64_t nt = static_cast<uint64_t>(nthreads);
+  const uint64_t utid = static_cast<uint64_t>(tid);
+  if (j->type == GGMLType::Q4_K) {
+    const uint64_t r0 = j->rows * utid / nt;
+    const uint64_t r1 = j->rows * (utid + 1) / nt;
+    for (uint64_t r = r0; r < r1; ++r) {
+      const uint8_t* row = j->w + r * j->row_bytes;
+      for (uint32_t t = 0; t < j->n_tokens; ++t) {
+        const Q8KBlock* xq = j->xq + static_cast<uint64_t>(t) * nb;
         j->y[static_cast<uint64_t>(t) * j->rows + r] =
-            dot_q4_k_q8_k_arm(row, j->xq + static_cast<uint64_t>(t) * (j->cols / 256),
-                              j->cols);
-    } else {
-      for (uint32_t t = 0; t < j->n_tokens; ++t)
-        j->y[static_cast<uint64_t>(t) * j->rows + r] =
-            dot_q6_k_q8_k_arm(row, j->xq + static_cast<uint64_t>(t) * (j->cols / 256),
-                              j->cols);
+            dot_q4_k_q8_k_arm_opt(row, xq, j->cols);
+      }
+    }
+    return;
+  }
+  const uint64_t pairs = (j->rows + 1) / 2;
+  const uint64_t p0 = pairs * utid / nt;
+  const uint64_t p1 = pairs * (utid + 1) / nt;
+  for (uint64_t p = p0; p < p1; ++p) {
+    const uint64_t r = p * 2;
+    const uint8_t* row0 = j->w + r * j->row_bytes;
+    const bool has1 = (r + 1 < j->rows);
+    const uint8_t* row1 = has1 ? row0 + j->row_bytes : row0;
+    for (uint32_t t = 0; t < j->n_tokens; ++t) {
+      const Q8KBlock* xq = j->xq + static_cast<uint64_t>(t) * nb;
+      float o0, o1;
+      dot_q6_k_q8_k_arm_x2(row0, row1, xq, j->cols, &o0, &o1);
+      float* dst = j->y + static_cast<uint64_t>(t) * j->rows + r;
+      dst[0] = o0;
+      if (has1) dst[1] = o1;
     }
   }
+}
+
+struct MultiMatvecOp {
+  GGMLType type;
+  const uint8_t* w;
+  float* y;
+  uint64_t rows;
+  uint64_t row_bytes;
+};
+
+struct MultiMatvecJob {
+  const Q8KBlock* xq;
+  uint64_t cols;
+  int nops;
+  MultiMatvecOp ops[3];
+};
+
+static void multi_matvec_rows(void* vp, int tid, int nthreads) {
+  MultiMatvecJob* j = static_cast<MultiMatvecJob*>(vp);
+  const uint64_t nt = static_cast<uint64_t>(nthreads);
+  const uint64_t utid = static_cast<uint64_t>(tid);
+  for (int oi = 0; oi < j->nops; ++oi) {
+    const MultiMatvecOp& op = j->ops[oi];
+    if (op.type == GGMLType::Q4_K) {
+      const uint64_t r0 = op.rows * utid / nt;
+      const uint64_t r1 = op.rows * (utid + 1) / nt;
+      for (uint64_t r = r0; r < r1; ++r) {
+        op.y[r] = dot_q4_k_q8_k_arm_opt(
+            op.w + r * op.row_bytes, j->xq, j->cols);
+      }
+    } else {
+      const uint64_t pairs = (op.rows + 1) / 2;
+      const uint64_t p0 = pairs * utid / nt;
+      const uint64_t p1 = pairs * (utid + 1) / nt;
+      for (uint64_t p = p0; p < p1; ++p) {
+        const uint64_t r = p * 2;
+        const uint8_t* row0 = op.w + r * op.row_bytes;
+        const bool has1 = (r + 1 < op.rows);
+        const uint8_t* row1 = has1 ? row0 + op.row_bytes : row0;
+        float o0, o1;
+        dot_q6_k_q8_k_arm_x2(row0, row1, j->xq, j->cols, &o0, &o1);
+        op.y[r] = o0;
+        if (has1) op.y[r + 1] = o1;
+      }
+    }
+  }
+}
+
+static bool matvec_multi_arm(const CpuMatvecOp* ops, int nops,
+                             const float* x, uint64_t cols) {
+  if (nops <= 0 || nops > 3 || (cols % 256) != 0 || x == nullptr)
+    return false;
+  const uint64_t nb = cols / 256;
+  MultiMatvecJob job{};
+  job.cols = cols;
+  job.nops = nops;
+  for (int i = 0; i < nops; ++i) {
+    const CpuMatvecOp& src = ops[i];
+    if (src.rows == 0 || src.w == nullptr || src.y == nullptr)
+      return false;
+    if (src.type != GGMLType::Q4_K && src.type != GGMLType::Q6_K)
+      return false;
+    MultiMatvecOp& dst = job.ops[i];
+    dst.type = src.type;
+    dst.w = static_cast<const uint8_t*>(src.w);
+    dst.y = static_cast<float*>(src.y);
+    dst.rows = src.rows;
+    dst.row_bytes = nb * (src.type == GGMLType::Q4_K ? 144 : 210);
+  }
+  const uint64_t t0 = g_cpu_matvec_profile ? mv_now_ns() : 0;
+  std::vector<Q8KBlock> xq(static_cast<size_t>(nb));
+  quantize_row_q8_k(x, xq.data(), cols);
+  const uint64_t t1 = g_cpu_matvec_profile ? mv_now_ns() : 0;
+  job.xq = xq.data();
+  RowPool::get().run(multi_matvec_rows, &job);
+  if (g_cpu_matvec_profile) {
+    const uint64_t t2 = mv_now_ns();
+    g_mv_quant_ns.fetch_add(t1 - t0, std::memory_order_relaxed);
+    g_mv_ns.fetch_add(t2 - t1, std::memory_order_relaxed);
+    g_mv_calls.fetch_add(1, std::memory_order_relaxed);
+  }
+  return true;
 }
 
 static bool matvec_quant_arm(GGMLType type, const void* w, const float* xs, float* y,
@@ -899,6 +1221,8 @@ static bool matvec_quant_arm(GGMLType type, const void* w, const float* xs, floa
     g_mv_quant_ns.fetch_add(t1 - t0, std::memory_order_relaxed);
     g_mv_ns.fetch_add(t2 - t1, std::memory_order_relaxed);
     g_mv_calls.fetch_add(1, std::memory_order_relaxed);
+    if (type == GGMLType::Q4_K) g_mv_q4_ns.fetch_add(t2 - t1, std::memory_order_relaxed);
+    else g_mv_q6_ns.fetch_add(t2 - t1, std::memory_order_relaxed);
   }
   return true;
 }
@@ -907,12 +1231,91 @@ static bool matvec_quant_arm(GGMLType type, const void* w, const float* xs, floa
 
 }  // namespace
 
+bool cpu_matvec_multi(const CpuMatvecOp* ops, int nops, const float* x,
+                      uint64_t cols) {
+#if defined(__aarch64__) && defined(__ARM_FEATURE_DOTPROD)
+  return matvec_multi_arm(ops, nops, x, cols);
+#else
+  (void)ops; (void)nops; (void)x; (void)cols;
+  return false;
+#endif
+}
+
 void cpu_matvec_print_profile() {
 #if defined(__aarch64__) && defined(__ARM_FEATURE_DOTPROD)
-  std::fprintf(stderr, "cpu matvec: %llu calls, %.1f ms, quant %.1f ms\n",
+  std::fprintf(stderr, "cpu matvec: %llu calls, %.1f ms (q4 %.1f q6 %.1f), quant %.1f ms\n",
                static_cast<unsigned long long>(g_mv_calls.load()),
-               g_mv_ns.load() / 1e6, g_mv_quant_ns.load() / 1e6);
+               g_mv_ns.load() / 1e6, g_mv_q4_ns.load() / 1e6,
+               g_mv_q6_ns.load() / 1e6, g_mv_quant_ns.load() / 1e6);
 #endif
+}
+
+#if defined(__aarch64__) && defined(__ARM_FEATURE_DOTPROD)
+struct BwJob {
+  const uint64_t* p;
+  uint64_t n64;
+  volatile uint64_t sink;
+};
+
+static void bw_worker(void* vp, int tid, int nthreads) {
+  BwJob* j = static_cast<BwJob*>(vp);
+  const uint64_t n = j->n64;
+  uint64_t b = (n * static_cast<uint64_t>(tid)) / static_cast<uint64_t>(nthreads);
+  uint64_t e = (n * static_cast<uint64_t>(tid + 1)) / static_cast<uint64_t>(nthreads);
+  const uint64_t* p = j->p;
+  uint64_t acc = 0;
+  for (uint64_t i = b; i + 8 <= e; i += 8) {
+    uint64_t a0, a1, a2, a3, a4, a5, a6, a7;
+    const uint64_t* q = p + i;
+    __asm__ volatile("ldp %0,%1,[%8]\n ldp %2,%3,[%8,#16]\n"
+                     "ldp %4,%5,[%8,#32]\n ldp %6,%7,[%8,#48]\n"
+                     : "=&r"(a0), "=&r"(a1), "=&r"(a2), "=&r"(a3),
+                       "=&r"(a4), "=&r"(a5), "=&r"(a6), "=&r"(a7)
+                     : "r"(q)
+                     : "memory");
+    acc += a0 ^ a1 ^ a2 ^ a3 ^ a4 ^ a5 ^ a6 ^ a7;
+  }
+  j->sink = acc;
+}
+#endif
+
+#if !defined(__aarch64__) || !defined(__ARM_FEATURE_DOTPROD)
+static inline uint64_t mv_now_ns() {
+  return static_cast<uint64_t>(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(
+          std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+#endif
+
+void cpu_membw_probe(uint64_t bytes, uint32_t reps) {
+  uint64_t align = 64;
+  uint64_t alloc = bytes + align;
+  void* raw = std::malloc(alloc);
+  if (!raw) { std::fprintf(stderr, "membw: alloc failed\n"); return; }
+  uint8_t* base = static_cast<uint8_t*>(raw);
+  base = reinterpret_cast<uint8_t*>((reinterpret_cast<uintptr_t>(base) + align - 1) & ~(align - 1));
+  std::memset(base, 0x5a, bytes);
+  const uint64_t t0 = mv_now_ns();
+#if defined(__aarch64__) && defined(__ARM_FEATURE_DOTPROD)
+  BwJob job{reinterpret_cast<const uint64_t*>(base), bytes / 8, 0};
+  for (uint32_t r = 0; r < reps; ++r)
+    RowPool::get().run(bw_worker, &job);
+#else
+  const uint64_t* p = reinterpret_cast<const uint64_t*>(base);
+  const uint64_t n = bytes / 8;
+  volatile uint64_t sink = 0;
+  for (uint32_t r = 0; r < reps; ++r) {
+    uint64_t acc = 0;
+    for (uint64_t i = 0; i < n; ++i) acc += p[i];
+    sink = acc;
+  }
+#endif
+  const uint64_t t1 = mv_now_ns();
+  const double dt = (t1 > t0) ? static_cast<double>(t1 - t0) / 1e9 : 1e-9;
+  const double gb = (static_cast<double>(bytes) * reps) / 1e9;
+  std::fprintf(stderr, "membw: %.0f MiB x%u in %.1f ms, %.1f GB/s\n",
+               bytes / 1048576.0, reps, dt * 1e3, gb / dt);
+  std::free(raw);
 }
 
 void matvec_quant(GGMLType type, const void* w, const float* x, float* y,
@@ -1045,6 +1448,10 @@ void fake_quant_activation(GGMLType type, const float* x, float* out, uint64_t n
       out[i * 256 + j] = static_cast<float>(q) * d;
     }
   }
+}
+
+void quantize_row_q8k(const float* x, uint8_t* out, uint64_t n) {
+  quantize_row_q8_k(x, reinterpret_cast<Q8KBlock*>(out), n);
 }
 
 void quantize_activation(GGMLType type, const float* x, uint8_t* out, uint64_t n) {
