@@ -9,6 +9,10 @@
 extern "C" {
 #endif
 
+/* GPU-only ordering probe: the CPU sim runs threads sequentially and has
+ * no cross-thread ordering to probe (sim_kernels.c never dispatches it),
+ * so the whole kernel compiles out under KUDA_SIM. */
+#ifndef KUDA_SIM
 __global__ void fence_probe(const int *unused, int *p, int *q, int n)
 {
     int t = blockIdx.x * blockDim.x + threadIdx.x;
@@ -21,6 +25,7 @@ __global__ void fence_probe(const int *unused, int *p, int *q, int n)
         q[t] = p[s < n ? s : t];
     }
 }
+#endif
 
 #ifdef __cplusplus
 }

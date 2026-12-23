@@ -34,7 +34,8 @@ DIRS = sdl2 \
 	re3 \
 	Python \
 	PyTorch \
-	vLLM
+	vLLM \
+	SGLang
 
 # qt needs the Qt tree that projects/qt/build.sh produces; if it is missing for
 # the current ARCH/HW, qt's Makefile now runs build.sh automatically and then
@@ -125,6 +126,13 @@ re3: opengl
 PyTorch: Python
 vLLM: Python
 vLLM: PyTorch
+
+# SGLang is a pure-Python package with NO C module of its own: it imports
+# the vllm package (model executor, loaders, tokenizer, sampler), so it
+# installs after vLLM has staged its package + _torch/_vllm extensions
+# into the finished stdlib tree (same ownership-direction idiom as above).
+SGLang: Python
+SGLang: vLLM
 
 # lighttpd links only system SDK archives (libwolfssl/libsocket/libz/libewoksys)
 # that the system build stages before projs runs, and its Makefile rebuilds the
