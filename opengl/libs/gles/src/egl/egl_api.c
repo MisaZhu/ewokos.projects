@@ -24,6 +24,7 @@
 
 #include <x/xwin.h>
 #include <graph/graph.h>
+#include <graph/graph_g2d.h>
 #include <EGL/egl.h>
 
 #include "../engine/gles_engine.h"
@@ -175,6 +176,10 @@ static void present_blt(graph_t* src, graph_t* dst, int32_t dx, int32_t dy,
                         int32_t dw, int32_t dh)
 {
     int n, i, band, y;
+    if (graph_g2d_avaliable(src) == 0 && graph_g2d_avaliable(dst) == 0) {
+        graph_blt(src, 0, 0, src->w, src->h, dst, dx, dy, dw, dh);
+        return;
+    }
     if (src->shm_id <= 0 || dw != src->w || dh != src->h ||
             (uint32_t)(src->w * src->h) < PRESENT_PAR_MIN_WORDS) {
         graph_blt(src, 0, 0, src->w, src->h, dst, dx, dy, dw, dh);

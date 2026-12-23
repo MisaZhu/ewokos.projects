@@ -10,6 +10,7 @@
 #include <stdint.h>
 #ifdef KUDA_SIM
 #include "kuda_sim_shim.h"
+#include "fp16.h"
 #else
 #include <cuda_fp16.h>
 /* block-scale decode on the GPU hot path: one F2F, no divergence */
@@ -53,6 +54,17 @@ __device__ static inline uint16_t qk_rd16(const uint8_t *p)
     return *(const uint16_t *)p;
 #else
     return (uint16_t)(p[0] | (p[1] << 8));
+#endif
+}
+
+__device__ static inline void qk_store_f16(float *y, int idx, float v, int half)
+{
+#ifdef KUDA_SIM
+    if (half) ((uint16_t *)y)[idx] = f2h(v);
+    else y[idx] = v;
+#else
+    if (half) ((__half *)y)[idx] = __float2half_rn(v);
+    else y[idx] = v;
 #endif
 }
 

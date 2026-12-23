@@ -139,6 +139,25 @@ class Backend {
 
   // True when matvec() runs a kernel for this type on the device.
   virtual bool has_matvec(GGMLType type) const = 0;
+  // Optional weight-layout hook: a backend may repack uploaded matrices into
+  // its own tiled layout. weight_storage_bytes() sizes the device buffer,
+  // prepare_weight() runs once on the uploaded bytes, and unpack_weight_row()
+  // exposes one logical row for host-side lookups (token embeddings).
+  virtual bool repacks_weights() const { return false; }
+  virtual size_t weight_storage_bytes(GGMLType type, uint64_t rows, uint64_t cols,
+                                      size_t logical_bytes) const {
+    (void)type; (void)rows; (void)cols;
+    return logical_bytes;
+  }
+  virtual void prepare_weight(void* data, GGMLType type, uint64_t rows, uint64_t cols,
+                              size_t logical_bytes) {
+    (void)data; (void)type; (void)rows; (void)cols; (void)logical_bytes;
+  }
+  virtual bool unpack_weight_row(GGMLType type, const void* packed, uint32_t row,
+                                 float* out, uint32_t k) const {
+    (void)type; (void)packed; (void)row; (void)out; (void)k;
+    return false;
+  }
   // Packed weight layout: backends that repack Q4_K/Q6_K matrices on upload
   // (the KUDA IMMA kernels) return true here and expose matvec_packed(), which
   // receives the packed bytes for the same logical rows x cols shape.
@@ -182,6 +201,41 @@ class Backend {
   void matvec_batch(GGMLType type, const Buffer& w, const float* xs, Buffer& y,
                     uint64_t rows, uint64_t cols, uint32_t n) {
     matvec_batch(type, w.data(), xs, y.data(), rows, cols, n);
+  }
+  // Batched dense prefill path (device-resident activations).
+  virtual bool has_prefill_batch() const { return false; }
+  virtual bool prefill_gemm(GGMLType type, const void* w, const void* x, void* y,
+                            uint64_t rows, uint64_t cols, uint32_t n_tokens) {
+    (void)type; (void)w; (void)x; (void)y; (void)rows; (void)cols; (void)n_tokens;
+    return false;
+  }
+  virtual bool prefill_rope_kv(float* q, const float* kt, const float* vt,
+                               void* kcache, void* vcache, const float* ropecs,
+                               uint32_t n_tokens, uint32_t pos0, uint32_t heads,
+                               uint32_t kv_heads, uint32_t hd, float base,
+                               const float* ff, bool kv_half) {
+    (void)q; (void)kt; (void)vt; (void)kcache; (void)vcache; (void)ropecs;
+    (void)n_tokens; (void)pos0; (void)heads; (void)kv_heads; (void)hd;
+    (void)base; (void)ff; (void)kv_half;
+    return false;
+  }
+  virtual bool prefill_attention(const float* q, const void* kcache, const void* vcache,
+                                 float* out, uint32_t n_tokens, uint32_t heads,
+                                 uint32_t kv_heads, uint32_t hd, uint32_t pos0,
+                                 float scale, bool kv_half) {
+    (void)q; (void)kcache; (void)vcache; (void)out; (void)n_tokens; (void)heads;
+    (void)kv_heads; (void)hd; (void)pos0; (void)scale; (void)kv_half;
+    return false;
+  }
+  virtual bool copy_device_f32(void* dst, const void* src, uint64_t n) {
+    (void)dst; (void)src; (void)n;
+    return false;
+  }
+
+  virtual bool embed_rows_q6k16(const void* w, const int* tok_dev, void* out,
+                                uint32_t n, uint32_t k) {
+    (void)w; (void)tok_dev; (void)out; (void)n; (void)k;
+    return false;
   }
   // out[i] = silu(a[i]) * b[i] on device pointers.
   virtual void silu_mul(const float* a, const float* b, float* out, uint64_t n) = 0;
@@ -277,6 +331,14 @@ class Backend {
     (void)type; (void)w0; (void)y0; (void)n0; (void)w1; (void)y1; (void)n1;
     (void)w2; (void)y2; (void)n2; (void)x; (void)gamma; (void)xn_out;
     (void)cols; (void)eps;
+    return false;
+  }
+  virtual bool matvec_gate_down_fused(const void* wg, const void* wu,
+                                      const void* wd, bool down_q6,
+                                      void* h, void* x, const void* gamma,
+                                      uint64_t cols, uint64_t rows, float eps) {
+    (void)wg; (void)wu; (void)wd; (void)down_q6; (void)h; (void)x;
+    (void)gamma; (void)cols; (void)rows; (void)eps;
     return false;
   }
   virtual bool matvec_gate_silu_norm(GGMLType type, const void* wg, const void* wu,
@@ -443,6 +505,15 @@ class Backend {
     (void)x; (void)gamma; (void)residual; (void)scale; (void)y; (void)gamma2; (void)y2;
     (void)n; (void)eps;
     throw std::runtime_error("rms_add_scale_norm is not implemented on this backend");
+  }
+  virtual bool attn_o_res_q4(const void* wo, const float* q, const void* k_cache,
+                             const void* v_cache, float* attn, uint32_t heads,
+                             uint32_t kv_heads, uint32_t head_dim, uint32_t plen,
+                             float scale, float* x, uint64_t rows, uint64_t cols) {
+    (void)wo; (void)q; (void)k_cache; (void)v_cache; (void)attn; (void)heads;
+    (void)kv_heads; (void)head_dim; (void)plen; (void)scale; (void)x;
+    (void)rows; (void)cols;
+    return false;
   }
   // Single-query grouped-query attention over an F32 KV cache laid out
   // [n_kv][n_head_kv][head_dim].  q/out are [n_head][head_dim].
@@ -1001,6 +1072,34 @@ class Backend {
     (void)x; (void)n;
     throw std::runtime_error("argmax_device is not implemented on this backend");
   }
+  virtual bool matvec_q6k_i16(const void* w, const void* x, void* y, uint64_t rows,
+                              uint64_t cols) {
+    (void)w; (void)x; (void)y; (void)rows; (void)cols;
+    return false;
+  }
+  virtual bool matvec_q6k_i16_norm(const void* w, const void* x, const void* gamma,
+                                   float eps, void* y, uint64_t rows, uint64_t cols) {
+    (void)w; (void)x; (void)gamma; (void)eps; (void)y; (void)rows; (void)cols;
+    return false;
+  }
+  virtual bool head_argmax_next(const void* head_w, const void* x, const void* gamma,
+                                float eps, uint64_t rows, uint64_t cols,
+                                const void* emb_w, float* x_next, int* tok_out,
+                                uint32_t emb_k) {
+    (void)head_w; (void)x; (void)gamma; (void)eps; (void)rows; (void)cols;
+    (void)emb_w; (void)x_next; (void)tok_out; (void)emb_k;
+    return false;
+  }
+  virtual bool has_head_pack16() const { return false; }
+  virtual bool embed_row_q6k16(const void* w, uint32_t row, float* out, uint32_t k) {
+    (void)w; (void)row; (void)out; (void)k;
+    return false;
+  }
+  virtual bool embed_row_q6k16_dev(const void* w, const int* row_dev, float* out,
+                                   uint32_t k) {
+    (void)w; (void)row_dev; (void)out; (void)k;
+    return false;
+  }
   virtual bool bw_probe(const void* w, uint64_t bytes, void* out) {
     (void)w; (void)bytes; (void)out;
     return false;
@@ -1164,6 +1263,13 @@ class Backend {
     return false;
   }
   virtual bool supports_device_embed() const { return false; }
+  // Requests fp16 storage for the KV cache layouts that the engine allocates.
+  // Returns true when the backend has matching qkv/attention kernels.
+  virtual bool set_kv_fp16(bool enable) { (void)enable; return false; }
+  virtual void set_rope_lut(const void* tab, uint32_t n_ctx, uint32_t hd) {
+    (void)tab; (void)n_ctx; (void)hd;
+  }
+  virtual bool kv_fp16_enabled() const { return false; }
   virtual bool llama_fused_supported() const { return false; }
   virtual bool llama_fused_qkv_attn(
       const void* wq, void* q, uint64_t nq,
@@ -1225,6 +1331,7 @@ class Backend {
 };
 
 std::unique_ptr<Backend> make_cpu_backend();
+std::unique_ptr<Backend> make_musa_backend();
 
 // KUDA backend (EwokOS libkuda -> GA10B on orin.nano).  `cubin` is the path
 // to kllm_ops.cubin compiled for sm_87.  Null when KUDA is unavailable or the

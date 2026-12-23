@@ -465,6 +465,14 @@ pgl_g3d_prog pgl_g3d_program_compile(const char* vert_glsl, const char* frag_gls
 			v_tpw = 0;
 			raster_src = geom_raster_tile_cs_glsl;
 		}
+		/* gfx1151 imgui texcol: a 32x32-pixel tile rasteriser (8x8 threads)
+		 * replaces the one-workgroup-per-triangle kernel, so large UI quads
+		 * parallelise across tiles instead of stalling two workgroups on one
+		 * screen-filling triangle. */
+		if (gpu_ver == 1151u && v_texcol) {
+			v_tpw = 32;
+			raster_src = geom_raster_texcol_tile_cs_glsl;
+		}
 		xform_src  = v_inst_lit ? geom_xform_instlit_cs_glsl
 		               : (v_inst ? geom_xform_inst_cs_glsl
 		               : (v_texcol ? geom_xform_texcol_cs_glsl
@@ -741,6 +749,13 @@ int pgl_g3d_shader_geom_texcol(pgl_g3d_prog p)
 		return 0;
 	return _progs[p].geom_texcol &&
 	       _progs[p].prog.stage[PGLC_STAGE_COMPUTE].code_words != 0;
+}
+
+uint32_t pgl_g3d_shader_geom_tpw(pgl_g3d_prog p)
+{
+	if (!pgl_g3d_program_valid(p) || !_progs[p].is_geom)
+		return 0u;
+	return (uint32_t)_progs[p].geom_tpw;
 }
 
 int pgl_g3d_shader_geom_inst(pgl_g3d_prog p)

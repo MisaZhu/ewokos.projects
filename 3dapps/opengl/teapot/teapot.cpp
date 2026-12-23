@@ -33,6 +33,9 @@
 
 #include <EGL/egl.h>
 #include <GLES2/gl2.h>
+#if defined(__x86_64__)
+#include <emmintrin.h>
+#endif
 #include <GLES2/gl2ext.h>
 
 #include "imgui/imgui.h"
@@ -590,14 +593,13 @@ static void norm3(const float *v, float *o)
  * diffuse 0.78, specular 1.0; material 0.85/0.32/0.20).  The result is written
  * to teapot.colors as vec4 RGBA and uploaded as a colour attribute, so the
  * vertex shader becomes a trivial passthrough that libGLESv2 runs natively. */
-static void compute_colors(const GLfloat *model_view, const GLfloat *normal_matrix,
-                           const GLfloat *light_eye)
+static void compute_colors_scalar(const GLfloat *model_view, const GLfloat *normal_matrix,
+                                  const GLfloat *light_eye, int start, int end)
 {
     const float mat[3] = { 0.85f, 0.32f, 0.20f };
     const float amb = 0.22f, dif = 0.78f, spc = 1.0f;
     int i;
-    if (teapot.vertices == NULL || teapot.colors == NULL) return;
-    for (i = 0; i < teapot.nvertices; ++i) {
+    for (i = start; i < end; ++i) {
         const GLfloat *v = teapot.vertices + (size_t)i * 6;
         GLfloat ep[3], ne[3], V[3], Ld[3], L[3], H[3], neg[3];
         float diff, ndoth, ndotv, spec;
@@ -639,6 +641,122 @@ static void compute_colors(const GLfloat *model_view, const GLfloat *normal_matr
     }
 }
 
+#if defined(__x86_64__)
+#define V4(x) _mm_set1_ps(x)
+
+static inline void vnorm3(__m128 x, __m128 y, __m128 z,
+                          __m128 *ox, __m128 *oy, __m128 *oz)
+{
+    __m128 d2 = _mm_add_ps(_mm_add_ps(_mm_mul_ps(x, x), _mm_mul_ps(y, y)),
+                           _mm_mul_ps(z, z));
+    __m128 len = _mm_sqrt_ps(d2);
+    __m128 small = _mm_cmplt_ps(len, V4(1e-8f));
+    *ox = _mm_andnot_ps(small, _mm_div_ps(x, len));
+    *oy = _mm_andnot_ps(small, _mm_div_ps(y, len));
+    *oz = _mm_andnot_ps(small, _mm_div_ps(z, len));
+}
+#endif
+
+static void compute_colors(const GLfloat *model_view, const GLfloat *normal_matrix,
+                           const GLfloat *light_eye)
+{
+    int i = 0;
+    if (teapot.vertices == NULL || teapot.colors == NULL) return;
+
+#if defined(__x86_64__)
+    const __m128 mv0 = V4(model_view[0]), mv1 = V4(model_view[1]), mv2 = V4(model_view[2]);
+    const __m128 mv4 = V4(model_view[4]), mv5 = V4(model_view[5]), mv6 = V4(model_view[6]);
+    const __m128 mv8 = V4(model_view[8]), mv9 = V4(model_view[9]), mv10 = V4(model_view[10]);
+    const __m128 mv12 = V4(model_view[12]), mv13 = V4(model_view[13]), mv14 = V4(model_view[14]);
+    const __m128 nm0 = V4(normal_matrix[0]), nm1 = V4(normal_matrix[1]), nm2 = V4(normal_matrix[2]);
+    const __m128 nm4 = V4(normal_matrix[4]), nm5 = V4(normal_matrix[5]), nm6 = V4(normal_matrix[6]);
+    const __m128 nm8 = V4(normal_matrix[8]), nm9 = V4(normal_matrix[9]), nm10 = V4(normal_matrix[10]);
+    const __m128 le0 = V4(light_eye[0]), le1 = V4(light_eye[1]), le2 = V4(light_eye[2]);
+    const __m128 zero = _mm_setzero_ps(), one = V4(1.0f);
+    const __m128 sign = V4(-0.0f);
+    const __m128 shade_v = V4(0.22f), dif_v = V4(0.78f), spc_v = V4(1.0f);
+    const __m128 matr = V4(0.85f), matg = V4(0.32f), matb = V4(0.20f);
+
+    for (; i + 4 <= teapot.nvertices; i += 4) {
+        const GLfloat *v0 = teapot.vertices + (size_t)(i + 0) * 6;
+        const GLfloat *v1 = teapot.vertices + (size_t)(i + 1) * 6;
+        const GLfloat *v2 = teapot.vertices + (size_t)(i + 2) * 6;
+        const GLfloat *v3 = teapot.vertices + (size_t)(i + 3) * 6;
+        __m128 px = _mm_set_ps(v3[0], v2[0], v1[0], v0[0]);
+        __m128 py = _mm_set_ps(v3[1], v2[1], v1[1], v0[1]);
+        __m128 pz = _mm_set_ps(v3[2], v2[2], v1[2], v0[2]);
+        __m128 nx = _mm_set_ps(v3[3], v2[3], v1[3], v0[3]);
+        __m128 ny = _mm_set_ps(v3[4], v2[4], v1[4], v0[4]);
+        __m128 nz = _mm_set_ps(v3[5], v2[5], v1[5], v0[5]);
+        __m128 epx, epy, epz, nex, ney, nez, vx, vy, vz, lx, ly, lz;
+        __m128 hx, hy, hz, diff, ndoth, ndotv, spec, shade, specv;
+        __m128 r, g, b;
+
+        epx = _mm_add_ps(_mm_add_ps(_mm_add_ps(_mm_mul_ps(mv0, px), _mm_mul_ps(mv4, py)),
+                                    _mm_mul_ps(mv8, pz)), mv12);
+        epy = _mm_add_ps(_mm_add_ps(_mm_add_ps(_mm_mul_ps(mv1, px), _mm_mul_ps(mv5, py)),
+                                    _mm_mul_ps(mv9, pz)), mv13);
+        epz = _mm_add_ps(_mm_add_ps(_mm_add_ps(_mm_mul_ps(mv2, px), _mm_mul_ps(mv6, py)),
+                                    _mm_mul_ps(mv10, pz)), mv14);
+
+        nex = _mm_add_ps(_mm_add_ps(_mm_mul_ps(nm0, nx), _mm_mul_ps(nm4, ny)), _mm_mul_ps(nm8, nz));
+        ney = _mm_add_ps(_mm_add_ps(_mm_mul_ps(nm1, nx), _mm_mul_ps(nm5, ny)), _mm_mul_ps(nm9, nz));
+        nez = _mm_add_ps(_mm_add_ps(_mm_mul_ps(nm2, nx), _mm_mul_ps(nm6, ny)), _mm_mul_ps(nm10, nz));
+        vnorm3(nex, ney, nez, &nex, &ney, &nez);
+
+        vnorm3(_mm_xor_ps(epx, sign), _mm_xor_ps(epy, sign), _mm_xor_ps(epz, sign),
+               &vx, &vy, &vz);
+
+        ndotv = _mm_add_ps(_mm_add_ps(_mm_mul_ps(nex, vx), _mm_mul_ps(ney, vy)),
+                           _mm_mul_ps(nez, vz));
+        {
+            __m128 flip = _mm_and_ps(_mm_cmplt_ps(ndotv, zero), sign);
+            nex = _mm_xor_ps(nex, flip);
+            ney = _mm_xor_ps(ney, flip);
+            nez = _mm_xor_ps(nez, flip);
+        }
+
+        lx = _mm_sub_ps(le0, epx);
+        ly = _mm_sub_ps(le1, epy);
+        lz = _mm_sub_ps(le2, epz);
+        vnorm3(lx, ly, lz, &lx, &ly, &lz);
+
+        diff = _mm_add_ps(_mm_add_ps(_mm_mul_ps(nex, lx), _mm_mul_ps(ney, ly)),
+                          _mm_mul_ps(nez, lz));
+        diff = _mm_max_ps(diff, zero);
+
+        hx = _mm_add_ps(lx, vx); hy = _mm_add_ps(ly, vy); hz = _mm_add_ps(lz, vz);
+        vnorm3(hx, hy, hz, &hx, &hy, &hz);
+        ndoth = _mm_add_ps(_mm_add_ps(_mm_mul_ps(nex, hx), _mm_mul_ps(ney, hy)),
+                           _mm_mul_ps(nez, hz));
+        ndoth = _mm_max_ps(ndoth, zero);
+        {
+            __m128 x2 = _mm_mul_ps(ndoth, ndoth);
+            __m128 x4 = _mm_mul_ps(x2, x2);
+            __m128 x8 = _mm_mul_ps(x4, x4);
+            __m128 x16 = _mm_mul_ps(x8, x8);
+            __m128 x32 = _mm_mul_ps(x16, x16);
+            spec = _mm_mul_ps(x32, x16);
+        }
+        shade = _mm_add_ps(shade_v, _mm_mul_ps(dif_v, diff));
+        specv = _mm_mul_ps(spc_v, spec);
+        r = _mm_min_ps(_mm_max_ps(_mm_add_ps(_mm_mul_ps(matr, shade), specv), zero), one);
+        g = _mm_min_ps(_mm_max_ps(_mm_add_ps(_mm_mul_ps(matg, shade), specv), zero), one);
+        b = _mm_min_ps(_mm_max_ps(_mm_add_ps(_mm_mul_ps(matb, shade), specv), zero), one);
+        {
+            __m128 a = one;
+            _MM_TRANSPOSE4_PS(r, g, b, a);
+            _mm_storeu_ps(teapot.colors + (size_t)(i + 0) * 4, r);
+            _mm_storeu_ps(teapot.colors + (size_t)(i + 1) * 4, g);
+            _mm_storeu_ps(teapot.colors + (size_t)(i + 2) * 4, b);
+            _mm_storeu_ps(teapot.colors + (size_t)(i + 3) * 4, a);
+        }
+    }
+#endif
+    if (i < teapot.nvertices)
+        compute_colors_scalar(model_view, normal_matrix, light_eye, i, teapot.nvertices);
+}
+
 static GLuint compile_shader(GLenum type, const char *src)
 {
     GLuint sh = glCreateShader(type);
@@ -664,11 +782,6 @@ static GLuint compile_shader(GLenum type, const char *src)
  * target, with no GPU dependency. */
 #endif /* PGL_G3D */
 
-/* TEMP timing diagnostic: accumulate per-stage microsecond sums over 1s and
- * write the per-frame averages to a device file (stdout is lost on exec). */
-static uint64_t g_sum_draw = 0, g_sum_swap = 0, g_sum_compute = 0, g_sum_frame = 0;
-static uint32_t g_tic_draw = 0, g_tic_swap = 0, g_tic_compute = 0, g_tic_frame = 0;
-static inline uint32_t tic_now(void) { uint32_t lo; kernel_tic32(NULL, NULL, &lo); return lo; }
 
 static void draw_teapot(void)
 {
@@ -743,9 +856,7 @@ static void draw_teapot(void)
     /* Light every vertex on the CPU (Blinn-Phong, formerly the vertex shader)
      * and refresh the dynamic colour VBO; the trivial passthrough VS then runs
      * on libGLESv2's native gouraud fast-path instead of the GLSL interpreter. */
-    g_tic_compute = tic_now();
     compute_colors(model_view, normal_matrix, le);
-    g_sum_compute += (uint32_t)(tic_now() - g_tic_compute);
 
     glUniformMatrix4fv(loc_mvp, 1, GL_FALSE, mvp);
 
@@ -878,19 +989,6 @@ static void update_fps(void)
     if (last_tic == 0 || (low - last_tic) >= 1000000) {
         last_tic = low;
         fps = count;
-        /* TEMP timing diagnostic: per-frame stage averages over the last 1s. */
-        if (count > 0) {
-            FILE* tf = fopen("/home/root/tpot_timing.txt", "w");
-            if (tf) {
-                fprintf(tf, "draw=%.2fms swap=%.2fms compute=%.2fms frame=%.2fms n=%d\n",
-                        (double)g_sum_draw / count / 1000.0,
-                        (double)g_sum_swap / count / 1000.0,
-                        (double)g_sum_compute / count / 1000.0,
-                        (double)g_sum_frame / count / 1000.0, count);
-                fclose(tf);
-            }
-        }
-        g_sum_draw = g_sum_swap = g_sum_compute = g_sum_frame = 0;
         count = 0;
         if (g_fpslog) {
             FILE* fp = fopen(g_fpslog, "w");
@@ -1083,10 +1181,7 @@ static void render_frame(void)
     camera_angle += 20.0f * dt;
     if (camera_angle >= 360.0f) camera_angle -= 360.0f;
 
-    g_tic_frame = tic_now();
-    g_tic_draw = tic_now();
     draw_teapot();
-    g_sum_draw += (uint32_t)(tic_now() - g_tic_draw);
 
     /* Query the GPU/CPU route while the teapot program is still bound: the
      * engine reports the currently-bound program and ImGui binds its own next.
@@ -1098,10 +1193,7 @@ static void render_frame(void)
         ImGui_ImplGLES2_RenderDrawData(ImGui::GetDrawData());
     }
 
-    g_tic_swap = tic_now();
     eglSwapBuffers(egl_dpy, egl_surf);
-    g_sum_swap += (uint32_t)(tic_now() - g_tic_swap);
-    g_sum_frame += (uint32_t)(tic_now() - g_tic_frame);
     update_fps();
 }
 
