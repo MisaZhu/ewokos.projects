@@ -440,6 +440,19 @@ static void egl_on_repaint(xwin_t *xwin, graph_t *g)
     if (bw <= 0 || bh <= 0 || gles_engine_bitdepth() != 32)
         return;
 
+    /* Direct-present path: the engine back buffer already holds the newest
+       complete frame, and the server consumes ws_g2 asynchronously.  While the
+       server still owns ws_g2 there is no point copying the frame into the
+       legacy ws_g workspace every swap; mark ws_g stale so xwin_repaint does
+       not publish an old frame through the flip fallback, and let the next
+       swap that finds ws_g2 free publish the newest back buffer directly. */
+    if (egl_direct_allowed() && s->render_w == g->w && s->render_h == g->h &&
+            xwin->xinfo != NULL && xwin->xinfo->fps_async &&
+            xwin->xinfo->update_requested != 0) {
+        xwin->direct_frame_valid = true;
+        return;
+    }
+
     /* engine back buffer is packed u32 0xAARRGGBB, identical to graph_t.
      * No lock here: this callback runs inside xwin_repaint, which already holds
      * xwin->painting_lock across the on_repaint call.  Re-locking it would

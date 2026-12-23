@@ -187,6 +187,7 @@ struct teapot_mesh {
     int patch_count[NPATCH];    /* vertex count of each patch */
     GLuint pos_vbo;             /* GPU: vec4 position (x,y,z,1), static            */
     GLuint color_vbo;           /* GPU: vec4 colour, re-uploaded each frame         */
+    GLuint mesh_vbo;            /* GPU lit path: interleaved pos3+normal3, static   */
 };
 static struct teapot_mesh teapot;
 
@@ -198,6 +199,9 @@ static GLfloat projection_matrix[16];
 static GLuint program = 0;
 static GLint loc_mvp = -1;
 static GLint attr_pos = 0, attr_color = 1;
+static int gpu_lit = 0;
+static GLint loc_modelview = -1, loc_normalmat = -1;
+static GLint loc_material = -1, loc_light = -1, loc_shade = -1;
 
 /* GLSL ES 1.00 shaders.  The per-vertex two-sided Blinn-Phong lighting is
  * computed on the CPU (compute_colors) and uploaded as a vec4 colour attribute,
@@ -222,6 +226,40 @@ static const char *teapot_fs =
     "varying vec4 vColor;\n"
     "void main() {\n"
     "    gl_FragColor = vColor;\n"
+    "}\n";
+
+/* GPU-lit variant: same fixed lit-kernel contract as the portablegl GPU
+ * geometry route (uMVP/uModelView/uNormalMat/uMaterial/uLightEye/uShade and
+ * aPosition/aNormal), reproducing the CPU Blinn-Phong formula in the VS. */
+static const char *teapot_lit_vs =
+    "attribute vec3 aPosition;\n"
+    "attribute vec3 aNormal;\n"
+    "uniform mat4 uMVP;\n"
+    "uniform mat4 uModelView;\n"
+    "uniform mat4 uNormalMat;\n"
+    "uniform vec3 uMaterial;\n"
+    "uniform vec4 uLightEye;\n"
+    "uniform vec4 uShade;\n"
+    "varying vec4 vColor;\n"
+    "void main() {\n"
+    "    vec3 P = (uModelView * vec4(aPosition, 1.0)).xyz;\n"
+    "    vec3 N = normalize((uNormalMat * vec4(aNormal, 0.0)).xyz);\n"
+    "    vec3 V = normalize(-P);\n"
+    "    if (dot(N, V) < 0.0) N = -N;\n"
+    "    vec3 L = normalize(uLightEye.xyz - P);\n"
+    "    float diff = max(dot(N, L), 0.0);\n"
+    "    vec3 H = normalize(L + V);\n"
+    "    float spec = max(dot(N, H), 0.0);\n"
+    "    float s2 = spec * spec;\n"
+    "    float s4 = s2 * s2;\n"
+    "    float s8 = s4 * s4;\n"
+    "    float s16 = s8 * s8;\n"
+    "    float s32 = s16 * s16;\n"
+    "    spec = s16 * s32;\n"
+    "    float shade = uShade.x + uShade.y * diff;\n"
+    "    vec3 col = clamp(uMaterial * shade + vec3(uShade.z * spec), 0.0, 1.0);\n"
+    "    vColor = vec4(col, 1.0);\n"
+    "    gl_Position = uMVP * vec4(aPosition, 1.0);\n"
     "}\n";
 
 /* ------------------------------------------------------------------ *
@@ -517,6 +555,11 @@ static void build_teapot(void)
 
     if (teapot.pos_vbo == 0 || teapot.color_vbo == 0)
         slog("build_teapot: glGenBuffers failed\n");
+    glGenBuffers(1, &teapot.mesh_vbo);
+    glBindBuffer(GL_ARRAY_BUFFER, teapot.mesh_vbo);
+    glBufferData(GL_ARRAY_BUFFER,
+                 (GLsizeiptr)teapot.nvertices * 6 * sizeof(GLfloat),
+                 teapot.vertices, GL_STATIC_DRAW);
 }
 
 /* Transform a point (w=1) by a column-major mat4, mirroring mult_m4_v4. */
@@ -671,6 +714,28 @@ static void draw_teapot(void)
     GLfloat le[3];
     xform_point(view, 6.0f, 8.0f, 10.0f, le);
 
+    if (gpu_lit) {
+        if (teapot.mesh_vbo == 0 || teapot.vertices == NULL)
+            return;
+        glUniformMatrix4fv(loc_mvp, 1, GL_FALSE, mvp);
+        glUniformMatrix4fv(loc_modelview, 1, GL_FALSE, model_view);
+        glUniformMatrix4fv(loc_normalmat, 1, GL_FALSE, normal_matrix);
+        glUniform3f(loc_material, 0.85f, 0.32f, 0.20f);
+        glUniform4f(loc_light, le[0], le[1], le[2], 1.0f);
+        glUniform4f(loc_shade, 0.22f, 0.78f, 1.0f, 0.0f);
+        glBindBuffer(GL_ARRAY_BUFFER, teapot.mesh_vbo);
+        glVertexAttribPointer(attr_pos, 3, GL_FLOAT, GL_FALSE,
+                              6 * sizeof(GLfloat), (const void*)0);
+        glVertexAttribPointer(attr_color, 3, GL_FLOAT, GL_FALSE,
+                              6 * sizeof(GLfloat),
+                              (const void*)(3 * sizeof(GLfloat)));
+        glEnableVertexAttribArray(attr_pos);
+        glEnableVertexAttribArray(attr_color);
+        glDrawArrays(GL_TRIANGLES, 0, teapot.nvertices);
+        glDisableVertexAttribArray(attr_color);
+        glDisableVertexAttribArray(attr_pos);
+        return;
+    }
     if (teapot.pos_vbo == 0 || teapot.color_vbo == 0 ||
         teapot.vertices == NULL || teapot.colors == NULL)
         return;
@@ -717,31 +782,63 @@ static void init_teapot(void)
     glEnable(GL_DEPTH_TEST);
     /* Culling left disabled: the tessellated patches are lit two-sided. */
 
-    vs = compile_shader(GL_VERTEX_SHADER, teapot_vs);
+    vs = compile_shader(GL_VERTEX_SHADER, teapot_lit_vs);
     fs = compile_shader(GL_FRAGMENT_SHADER, teapot_fs);
     program = glCreateProgram();
     glAttachShader(program, vs);
     glAttachShader(program, fs);
     glLinkProgram(program);
     glGetProgramiv(program, GL_LINK_STATUS, &ok);
-    if (!ok) {
-        char log[512];
-        glGetProgramInfoLog(program, sizeof(log), NULL, log);
-        slog("teapot: program link failed: %s\n", log);
-        return;
-    }
     glDeleteShader(vs);
     glDeleteShader(fs);
-    glUseProgram(program);
-
-    loc_mvp = glGetUniformLocation(program, "uMVP");
-    /* libGLESv2 ignores glBindAttribLocation, so query the linked locations
-     * rather than assuming 0/1 (they come out in declaration order here). */
-    attr_pos   = glGetAttribLocation(program, "aPosition");
-    attr_color = glGetAttribLocation(program, "aColor");
-    if (attr_pos < 0 || attr_color < 0) {
-        slog("teapot: attribute location query failed\n");
-        return;
+    if (ok) {
+        glUseProgram(program);
+        gpu_lit = glGpuActiveEWOK() ? 1 : 0;
+    }
+    if (!ok || !gpu_lit) {
+        if (program) glDeleteProgram(program);
+        program = 0;
+        vs = compile_shader(GL_VERTEX_SHADER, teapot_vs);
+        fs = compile_shader(GL_FRAGMENT_SHADER, teapot_fs);
+        program = glCreateProgram();
+        glAttachShader(program, vs);
+        glAttachShader(program, fs);
+        glLinkProgram(program);
+        glGetProgramiv(program, GL_LINK_STATUS, &ok);
+        if (!ok) {
+            char log[512];
+            glGetProgramInfoLog(program, sizeof(log), NULL, log);
+            slog("teapot: program link failed: %s\n", log);
+            return;
+        }
+        glDeleteShader(vs);
+        glDeleteShader(fs);
+        glUseProgram(program);
+        gpu_lit = 0;
+    }
+    if (gpu_lit) {
+        loc_mvp = glGetUniformLocation(program, "uMVP");
+        loc_modelview = glGetUniformLocation(program, "uModelView");
+        loc_normalmat = glGetUniformLocation(program, "uNormalMat");
+        loc_material = glGetUniformLocation(program, "uMaterial");
+        loc_light = glGetUniformLocation(program, "uLightEye");
+        loc_shade = glGetUniformLocation(program, "uShade");
+        attr_pos   = glGetAttribLocation(program, "aPosition");
+        attr_color = glGetAttribLocation(program, "aNormal");
+        if (attr_pos < 0 || attr_color < 0 || loc_mvp < 0 || loc_modelview < 0 ||
+                loc_normalmat < 0 || loc_material < 0 || loc_light < 0 ||
+                loc_shade < 0) {
+            slog("teapot: lit attribute/uniform query failed\n");
+            return;
+        }
+    } else {
+        loc_mvp = glGetUniformLocation(program, "uMVP");
+        attr_pos   = glGetAttribLocation(program, "aPosition");
+        attr_color = glGetAttribLocation(program, "aColor");
+        if (attr_pos < 0 || attr_color < 0) {
+            slog("teapot: attribute location query failed\n");
+            return;
+        }
     }
 
     perspective(projection_matrix, 45.0f, (GLfloat)win_width / (GLfloat)win_height, 0.5f, 100.0f);
@@ -1070,7 +1167,6 @@ static void loop(void* p)
     render_frame();
     /* Let whatever shares this core run, without parking: usleep(1000) is
      * tick-quantized to ~2 ms, which was up to half of every frame. */
-    sched_yield();
 }
 
 static int init_egl(xwin_t* xwin)
