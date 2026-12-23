@@ -19,8 +19,8 @@ static void check(int cond, const char *what)
 
 int main(void)
 {
-    uint8_t cubin[101], q8b[57];   /* odd sizes exercise 8-byte alignment */
-    struct kudacc_image images[2];
+    uint8_t cubin[101], q8b[57], kvk[73]; /* odd sizes exercise 8-byte alignment */
+    struct kudacc_image images[3];
     uint8_t *packed, *wrapped;
     size_t pn = 0, wn = 0;
     const uint8_t *sel;
@@ -30,24 +30,30 @@ int main(void)
     printf("kudacc pack test\n");
     for (i = 0; i < sizeof cubin; i++) cubin[i] = (uint8_t)(i * 7 + 1);
     for (i = 0; i < sizeof q8b; i++)   q8b[i] = (uint8_t)(i * 13 + 2);
+    for (i = 0; i < sizeof kvk; i++)   kvk[i] = (uint8_t)(i * 17 + 3);
 
     images[0].arch = 87;  images[0].kind = KFATBIN_KIND_CUBIN;
     images[0].data = cubin; images[0].size = sizeof cubin;
     images[1].arch = 690; images[1].kind = KFATBIN_KIND_Q8B;
     images[1].data = q8b; images[1].size = sizeof q8b;
+    images[2].arch = KFATBIN_ARCH_VK; images[2].kind = KFATBIN_KIND_VK;
+    images[2].data = kvk; images[2].size = sizeof kvk;
 
-    packed = kudacc_kfatbin_pack(images, 2, &pn);
+    packed = kudacc_kfatbin_pack(images, 3, &pn);
     check(packed != NULL, "kfatbin pack");
     if (!packed) return 1;
     check(kfatbin_probe(packed, pn) == 1, "kfatbin probe");
     check(kfatbin_image_size(packed) == pn, "kfatbin image_size");
-    check(kfatbin_entry_count(packed) == 2, "kfatbin entry_count");
+    check(kfatbin_entry_count(packed) == 3, "kfatbin entry_count");
     check(kfatbin_select(packed, pn, 87, &sel, &sel_n) == KFATBIN_OK &&
           sel_n == sizeof cubin && !memcmp(sel, cubin, sel_n),
           "kfatbin select sm_87 payload");
     check(kfatbin_select(packed, pn, 690, &sel, &sel_n) == KFATBIN_OK &&
           sel_n == sizeof q8b && !memcmp(sel, q8b, sel_n),
           "kfatbin select q8b payload");
+    check(kfatbin_select(packed, pn, KFATBIN_ARCH_VK, &sel, &sel_n) == KFATBIN_OK &&
+          sel_n == sizeof kvk && !memcmp(sel, kvk, sel_n),
+          "kfatbin select vk payload");
     check(kfatbin_select(packed, pn, 80, &sel, &sel_n) == KFATBIN_ERR_NO_BINARY,
           "kfatbin missing arch");
     check(kfatbin_select(packed, pn - 1, 87, &sel, &sel_n) == KFATBIN_ERR_IMAGE,

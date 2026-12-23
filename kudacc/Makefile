@@ -87,9 +87,9 @@ V3DINC  = -I$(V3DCOMP)/port -I$(V3DCOMP) \
 V3DFLAGS = $(V3DINC) -include $(V3DKUDA)/tools/host_config.h \
  -O2 -DNDEBUG -D_GNU_SOURCE -w -MMD -MP
 
-.PHONY: all rv test test-coverage test-kcaps check-ops check-rv check-passes clean
+.PHONY: all rv vk test test-coverage test-kcaps check-ops check-rv check-vk check-passes clean
 
-all: bin/kudacc bin/kudacc-nv bin/kudacc-qc bin/kudacc-rv bin/kudacc-v3d bin/kudacc-amdgpu
+all: bin/kudacc bin/kudacc-nv bin/kudacc-qc bin/kudacc-rv bin/kudacc-v3d bin/kudacc-amdgpu bin/kudacc-vk
 
 bin/kudacc-amdgpu: backends/amdgpu/kudacc_amdgpu.py
 	@mkdir -p bin
@@ -98,12 +98,18 @@ bin/kudacc-amdgpu: backends/amdgpu/kudacc_amdgpu.py
 
 rv: bin/kudacc bin/kudacc-rv
 
+vk: bin/kudacc bin/kudacc-vk
+
 bin/kudacc: src/driver.c $(KFE_SRC) $(GEN_SRC) $(PACK_SRC) src/kcaps.c $(CONTRACT_SRC) $(RVCONTRACT_SRC) \
             src/kfe/kfe.h src/codegen/glsl.h src/codegen/rv_c.h \
             src/codegen/rv_target.h src/codegen/rv_analysis.h src/codegen/rv_c_internal.h \
             src/kmeta.h src/kmeta_contract.h src/rvmeta_contract.h src/kfatbin_pack.h src/kcaps.h $(KUDA_SRC)/rvk_image.h
 	mkdir -p bin
 	$(CC) $(CFLAGS) $(CPPFLAGS) -o $@ src/driver.c $(KFE_SRC) $(GEN_SRC) $(PACK_SRC) src/kcaps.c $(CONTRACT_SRC) $(RVCONTRACT_SRC)
+
+bin/kudacc-vk: backends/vk/main.c src/kmeta.h src/kmeta_contract.h $(CONTRACT_SRC) src/vk_kuda_image.h
+	mkdir -p bin
+	$(CC) $(CFLAGS) $(CPPFLAGS) -o $@ backends/vk/main.c $(CONTRACT_SRC)
 
 bin/kudacc-rv: backends/rv/main.c src/codegen/rv_c.h src/rvmeta_contract.h \
                $(RVCONTRACT_SRC) $(KUDA_SRC)/rvk_image.h
@@ -230,6 +236,18 @@ bin/verify_v3d: tests/verify_v3d.c src/kmeta.h $(V3DKUDA)/include/v3d_kuda_image
 	 -I$(ROOT)/system/gui/libs/g2dclient/include \
 	 -I$(ROOT)/system/basic/libc/libewoksys/ewoksys/include \
 	 -o $@ tests/verify_v3d.c
+
+bin/verify_vk: tests/verify_vk.c src/kmeta.h src/vk_kuda_image.h $(KUDA_SRC)/kfatbin.c $(KUDA_SRC)/kfatbin.h
+	mkdir -p bin
+	$(CC) $(CFLAGS) $(CPPFLAGS) -o $@ tests/verify_vk.c $(KUDA_SRC)/kfatbin.c
+
+VK_OPS_ALL = ../kuda/scripts/ops_all.cu
+check-vk: vk bin/verify_vk bin/verify_kmeta
+	mkdir -p bin/vk-check
+	cd bin/vk-check && $(CURDIR)/bin/kudacc --target vulkan -keep -o ops_vk.kfatbin $(CURDIR)/$(VK_OPS_ALL)
+	./bin/verify_kmeta bin/vk-check/ops_all.vk.kmeta
+	./bin/verify_vk bin/vk-check/ops_all.kvk bin/vk-check/ops_all.vk.kmeta
+	./bin/verify_vk bin/vk-check/ops_vk.kfatbin bin/vk-check/ops_all.vk.kmeta
 
 RV_CC    ?= riscv64-unknown-linux-gnu-gcc
 RV_MARCH ?= rv64gcv_zfh_zvfh_zba_zbb_zbs_zicbop_zicond

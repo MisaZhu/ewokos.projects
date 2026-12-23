@@ -20,9 +20,11 @@ in `hardwares/qcom/8gen3/system/libs/kuda/tools/generate.c` with a real frontend
     ── codegen    GLSL ES 3.10 compute per kernel + kmeta sidecar   (GPU path)
     ── kudacc-nv  pglcompiler FE + nvcompiler   → sm_87 SASS → cubin
     ── kudacc-qc  pglcompiler FE + adrenocompiler → ir3/a6xx → Adreno image
+    ── kudacc-v3d pglcompiler FE + v3dcompiler  → QPU → v3d image
+    ── kudacc-vk  GLSL 450 rewrite + glslc      → Vulkan 1.1 SPIR-V → kvk image
     ── codegen    freestanding RV64/RVV C99 per kernel + rvmeta sidecar (RV path)
     ── kudacc-rv  RISC-V cross cc + ld.lld → zero-relocation PIC → .rvk image
-    ── kfatbin pack {sm_87 entry, adreno entry, rvk entry}
+    ── kfatbin pack {sm_87 entry, adreno entry, v3d entry, rvk entry, vk entry}
 libkuda: kfatbin probe/select by backend arch → existing module_load_image paths
 ```
 
@@ -49,11 +51,12 @@ fall back to plain RVV on older BSPs).
 Host clang/gcc only (no OrbStack/VM). Not part of the EwokOS target image.
 
 ```sh
-make            # bin/kudacc + bin/kudacc-nv + bin/kudacc-qc + bin/kudacc-v3d + bin/kudacc-rv
+make            # bin/kudacc + bin/kudacc-{nv,qc,v3d,rv,amdgpu,vk}
 make test       # host suites: test_kfe / test_scope / test_codegen / test_pack / test_contract / test_rv_contract
 make check-ops  # compile scripts/ops_all.cu for all four targets + validate artifacts
 make check-passes  # RV optimization pass-hit / soundness CI assertions
 make check-rv   # RV end-to-end: ops + 57 custom CUDA kernels under QEMU (VLEN 1024 & 256)
+make check-vk   # Vulkan 1.1 SPIR-V end-to-end: compile ops_all.cu with glslc + validate KVK1/kfatbin
 ```
 
 `make check-ops` runs the whole device-compilation pipeline on the real ops TU
@@ -72,6 +75,9 @@ make check-rv   # RV end-to-end: ops + 57 custom CUDA kernels under QEMU (VLEN 1
   of the qcom8gen3 module loader (`kuda/src/image.c q8b_module_parse`).
 - `bin/verify_v3d` mirrors the raspi5 loader's structural validation and
   cross-checks the V3D subset policy against the sidecar.
+- `bin/verify_vk` validates a `KVK1` image (or `kfatbin` carrying a
+  `KFATBIN_KIND_VK` entry) against the sidecar, checking parameter/push-constant
+  layouts (<= 128 B Vulkan 1.1 minimum) and every embedded SPIR-V header magic.
 
 Numerical on-device parity is hardware-gated (no Adreno model in QEMU; the
 q8b board has no host ssh route, the GA10B path runs via `projects/llm` on

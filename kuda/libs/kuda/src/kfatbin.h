@@ -31,8 +31,10 @@
 #define KFATBIN_KIND_Q8B   2u /* q8b_kuda image, arch = Q8B_KUDA_ARCH */
 #define KFATBIN_KIND_RV64  3u /* RISC-V RV64+RVV PIC image (.rvk), arch = KUDA_ARCH_RV64 */
 #define KFATBIN_KIND_V3D   4u /* v3d_kuda image, arch = V3D_KUDA_ARCH */
+#define KFATBIN_KIND_VK    5u /* Vulkan SPIR-V kvk image, arch = KFATBIN_ARCH_VK */
 
 #define KUDA_ARCH_RV64     900u
+#define KFATBIN_ARCH_VK    1000u
 
 #define KFATBIN_OK            0
 #define KFATBIN_ERR_IMAGE     (-1) /* malformed container / truncated entry */
