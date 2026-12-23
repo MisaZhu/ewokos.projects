@@ -487,9 +487,10 @@ struct target_run {
     int         has_prmt;   /* backend lowers the prmt intrinsic */
     int         has_report; /* backend emits a --report capability list */
     char        pp_path[PATH_MAX];  /* this target's own preprocessed TU */
-    uint8_t    *pp_src;     /* KUDACC_QC is QC-only: the cooperative bodies
-                             * it gates use __shared__, which V3D declines,
-                             * so each GPU target preprocesses on its own */
+    uint8_t    *pp_src;     /* KUDACC_QC / KUDACC_VK are target-specific: the
+                             * cooperative/warp bodies they gate use __shared__
+                             * or warp shuffles that V3D declines, so each GPU
+                             * target preprocesses on its own */
     size_t      pp_src_n;
 };
 
@@ -686,7 +687,8 @@ static void enforce_coverage(const struct opts *o, struct target_run *tr,
 
 
 static void run_preprocess(const struct opts *o, const char *incdir,
-                           const char *out_path, int define_rv, int define_qc)
+                           const char *out_path, int define_rv, int define_qc,
+                           int define_vk)
 {
     const char *av[MAX_EXTRA + 26];
     static char incflag[PATH_MAX + 4];
@@ -717,6 +719,11 @@ static void run_preprocess(const struct opts *o, const char *incdir,
      * (e.g. V3D lacks warp shuffle / __shared__ and uses 212B Q6_K word-loads). */
     if (define_rv)
         av[n++] = "-DKUDACC_RV";
+    /* Distinguish the Vulkan 1.1 SPIR-V target from V3D-only scalar portable
+     * workarounds: Vulkan supports subgroup shuffles and workgroup __shared__,
+     * while keeping KUDACC_PORTABLE defined to gate out NVIDIA mma.sync paths. */
+    if (define_vk)
+        av[n++] = "-DKUDACC_VK";
     snprintf(incflag, sizeof incflag, "-I%s", incdir);
     av[n++] = incflag;
     for (j = 0; j < o->nextra; j++) av[n++] = o->extra[j];
@@ -930,19 +937,21 @@ int main(int argc, char **argv)
     /* phase 1: preprocess with the freestanding stub headers.  KUDA_SIM is
      * deliberately NOT defined: kudacc always compiles the GPU/device branch. */
     if (o.mode == MODE_E) {
-        run_preprocess(&o, incdir, o.output, o.want_rv && !want_gpu, o.want_qc);
+        run_preprocess(&o, incdir, o.output, o.want_rv && !want_gpu, o.want_qc,
+                       o.want_vk);
         return 0;
     }
 
     /* phase 2 + 3a: each GPU target preprocesses its own TU without
-     * KUDACC_RV.  KUDACC_QC is QC-only: the cooperative bodies it gates
-     * use __shared__, which the V3D CSD CL route declines, so sharing one
-     * QC-preprocessed TU would silently drop kernels (e.g. rmsnorm) that
-     * V3D otherwise compiles from the scalar portable bodies. */
+     * KUDACC_RV.  KUDACC_QC and KUDACC_VK are target-specific: the
+     * cooperative/warp bodies they gate use __shared__ or warp shuffles,
+     * which the V3D CSD CL route declines, so sharing one preprocessed TU
+     * would silently drop kernels (e.g. rmsnorm) that V3D otherwise compiles
+     * from the scalar portable bodies. */
     if (want_gpu) {
         for (t = 0; t < 5; t++) {
             if (tr[t].is_rv || !tr[t].want) continue;
-            run_preprocess(&o, incdir, tr[t].pp_path, 0, t == 1);
+            run_preprocess(&o, incdir, tr[t].pp_path, 0, t == 1, t == 4);
             tr[t].pp_src = read_file(tr[t].pp_path, &tr[t].pp_src_n);
         }
     }
@@ -952,7 +961,7 @@ int main(int argc, char **argv)
      * AST in place, so the RV pipeline must never consume the GPU tree. */
     if (o.want_rv) {
         const char *rv_pp_path = want_gpu ? rvpp : pp;
-        run_preprocess(&o, incdir, rv_pp_path, 1, 0);
+        run_preprocess(&o, incdir, rv_pp_path, 1, 0, 0);
         if (want_gpu) has_rvpp = 1;
         rv_src = read_file(rv_pp_path, &rv_src_n);
     }
