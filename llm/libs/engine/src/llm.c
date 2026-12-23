@@ -2235,7 +2235,8 @@ static CUfunction f_ssm_conv, f_gdn, f_rope_part, f_sigmoid_mul;
 /* two-token step kernels (two x columns / one row per workgroup); NULL with a
  * cubin that lacks them */
 static CUfunction f_q4k_gemv2, f_q6k_gemv2, f_q4k_gemv3x2, f_add_rms_rows,
-                  f_gqa_rows, f_q4k_gemvc3, f_q4k_gemvc3s1, f_q6k_gemvc3,
+                  f_gqa_rows, f_gqa_prefill_rows,
+                  f_q4k_gemvc3, f_q4k_gemvc3s1, f_q6k_gemvc3,
                   f_q4_0_gemv, f_q4_0_gemv2, f_q4_0_gemvc3, f_q4_0_gemv3,
                   f_q4_0_gemv3x2, f_q4_0_row,
                   f_q4_1_gemv, f_q4_1_gemv2, f_q4_1_gemvc3,
@@ -3755,7 +3756,11 @@ static void k_gqa_rows(CUdeviceptr q, CUdeviceptr Kc, CUdeviceptr Vc,
                        CUdeviceptr out, int T, int pos0)
 {
     int heads = cfg->n_head, kv = cfg->n_head_kv, hd = cfg->head_dim;
-    if (!f_gqa_rows || T > 1 || E.attn_softcap > 0 || pos0 + T > 2048) {
+    /* Multi-row causal attention is opt-in. Existing decode kernels may
+     * only handle one row. The prefill ABI uses plen = pos0 + 1 and
+     * grid.x / heads consecutive rows, each seeing one more KV entry. */
+    CUfunction rows = T > 1 ? f_gqa_prefill_rows : f_gqa_rows;
+    if (!rows || E.attn_softcap > 0 || pos0 + T > 2048) {
         size_t QD = (size_t)heads * hd;
         for (int t = 0; t < T; t++)
             k_gqa(q + t * QD * 4, Kc, Vc, out + t * QD * 4, pos0 + t + 1);
@@ -3767,7 +3772,7 @@ static void k_gqa_rows(CUdeviceptr q, CUdeviceptr Kc, CUdeviceptr Vc,
                     &ctx_max, &scale };
     prof_cat = P_GQA;
     /* one 64-lane workgroup per (row, head) */
-    launch1d(f_gqa_rows, T * heads * 64, 64, p);
+    launch1d(rows, T * heads * 64, 64, p);
 }
 
 /* s = a + b;  y = rmsnorm(s) * g   for T rows sharing the gain row.
@@ -8667,6 +8672,7 @@ static int kuda_setup(const char *cubin_path)
         { &f_q6k_gemvc3, "q6k_gemvc3" },
         { &f_add_rms_rows, "add_rmsnorm_rows" },
         { &f_gqa_rows, "attention_decode_gqa_rows" },
+        { &f_gqa_prefill_rows, "attention_prefill_gqa_rows" },
         { &f_q4_0_gemv, "q4_0_gemv" }, { &f_q4_0_gemv2, "q4_0_gemv2" },
         { &f_q4_0_gemvc3, "q4_0_gemvc3" }, { &f_q4_0_gemv3, "q4_0_gemv3" },
         { &f_q4_0_gemv3x2, "q4_0_gemv3x2" }, { &f_q4_0_row, "q4_0_row" },
