@@ -134,6 +134,11 @@ __global__ void q6k_row_dev16p(const uint8_t *W, const int *rowp, float *y, int 
     y[b * 256 + out] = d * (float)sc[is + 2 * slot] * (float)(v - 32);
 }
 
+/* Block-wide argmax + embedded-row dequant: __shared__/__syncthreads/
+ * __shfl_down_sync are deliberately undefined under KUDA_SIM (see
+ * kuda_sim_shim.h), so this kernel is device-only; the sim descriptor
+ * table does not reference it. */
+#ifndef KUDA_SIM
 __global__ void argmax_q6k_embed(const float *pv, const int *pi, int g,
                                  const uint8_t *W, float *y, int K, int *tok_out)
 {
@@ -190,6 +195,7 @@ __global__ void argmax_q6k_embed(const float *pv, const int *pi, int g,
     v |= ((qh[l] >> (2 * slot)) & 3) << 4;
     y[b * 256 + out] = d * (float)sc[is + 2 * slot] * (float)(v - 32);
 }
+#endif /* !KUDA_SIM */
 #else
 /* Workgroup-cooperative Q6_K row dequant (q6k_row.comp): one unit = 8
  * positions x 4 slots of one half block, 8 units per super-block; threads
