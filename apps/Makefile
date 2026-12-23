@@ -1,7 +1,8 @@
 DIRS = calculator \
 	SndPlayer \
 	calendar \
-	clock
+	clock \
+	sysmonitor
 
 all: $(DIRS)
 
