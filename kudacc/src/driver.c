@@ -527,7 +527,9 @@ static void enforce_coverage(const struct opts *o, struct target_run *tr,
     struct kcap_manifest man;
     int n, i, t;
     uint32_t j;
-    int nemit[2] = {0, 0}, ndecl[2] = {0, 0}, ndiv[2] = {0, 0};
+    int nemit[5] = {0, 0, 0, 0, 0};
+    int ndecl[5] = {0, 0, 0, 0, 0};
+    int ndiv[5]  = {0, 0, 0, 0, 0};
 
     /* Each GPU target preprocesses its own TU (KUDACC_QC gates the
      * cooperative bodies), so the kernel universe is the UNION of the
@@ -585,21 +587,21 @@ static void enforce_coverage(const struct opts *o, struct target_run *tr,
         if (o->expect && !e)
             die("%s: kernel '%s' is not registered in %s",
                 o->input, name, o->expect);
-        for (t = 0; t < 2; t++) {
+        for (t = 0; t < 5; t++) {
             struct target_run *r = &tr[t];
             const struct kudacc_decline *cd = NULL;
             const kfe_dropped *fd = NULL;
             const struct kcap_entry *got;
             int want, feat, in_sc;
-            if (!r->want) continue;
+            if (!r->want || !r->has_report) continue;
             if (!present[t][i]) {
                 /* macro-gated out of this target's own preprocessed TU */
                 if (!o->expect)
                     die("%s: kernel '%s' requested for %s but lost before the "
                         "backend (macro-gated out of the %s TU)",
                         o->input, name, r->name, r->name);
-                if (!e || (t == 0 ? e->nv_state : e->qc_state) != KCAP_DECLINE ||
-                    (t == 0 ? e->nv_feature : e->qc_feature) != KCAP_PREPROCESS)
+                if (!e || (t == 1 ? e->qc_state : e->nv_state) != KCAP_DECLINE ||
+                    (t == 1 ? e->qc_feature : e->nv_feature) != KCAP_PREPROCESS)
                     die("%s: kernel '%s' is macro-gated out of the %s TU; "
                         "ledger must register decline:preprocess",
                         o->input, name, r->name);
@@ -607,8 +609,8 @@ static void enforce_coverage(const struct opts *o, struct target_run *tr,
                 continue;
             }
             in_sc = sidecar_has(r->sc, r->sc_n, name);
-            want = e ? (t == 0 ? e->nv_state : e->qc_state) : KCAP_EMIT;
-            feat = e ? (t == 0 ? e->nv_feature : e->qc_feature) : -1;
+            want = e ? (t == 1 ? e->qc_state : e->nv_state) : KCAP_EMIT;
+            feat = e ? (t == 1 ? e->qc_feature : e->nv_feature) : -1;
             if (want == KCAP_DECLINE && feat == KCAP_PREPROCESS)
                 die("%s: '%s' present for %s but registered decline:preprocess",
                     o->expect, name, r->name);
@@ -667,9 +669,9 @@ static void enforce_coverage(const struct opts *o, struct target_run *tr,
         }
     }
 
-    for (t = 0; t < 2; t++) {
+    for (t = 0; t < 5; t++) {
         struct target_run *r = &tr[t];
-        if (!r->want) continue;
+        if (!r->want || !r->has_report) continue;
         for (j = 0; j < r->rep.n; j++) {
             for (i = 0; i < n; i++)
                 if (!strcmp(r->rep.e[j].name, names[i])) break;
@@ -872,6 +874,11 @@ int main(int argc, char **argv)
             if (run_cmd((char *const *)av, &o) != 0)
                 die("kudacc-qc --caps failed");
         }
+        if (o.want_vk) {
+            av[0] = vkpath;
+            if (run_cmd((char *const *)av, &o) != 0)
+                die("kudacc-vk --caps failed");
+        }
         return 0;
     }
 
@@ -908,6 +915,7 @@ int main(int argc, char **argv)
     tr[3].profile = KMETA_GLSL_ES320;
     tr[4].want = o.want_vk; tr[4].name = "vulkan";    tr[4].exe = vkpath;
     tr[4].profile = KMETA_GLSL_ES320;
+    tr[4].has_report = 1;
     for (t = 0; t < 5; t++) {
         const char *tag = t == 0 ? "nv" : t == 1 ? "qc" : t == 2 ? "v3d" : t == 3 ? "rv" : "vk";
         const char *ext = t == 0 ? "cubin" : t == 1 ? "q8b" : t == 2 ? "v3d" : t == 3 ? "rvk" : "kvk";
