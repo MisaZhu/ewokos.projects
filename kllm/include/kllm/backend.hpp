@@ -209,6 +209,31 @@ class Backend {
     (void)type; (void)w; (void)x; (void)y; (void)rows; (void)cols; (void)n_tokens;
     return false;
   }
+  virtual bool prefill_silu_mul_pack(const float* g, const float* u,
+                                     void* out_key, uint64_t n, uint64_t cols,
+                                     uint32_t n_tokens, uint64_t out_rows,
+                                     GGMLType down_type) {
+    (void)g; (void)u; (void)out_key; (void)n; (void)cols; (void)n_tokens;
+    (void)out_rows; (void)down_type;
+    return false;
+  }
+  virtual bool prefill_add_rms_norm_pack_wh(float* dst, const float* add,
+                                            const float* gamma, float* y,
+                                            uint64_t rows, uint64_t n,
+                                            float eps, const void* pack_key) {
+    (void)dst; (void)add; (void)gamma; (void)y; (void)rows; (void)n;
+    (void)eps; (void)pack_key;
+    return false;
+  }
+  virtual bool prefill_qkv_gemm(const void* wq, const void* wk, GGMLType tv,
+                                const void* wv, const void* x, void* yq,
+                                void* yk, void* yv, uint64_t q_rows,
+                                uint64_t kv_rows, uint64_t cols,
+                                uint32_t n_tokens) {
+    (void)wq; (void)wk; (void)tv; (void)wv; (void)x; (void)yq; (void)yk;
+    (void)yv; (void)q_rows; (void)kv_rows; (void)cols; (void)n_tokens;
+    return false;
+  }
   virtual bool prefill_rope_kv(float* q, const float* kt, const float* vt,
                                void* kcache, void* vcache, const float* ropecs,
                                uint32_t n_tokens, uint32_t pos0, uint32_t heads,
@@ -255,6 +280,24 @@ class Backend {
     add_inplace(dst, add, n);
     rms_norm_grouped(dst, gamma, y, 1, static_cast<uint32_t>(n), eps, 1);
   }
+  // Same for `rows` contiguous rows sharing gamma: dst[r] += add[r],
+  // y[r] = rmsnorm(dst[r]) * gamma.
+  virtual void add_rms_norm_rows(float* dst, const float* add,
+                                 const float* gamma, float* y,
+                                 uint64_t rows, uint64_t n, float eps) {
+    for (uint64_t r = 0; r < rows; ++r)
+      add_rms_norm(dst + r * n, add + r * n, gamma, y + r * n, n, eps);
+  }
+  // Batched FFN gate/up projection with SwiGLU epilogue:
+  // h[t,row] = silu(Wg[row] . x[t]) * (Wu[row] . x[t]).  Returns false to fall
+  // back to two prefill_gemm() calls plus silu_mul().
+  virtual bool prefill_gate_up_silu(GGMLType type, const void* wg, const void* wu,
+                                    const void* x, void* h, uint64_t rows,
+                                    uint64_t cols, uint32_t n_tokens) {
+    (void)type; (void)wg; (void)wu; (void)x; (void)h; (void)rows; (void)cols;
+    (void)n_tokens;
+    return false;
+  }
   // Optional fused multi-matrix GEMV: y[i] = W[i] * x for up to 3 matrices of
   // the same quant type sharing x.  Returns false when not handled; the caller
   // then issues individual matvec_device() calls.
@@ -266,6 +309,13 @@ class Backend {
     (void)type; (void)w0; (void)y0; (void)n0; (void)w1; (void)y1; (void)n1;
     (void)w2; (void)y2; (void)n2; (void)x; (void)cols;
     return false;
+  }
+  virtual bool matvec_fused3_ro(GGMLType type,
+                                const void* w0, void* y0, uint64_t n0,
+                                const void* w1, void* y1, uint64_t n1,
+                                const void* w2, void* y2, uint64_t n2,
+                                const void* x, uint64_t cols) {
+    return matvec_fused3(type, w0, y0, n0, w1, y1, n1, w2, y2, n2, x, cols);
   }
   // Packed quantized Q/K/V GEMV in one launch when the backend has a
   // mixed-type kernel (e.g. Q4_K Q/K + Q6_K V). Returns false to fall back.
@@ -447,6 +497,9 @@ class Backend {
   }
   // GPU virtual address for a device buffer pointer (0 when unavailable).
   virtual uint64_t device_address(const void* p) const { (void)p; return 0; }
+  // Called once after the dense engine has preloaded all weights.
+  virtual void post_preload() {}
+
   // Optional persistent full-layer decode: the device table holds per-layer
   // GPU addresses; returns false to fall back to the per-op decode path.
   virtual bool llama_persist_supported() const { return false; }

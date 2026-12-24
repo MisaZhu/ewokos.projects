@@ -209,6 +209,7 @@ class KudaBackend : public Backend {
       LOOKUP("rope_qk", rope_qk);
       LOOKUP("q6k_rowr", q6k_rowr);
       LOOKUP("add_rmsnorm", add_rms_norm);
+      LOOKUP("add_rmsnorm_rows", add_rmsnorm_rows);
       LOOKUP("kllm_add_inplace", add);
       LOOKUP("kllm_silu_mul", silu);
       LOOKUP("kllm_rmsnorm", rmsnorm);
@@ -342,6 +343,7 @@ class KudaBackend : public Backend {
       LOOKUP_OPT("q4k_gate_2phase", q4k_gate_2phase);
       LOOKUP_OPT("q4k_qkv_norm_rope", q4k_qkv_norm_rope);
       LOOKUP("add_rmsnorm", add_rms_norm);
+      LOOKUP("add_rmsnorm_rows", add_rmsnorm_rows);
       LOOKUP_OPT("q5k_gemv", q5k_gemv_fast);
       LOOKUP_OPT("q5k_gemv", q5k_gemv);
       LOOKUP_OPT("q8_0_gemv", q8_0_gemv);
@@ -352,13 +354,35 @@ class KudaBackend : public Backend {
       LOOKUP_OPT("q4k_gemm_bt2", q4k_gemm_bt2);
       LOOKUP_OPT("q4k_gemm_bt", q4k_gemm_bt);
       LOOKUP_OPT("q4k_gemm_bt16", q4k_gemm_bt16);
+      LOOKUP_OPT("q4k_gemm_bt20", q4k_gemm_bt20);
+      LOOKUP_OPT("q4k_gemm_bt20f", q4k_gemm_bt20f);
+      LOOKUP_OPT("q4k_gate_up4_bt20f", q4k_gate_up4_bt20f);
+      LOOKUP_OPT("q4k_gate_up_bt20", q4k_gate_up_bt20);
+      LOOKUP_OPT("q4k_gemm_r4t13", q4k_gemm_r4t13);
+      LOOKUP_OPT("q4k_gemm_r4t15", q4k_gemm_r4t15);
+      LOOKUP_OPT("q4k_gemm_r4t17", q4k_gemm_r4t17);
+      LOOKUP_OPT("q4k_gate_up4t13", q4k_gate_up4t13);
+      LOOKUP_OPT("q4k_gate_up4t15", q4k_gate_up4t15);
+      LOOKUP_OPT("q4k_gate_up4t17", q4k_gate_up4t17);
       LOOKUP_OPT("q6k_gemm_bt2", q6k_gemm_bt2);
       LOOKUP_OPT("q6k_gemm_bt", q6k_gemm_bt);
       LOOKUP_OPT("q6k_gemm_bt16", q6k_gemm_bt16);
+      LOOKUP_OPT("q6k_gemm_bt20", q6k_gemm_bt20);
+      LOOKUP_OPT("q6k_gemm_bt20f", q6k_gemm_bt20f);
+      LOOKUP_OPT("q6k_gemm_bt39f", q6k_gemm_bt39f);
       LOOKUP_OPT("prefill_rope_q", prefill_rope_q);
       LOOKUP_OPT("prefill_rope_kv", prefill_rope_kv);
       LOOKUP_OPT("attention_prefill_gqa_h64", attention_prefill_gqa_h64);
       LOOKUP_OPT("prefill_copy_f32", prefill_copy_f32);
+      LOOKUP_OPT("prefill_pack_q4k_x", prefill_pack_q4k_x);
+      LOOKUP_OPT("prefill_pack_q6k_x", prefill_pack_q6k_x);
+      LOOKUP_OPT("prefill_pack_wmma_x", prefill_pack_wmma_x);
+      LOOKUP_OPT("q4k_gemm_wmma", q4k_gemm_wmma);
+      LOOKUP_OPT("rmsadd_pack_wh", rmsadd_pack_wh);
+      LOOKUP_OPT("silu_mul_pack", silu_mul_pack);
+      LOOKUP_OPT("q4k_gemm_wmma_k4", q4k_gemm_wmma_k4);
+      LOOKUP_OPT("q4k_qkv_wmma", q4k_qkv_wmma);
+      LOOKUP_OPT("q4k_qkv_wmma_k4", q4k_qkv_wmma_k4);
       LOOKUP_OPT("q6k_row_batch16", q6k_row_batch16);
       LOOKUP_OPT("q4k_gemv16", q4k_gemv16);
       LOOKUP_OPT("q6k_gemv16", q6k_gemv16);
@@ -930,6 +954,93 @@ class KudaBackend : public Backend {
     void* params[] = {&ad, &bd, &sd, &gd, &yd, &ni, &eps_f};
     check(kuLaunchKernel(add_rms_norm_, 1, 1, 1, 256, 1, 1, 0, nullptr, params, nullptr),
           "kuLaunchKernel add_rmsnorm");
+  }
+  bool prefill_silu_mul_pack(const float* g, const float* u, void* out_key,
+                             uint64_t n, uint64_t cols, uint32_t n_tokens,
+                             uint64_t out_rows, GGMLType down_type) override {
+    if (!amd_ || !silu_mul_pack_ || !g || !u || !out_key || n_tokens == 0 ||
+        cols == 0 || (cols % 256u) != 0 || n != static_cast<uint64_t>(n_tokens) * cols)
+      return false;
+    if (down_type == GGMLType::Q4_K) {
+      if (!prefill_pack_wmma_x_ || !(q4k_gemm_wmma_ || q4k_gemm_wmma_k4_) ||
+          n_tokens > 48u || out_rows < 1024u)
+        return false;
+      void* wh = prefill_w_scratch(static_cast<size_t>(48u) * cols * 2u);
+      if (!wh) return false;
+      CUdeviceptr gd = dp(g), ud = dp(u), wd = dp(wh);
+      int T = static_cast<int>(n_tokens), tp = 48;
+      int K = static_cast<int>(cols), mode = 0;
+      void* p[] = {&gd, &ud, &wd, &T, &tp, &K, &mode};
+      check(kuLaunchKernel(silu_mul_pack_, 48u,
+                           static_cast<unsigned>(cols / 256u), 1, 256, 1, 1,
+                           0, nullptr, p, nullptr),
+            "kuLaunchKernel silu_mul_pack wh");
+      pack_w_ = wd;
+      pack_wh_src_ = out_key;
+      pack_wh_T_ = n_tokens;
+      pack_wh_K_ = static_cast<uint32_t>(cols);
+      return true;
+    }
+    if (down_type == GGMLType::Q6_K) {
+      if (!prefill_pack_q6k_x_) return false;
+      uint32_t tpad = ((n_tokens + 19u) / 20u) * 20u;
+      void* xh = prefill_pack_scratch(static_cast<size_t>(tpad) * cols * 2u);
+      if (!xh) return false;
+      CUdeviceptr gd = dp(g), ud = dp(u), xd = dp(xh);
+      int T = static_cast<int>(n_tokens), tp = static_cast<int>(tpad);
+      int K = static_cast<int>(cols), mode = 1;
+      void* p[] = {&gd, &ud, &xd, &T, &tp, &K, &mode};
+      check(kuLaunchKernel(silu_mul_pack_, tpad,
+                           static_cast<unsigned>(cols / 256u), 1, 256, 1, 1,
+                           0, nullptr, p, nullptr),
+            "kuLaunchKernel silu_mul_pack q6k");
+      pack_src_ = out_key;
+      pack_T_ = n_tokens;
+      pack_K_ = cols;
+      pack_kind_ = 2;
+      pack_wh_src_ = nullptr;
+      return true;
+    }
+    return false;
+  }
+
+  bool prefill_add_rms_norm_pack_wh(float* dst, const float* add,
+                                    const float* gamma, float* y,
+                                    uint64_t rows, uint64_t n, float eps,
+                                    const void* pack_key) override {
+    if (!amd_ || !rmsadd_pack_wh_ || !prefill_pack_wmma_x_ || rows == 0 ||
+        rows > 48u || n == 0 || (n % 2048u) != 0)
+      return false;
+    void* wh = prefill_w_scratch(static_cast<size_t>(48u) * n * 2u);
+    if (!wh) return false;
+    CUdeviceptr ad = dp(dst), bd = dp(add), gd = dp(gamma);
+    CUdeviceptr sd = dp(dst), yd = dp(y), wd = dp(wh);
+    int ni = static_cast<int>(n), Ti = static_cast<int>(rows);
+    float eps_f = eps;
+    void* params[] = {&ad, &bd, &gd, &sd, &yd, &wd, &ni, &eps_f, &Ti};
+    check(kuLaunchKernel(rmsadd_pack_wh_, 48u, 1, 1, 256, 1, 1, 0, nullptr,
+                         params, nullptr),
+          "kuLaunchKernel rmsadd_pack_wh");
+    pack_w_ = wd;
+    pack_wh_src_ = pack_key;
+    pack_wh_T_ = static_cast<uint32_t>(rows);
+    pack_wh_K_ = static_cast<uint32_t>(n);
+    return true;
+  }
+
+  void add_rms_norm_rows(float* dst, const float* add, const float* gamma,
+                         float* y, uint64_t rows, uint64_t n, float eps) override {
+    if (!amd_ || !add_rmsnorm_rows_ || rows == 0 || n == 0 || (n & 3u) != 0) {
+      Backend::add_rms_norm_rows(dst, add, gamma, y, rows, n, eps);
+      return;
+    }
+    CUdeviceptr ad = dp(dst), bd = dp(add), sd = dp(dst), gd = dp(gamma), yd = dp(y);
+    int ni = static_cast<int>(n);
+    float eps_f = eps;
+    void* params[] = {&ad, &bd, &sd, &gd, &yd, &ni, &eps_f};
+    check(kuLaunchKernel(add_rmsnorm_rows_, static_cast<unsigned>(rows), 1, 1,
+                         256, 1, 1, 0, nullptr, params, nullptr),
+          "kuLaunchKernel add_rmsnorm_rows");
   }
 
   bool matvec_fused3(GGMLType type,
@@ -2348,11 +2459,87 @@ class KudaBackend : public Backend {
     return true;
   }
 
+  void* prefill_pack_scratch(size_t bytes) {
+    if (bytes == 0) return nullptr;
+    if (!prefill_xh_ || prefill_xh_->size() < bytes) prefill_xh_ = alloc(bytes);
+    return prefill_xh_->data();
+  }
+  void* prefill_w_scratch(size_t bytes) {
+    if (bytes == 0) return nullptr;
+    if (!prefill_wh_ || prefill_wh_->size() < bytes) prefill_wh_ = alloc(bytes);
+    return prefill_wh_->data();
+  }
+  bool prefill_pack_x(const void* xkey, CUdeviceptr xd, uint32_t n_tokens,
+                      uint32_t cols, int kind, CUdeviceptr& out) {
+    const uint32_t tpad = ((n_tokens + 19u) / 20u) * 20u;
+    void* xh = prefill_pack_scratch(static_cast<size_t>(tpad) * cols * 2u);
+    if (!xh) return false;
+    out = dp(xh);
+    if (pack_src_ == xkey && pack_T_ == n_tokens && pack_K_ == cols &&
+        pack_kind_ == kind)
+      return true;
+    CUfunction fn = (kind == 1) ? prefill_pack_q4k_x_ : prefill_pack_q6k_x_;
+    if (!fn) return false;
+    CUdeviceptr xorig = xd;
+    int T = static_cast<int>(n_tokens), Tpad = static_cast<int>(tpad);
+    int K = static_cast<int>(cols);
+    void* pc[] = {&xorig, &out, &T, &Tpad, &K};
+    unsigned gx = (kind == 1) ? tpad : n_tokens;
+    check(kuLaunchKernel(fn, gx, static_cast<unsigned>(cols / 256u), 1,
+                         32, 1, 1, 0, nullptr, pc, nullptr),
+          "kuLaunchKernel prefill_pack_x");
+    pack_src_ = xkey;
+    pack_T_ = n_tokens;
+    pack_K_ = cols;
+    pack_kind_ = kind;
+    pack_wh_src_ = nullptr;
+    return true;
+  }
+
+  bool prefill_pack_wh(const void* xkey, CUdeviceptr xd, uint32_t n_tokens,
+                       uint32_t cols, CUdeviceptr& outw) {
+    if (!prefill_pack_wmma_x_ || n_tokens > 48u) return false;
+    void* wh = prefill_w_scratch(static_cast<size_t>(48u) * cols * 2u);
+    if (!wh) return false;
+    outw = dp(wh);
+    if (pack_wh_src_ == xkey && pack_wh_T_ == n_tokens && pack_wh_K_ == cols) {
+      pack_w_ = outw;
+      return true;
+    }
+    CUdeviceptr xorig = xd;
+    int T = static_cast<int>(n_tokens), K = static_cast<int>(cols);
+    void* pw[] = {&xorig, &outw, &T, &K};
+    check(kuLaunchKernel(prefill_pack_wmma_x_, 48u,
+                         static_cast<unsigned>(cols / 256u), 1, 32, 1, 1, 0,
+                         nullptr, pw, nullptr),
+          "kuLaunchKernel prefill_pack_wmma_x");
+    pack_w_ = outw;
+    pack_wh_src_ = xkey;
+    pack_wh_T_ = n_tokens;
+    pack_wh_K_ = cols;
+    return true;
+  }
+
+  CUfunction q4k_tail_fn(uint32_t tail, bool fused) const {
+    switch (tail) {
+      case 10: return fused ? q4k_gate_up4t10_ : q4k_gemm_r4t10_;
+      case 11: return fused ? q4k_gate_up4t11_ : q4k_gemm_r4t11_;
+      case 12: return fused ? q4k_gate_up4t12_ : q4k_gemm_r4t12_;
+      case 13: return fused ? q4k_gate_up4t13_ : q4k_gemm_r4t13_;
+      case 14: return fused ? q4k_gate_up4t14_ : q4k_gemm_r4t14_;
+      case 15: return fused ? q4k_gate_up4t15_ : q4k_gemm_r4t15_;
+      case 16: return fused ? q4k_gate_up4t16_ : q4k_gemm_r4t16_;
+      case 17: return fused ? q4k_gate_up4t17_ : q4k_gemm_r4t17_;
+      case 18: return fused ? q4k_gate_up4t18_ : q4k_gemm_r4t18_;
+      case 19: return fused ? q4k_gate_up4t19_ : q4k_gemm_r4t19_;
+      default: return nullptr;
+    }
+  }
+
   bool has_prefill_batch() const override {
-    return amd_ && q4k_gemm_bt2_ && q4k_gemm_bt_ && q4k_gemm_bt16_ &&
-           q6k_gemm_bt2_ && q6k_gemm_bt_ && q6k_gemm_bt16_ &&
-           prefill_rope_q_ && prefill_rope_kv_ &&
-           attention_prefill_gqa_h64_ && q6k_row_batch16_;
+    return amd_ && q4k_gemm_bt20f_ && q6k_gemm_bt20f_ && prefill_rope_q_ &&
+           prefill_rope_kv_ && attention_prefill_gqa_h64_ &&
+           q6k_row_batch16_ && prefill_pack_q4k_x_ && prefill_pack_q6k_x_;
   }
 
   bool prefill_gemm(GGMLType type, const void* w, const void* x, void* y,
@@ -2360,22 +2547,176 @@ class KudaBackend : public Backend {
     if (!amd_ || !w || !x || !y || rows == 0 || cols == 0 || n_tokens == 0 ||
         (cols % 256u) != 0)
       return false;
-    const uint32_t nt = n_tokens <= 2u ? 2u : n_tokens <= 4u ? 4u : 16u;
-    CUfunction f = nullptr;
-    if (type == GGMLType::Q4_K)
-      f = nt == 2u ? q4k_gemm_bt2_ : nt == 4u ? q4k_gemm_bt_ : q4k_gemm_bt16_;
-    else if (type == GGMLType::Q6_K)
-      f = nt == 2u ? q6k_gemm_bt2_ : nt == 4u ? q6k_gemm_bt_ : q6k_gemm_bt16_;
-    if (!f) return false;
     CUdeviceptr wd = dp(w), xd = dp(x), yd = dp(y);
     int rows_i = static_cast<int>(rows), cols_i = static_cast<int>(cols);
-    int nt_i = static_cast<int>(n_tokens);
-    void* params[] = {&wd, &xd, &yd, &rows_i, &cols_i, &nt_i};
-    unsigned gx = (n_tokens + nt - 1u) / nt;
-    unsigned rpb = (type == GGMLType::Q4_K) ? 8u : 4u;
-    unsigned gy = static_cast<unsigned>((rows + rpb - 1u) / rpb);
-    check(kuLaunchKernel(f, gx, gy, 1, 128, 1, 1, 0, nullptr, params, nullptr),
-          "kuLaunchKernel prefill_gemm");
+    int Tvalid = static_cast<int>(n_tokens);
+    const uint32_t tpad = ((n_tokens + 19u) / 20u) * 20u;
+    if (type == GGMLType::Q4_K) {
+      CUfunction ffull = q4k_gemm_bt20f_;
+      if (!ffull || (rows % 16u) != 0) return false;
+      if (q4k_gemm_wmma_ && n_tokens <= 48u && rows >= 1024u &&
+          (rows % 16u) == 0 && (cols % 256u) == 0) {
+        CUdeviceptr wf = 0;
+        if (!prefill_pack_wh(x, xd, n_tokens, static_cast<uint32_t>(cols), wf))
+          return false;
+        void* pw[] = {&wd, &wf, &yd, &rows_i, &cols_i, &Tvalid};
+        if (q4k_gemm_wmma_k4_ && rows <= 2048u) {
+          check(kuLaunchKernel(q4k_gemm_wmma_k4_,
+                               static_cast<unsigned>(rows / 16u), 1, 1, 128, 1,
+                               1, 0, nullptr, pw, nullptr),
+                "kuLaunchKernel q4k_gemm_wmma_k4");
+        } else {
+          check(kuLaunchKernel(q4k_gemm_wmma_,
+                               static_cast<unsigned>(rows / 16u), 1, 1, 32, 1,
+                               1, 0, nullptr, pw, nullptr),
+                "kuLaunchKernel q4k_gemm_wmma");
+        }
+        return true;
+      }
+      CUdeviceptr xpack = xd;
+      if (!prefill_pack_x(x, xd, n_tokens, static_cast<uint32_t>(cols), 1,
+                          xpack))
+        return false;
+      const uint32_t full = n_tokens / 20u;
+      const uint32_t tail = n_tokens - full * 20u;
+      const unsigned gyf = static_cast<unsigned>((rows + 15u) / 16u);
+      CUfunction ftail = q4k_tail_fn(tail, false);
+      if (ftail) {
+        if (full > 0u) {
+          CUdeviceptr xf = xpack, yf = yd;
+          void* pf[] = {&wd, &xf, &yf, &rows_i, &cols_i, &Tvalid};
+          check(kuLaunchKernel(ffull, full, gyf, 1, 128, 1, 1, 0, nullptr, pf,
+                               nullptr),
+                "kuLaunchKernel prefill_gemm full");
+        }
+        CUdeviceptr xt =
+            xpack + static_cast<uint64_t>(full * 20u) * 512u;
+        CUdeviceptr yt =
+            yd + static_cast<uint64_t>(full) * 20u * rows * 4u;
+        void* pt[] = {&wd, &xt, &yt, &rows_i, &cols_i, &Tvalid};
+        check(kuLaunchKernel(ftail, 1, gyf, 1, 128, 1, 1, 0, nullptr, pt,
+                             nullptr),
+              "kuLaunchKernel prefill_gemm tail exact");
+        return true;
+      }
+      CUdeviceptr xf = xpack, yf = yd;
+      void* pf[] = {&wd, &xf, &yf, &rows_i, &cols_i, &Tvalid};
+      check(kuLaunchKernel(ffull, tpad / 20u, gyf, 1, 128, 1, 1, 0, nullptr,
+                           pf, nullptr),
+            "kuLaunchKernel prefill_gemm padded");
+      return true;
+    }
+    if (type == GGMLType::Q6_K) {
+      CUfunction ffull = q6k_gemm_bt20f_;
+      if (!ffull || (rows % 8u) != 0) return false;
+      CUdeviceptr xpack = xd;
+      if (!prefill_pack_x(x, xd, n_tokens, static_cast<uint32_t>(cols), 2,
+                          xpack))
+        return false;
+      const unsigned gy8 = static_cast<unsigned>((rows + 7u) / 8u);
+      CUdeviceptr xf = xpack, yf = yd;
+      void* pf[] = {&wd, &xf, &yf, &rows_i, &cols_i, &Tvalid};
+      CUfunction fk = ffull;
+      unsigned gxk = tpad / 20u;
+      if (q6k_gemm_bt39f_ && n_tokens <= 39u) {
+        fk = q6k_gemm_bt39f_;
+        gxk = 1u;
+      }
+      check(kuLaunchKernel(fk, gxk, gy8, 1, 128, 1, 1, 0, nullptr, pf,
+                           nullptr),
+            "kuLaunchKernel prefill_gemm q6k padded");
+      return true;
+    }
+    return false;
+  }
+
+  bool prefill_qkv_gemm(const void* wq, const void* wk, GGMLType tv,
+                        const void* wv, const void* x, void* yq, void* yk,
+                        void* yv, uint64_t q_rows, uint64_t kv_rows,
+                        uint64_t cols, uint32_t n_tokens) override {
+    if (!amd_ || (!q4k_qkv_wmma_ && !q4k_qkv_wmma_k4_) || !wq || !wk || !wv ||
+        !x || !yq || !yk || !yv)
+      return false;
+    if (n_tokens == 0 || n_tokens > 48u || (cols % 256u) != 0 ||
+        (q_rows % 16u) != 0 || (kv_rows % 16u) != 0 || (cols % 256u) != 0)
+      return false;
+    if (tv != GGMLType::Q4_K && tv != GGMLType::Q6_K) return false;
+    CUdeviceptr xd = dp(x);
+    CUdeviceptr wh = 0;
+    if (!q4k_gemm_wmma_ ||
+        !prefill_pack_wh(x, xd, n_tokens, static_cast<uint32_t>(cols), wh))
+      return false;
+    CUdeviceptr wqd = dp(wq), wkd = dp(wk);
+    CUdeviceptr yqd = dp(yq), ykd = dp(yk);
+    CUdeviceptr wvd = 0, yvd = 0;
+    const bool v_q4 = (tv == GGMLType::Q4_K);
+    if (v_q4) {
+      wvd = dp(wv);
+      yvd = dp(yv);
+    }
+    int Nq = static_cast<int>(q_rows), Nk = static_cast<int>(kv_rows);
+    int K = static_cast<int>(cols), T = static_cast<int>(n_tokens);
+    int q_tiles = static_cast<int>(q_rows / 16u);
+    int kv_tiles = static_cast<int>(kv_rows / 16u);
+    int k_start = q_tiles;
+    int v_start = v_q4 ? (q_tiles + kv_tiles) : 0;
+    unsigned gx = static_cast<unsigned>(q_tiles + kv_tiles +
+                                        (v_q4 ? kv_tiles : 0));
+    void* pq[] = {&wqd, &wkd, &wvd, &wh, &yqd, &ykd, &yvd,
+                  &Nq, &Nk, &K, &T, &k_start, &v_start};
+    if (q4k_qkv_wmma_k4_) {
+      check(kuLaunchKernel(q4k_qkv_wmma_k4_, gx, 1, 1, 128, 1, 1, 0, nullptr,
+                           pq, nullptr),
+            "kuLaunchKernel q4k_qkv_wmma_k4");
+    } else {
+      check(kuLaunchKernel(q4k_qkv_wmma_, gx, 1, 1, 32, 1, 1, 0, nullptr, pq,
+                           nullptr),
+            "kuLaunchKernel q4k_qkv_wmma");
+    }
+    if (!v_q4)
+      return prefill_gemm(GGMLType::Q6_K, wv, x, yv, kv_rows, cols, n_tokens);
+    return true;
+  }
+
+  bool prefill_gate_up_silu(GGMLType type, const void* wg, const void* wu,
+                            const void* x, void* h, uint64_t rows,
+                            uint64_t cols, uint32_t n_tokens) override {
+    (void)wg; (void)wu; (void)x; (void)h;
+    (void)rows; (void)cols; (void)n_tokens;
+    if (!amd_ || type != GGMLType::Q4_K) return false;
+    return false;
+    CUdeviceptr wgd = dp(wg), wud = dp(wu), xd = dp(x), yd = dp(h);
+    int rows_i = static_cast<int>(rows), cols_i = static_cast<int>(cols);
+    int Tvalid = static_cast<int>(n_tokens);
+    const uint32_t full = n_tokens / 20u;
+    const uint32_t tail = n_tokens - full * 20u;
+    const uint32_t tpad = ((n_tokens + 19u) / 20u) * 20u;
+    const unsigned gy8 = static_cast<unsigned>((rows + 7u) / 8u);
+    CUdeviceptr xpack = xd;
+    if (!prefill_pack_x(x, xd, n_tokens, static_cast<uint32_t>(cols), 1, xpack))
+      return false;
+    CUfunction ftail = q4k_tail_fn(tail, true);
+    if (ftail) {
+      if (full > 0u) {
+        CUdeviceptr xf = xpack;
+        void* pf[] = {&wgd, &wud, &xf, &yd, &rows_i, &cols_i, &Tvalid};
+        check(kuLaunchKernel(q4k_gate_up4_bt20f_, full, gy8, 1, 128, 1, 1, 0,
+                             nullptr, pf, nullptr),
+              "kuLaunchKernel prefill_gate_up full");
+      }
+      CUdeviceptr xt = xpack + static_cast<uint64_t>(full * 20u) * 512u;
+      CUdeviceptr yt = yd + static_cast<uint64_t>(full) * 20u * rows * 4u;
+      void* pt[] = {&wgd, &wud, &xt, &yt, &rows_i, &cols_i, &Tvalid};
+      check(kuLaunchKernel(ftail, 1, gy8, 1, 128, 1, 1, 0, nullptr, pt,
+                           nullptr),
+            "kuLaunchKernel prefill_gate_up tail exact");
+      return true;
+    }
+    CUdeviceptr xf = xpack;
+    void* pf[] = {&wgd, &wud, &xf, &yd, &rows_i, &cols_i, &Tvalid};
+    check(kuLaunchKernel(q4k_gate_up4_bt20f_, tpad / 20u, gy8, 1, 128, 1, 1, 0,
+                         nullptr, pf, nullptr),
+          "kuLaunchKernel prefill_gate_up padded");
     return true;
   }
 
@@ -2426,6 +2767,8 @@ class KudaBackend : public Backend {
   }
 
   bool copy_device_f32(void* dst, const void* src, uint64_t n) override {
+    pack_src_ = nullptr;
+    pack_wh_src_ = nullptr;
     if (!amd_ || !dst || !src || n == 0 || !prefill_copy_f32_) return false;
     CUdeviceptr d = dp(dst), s = dp(src);
     int ni = static_cast<int>(n);
@@ -2438,6 +2781,8 @@ class KudaBackend : public Backend {
 
   bool embed_rows_q6k16(const void* w, const int* tok_dev, void* out,
                         uint32_t n, uint32_t k) override {
+    pack_src_ = nullptr;
+    pack_wh_src_ = nullptr;
     if (!amd_ || !w || !tok_dev || !out || n == 0 || k == 0 || !q6k_row_batch16_)
       return false;
     CUdeviceptr wd = dp(w), td = dp(tok_dev), yd = dp(out);
@@ -2782,6 +3127,13 @@ class KudaBackend : public Backend {
   std::unique_ptr<Buffer> iq_tables_;
   std::unique_ptr<Buffer> scalarbuf_;
   std::unique_ptr<Buffer> stage_;
+  std::unique_ptr<Buffer> prefill_xh_;
+  std::unique_ptr<Buffer> prefill_wh_;
+  const void* pack_src_ = nullptr;
+  const void* pack_wh_src_ = nullptr;
+  uint32_t pack_wh_T_ = 0, pack_wh_K_ = 0;
+  uint32_t pack_T_ = 0, pack_K_ = 0;
+  int pack_kind_ = 0;
   CUfunction gemv_q4k_ = nullptr, gemv_q6k_ = nullptr;
   CUfunction q4k_gemvr_ = nullptr, q6k_gemvr_ = nullptr;
   CUfunction q4k_gemv3r_ = nullptr, q6k_gemv3r_ = nullptr;
@@ -2797,10 +3149,45 @@ class KudaBackend : public Backend {
   CUfunction q6k_row_dev16p_ = nullptr;
   CUfunction q4k_gemm_bt_ = nullptr, q6k_gemm_bt_ = nullptr;
   CUfunction q4k_gemm_bt2_ = nullptr, q4k_gemm_bt16_ = nullptr;
+  CUfunction q4k_gemm_bt20_ = nullptr, q4k_gemm_bt20f_ = nullptr;
+  CUfunction q4k_gate_up_bt20_ = nullptr;
+  CUfunction q4k_gate_up4_bt20f_ = nullptr;
+  CUfunction q4k_gemm_r4t10_ = nullptr;
+  CUfunction q4k_gemm_r4t11_ = nullptr;
+  CUfunction q4k_gemm_r4t12_ = nullptr;
+  CUfunction q4k_gemm_r4t13_ = nullptr;
+  CUfunction q4k_gemm_r4t14_ = nullptr;
+  CUfunction q4k_gemm_r4t15_ = nullptr;
+  CUfunction q4k_gemm_r4t16_ = nullptr;
+  CUfunction q4k_gemm_r4t17_ = nullptr;
+  CUfunction q4k_gemm_r4t18_ = nullptr;
+  CUfunction q4k_gemm_r4t19_ = nullptr;
+  CUfunction q4k_gate_up4t10_ = nullptr;
+  CUfunction q4k_gate_up4t11_ = nullptr;
+  CUfunction q4k_gate_up4t12_ = nullptr;
+  CUfunction q4k_gate_up4t13_ = nullptr;
+  CUfunction q4k_gate_up4t14_ = nullptr;
+  CUfunction q4k_gate_up4t15_ = nullptr;
+  CUfunction q4k_gate_up4t16_ = nullptr;
+  CUfunction q4k_gate_up4t17_ = nullptr;
+  CUfunction q4k_gate_up4t18_ = nullptr;
+  CUfunction q4k_gate_up4t19_ = nullptr;
   CUfunction q6k_gemm_bt2_ = nullptr, q6k_gemm_bt16_ = nullptr;
+  CUfunction q6k_gemm_bt20_ = nullptr, q6k_gemm_bt20f_ = nullptr;
   CUfunction prefill_rope_q_ = nullptr, prefill_rope_kv_ = nullptr;
   CUfunction attention_prefill_gqa_h64_ = nullptr;
   CUfunction prefill_copy_f32_ = nullptr;
+  CUfunction q6k_gemm_bt39f_ = nullptr;
+  CUfunction prefill_pack_q4k_x_ = nullptr;
+  CUfunction prefill_pack_q6k_x_ = nullptr;
+  CUfunction prefill_pack_wmma_x_ = nullptr;
+  CUfunction q4k_gemm_wmma_ = nullptr;
+  CUfunction rmsadd_pack_wh_ = nullptr;
+  CUfunction silu_mul_pack_ = nullptr;
+  CUfunction q4k_gemm_wmma_k4_ = nullptr;
+  CUfunction q4k_qkv_wmma_ = nullptr;
+  CUfunction q4k_qkv_wmma_k4_ = nullptr;
+  CUdeviceptr pack_w_ = 0;
   CUfunction q6k_row_batch16_ = nullptr;
   CUfunction q4k_gemv16_ = nullptr, q6k_gemv16_ = nullptr;
   CUfunction q6k_gemv_v2_k2_ = nullptr;
@@ -2857,6 +3244,7 @@ class KudaBackend : public Backend {
   CUfunction deltanet_step_ = nullptr, ssm_conv_ = nullptr;
   CUfunction q4k_gemv_ = nullptr, q6k_gemv_ = nullptr;
   CUfunction q4k_gemv3p_ = nullptr, add_rms_norm_ = nullptr;
+  CUfunction add_rmsnorm_rows_ = nullptr;
   CUfunction q4k_gate_silu_ = nullptr;
   CUfunction q4k_gemv_res_ = nullptr, q6k_gemv_res_ = nullptr;
   CUfunction q4k_gemv_res_wide_ = nullptr;

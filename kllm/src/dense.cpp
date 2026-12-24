@@ -1409,8 +1409,8 @@ void DenseEngine::forward_token(Backend& be, uint32_t token, const int* dev_row,
           const void* wu = weight(be, *lw.up);
           swiglu = be.matvec_gate_silu(lw.gate->type, wg, wu, h, cfg_.n_ff, xn, n_embd);
           if (!swiglu)
-            fused = be.matvec_fused3(lw.gate->type, wg, gate, cfg_.n_ff,
-                                     wu, up, cfg_.n_ff, nullptr, nullptr, 0, xn, n_embd);
+            fused = be.matvec_fused3_ro(lw.gate->type, wg, gate, cfg_.n_ff,
+                                        wu, up, cfg_.n_ff, nullptr, nullptr, 0, xn, n_embd);
         }
         if (!swiglu) {
           if (!fused) {
@@ -1695,20 +1695,29 @@ bool DenseEngine::prefill_run(Backend& be, const uint32_t* tokens, uint32_t n_to
   const float* ff = dev_.ff ? static_cast<const float*>(dev_.ff->data()) : nullptr;
   const float* ropecs = dev_.ropecs ? static_cast<const float*>(dev_.ropecs->data()) : nullptr;
   const float scale = 1.0f / std::sqrt(static_cast<float>(HD));
+  if (cfg_.n_layer > 0) {
+    const float* g0 = static_cast<const float*>(weight(be, *layers_[0].attn_norm));
+    be.rms_norm_grouped(static_cast<const float*>(xb->data()), g0,
+                        static_cast<float*>(normb->data()), T, E, cfg_.eps, 1);
+  }
   for (uint32_t il = 0; il < cfg_.n_layer; ++il) {
     const LayerWeights& lw = layers_[il];
     float* kc = static_cast<float*>(dev_.kcache[il]->data());
     float* vc = static_cast<float*>(dev_.vcache[il]->data());
-    const float* attn_gamma = static_cast<const float*>(weight(be, *lw.attn_norm));
     const float* ffn_gamma = static_cast<const float*>(weight(be, *lw.ffn_norm));
-    be.rms_norm_grouped(static_cast<const float*>(xb->data()), attn_gamma,
-                        static_cast<float*>(normb->data()), T, E, cfg_.eps, 1);
-    if (!be.prefill_gemm(GGMLType::Q4_K, weight(be, *lw.q), normb->data(), qb->data(),
+    bool qkv_done = false;
+    if (lw.q->type == GGMLType::Q4_K && lw.k->type == GGMLType::Q4_K)
+      qkv_done = be.prefill_qkv_gemm(
+          weight(be, *lw.q), weight(be, *lw.k), lw.v->type, weight(be, *lw.v),
+          normb->data(), qb->data(), ktb->data(), vtb->data(), q_dim, kv_dim,
+          E, T);
+    if (!qkv_done &&
+        (!be.prefill_gemm(GGMLType::Q4_K, weight(be, *lw.q), normb->data(), qb->data(),
                          q_dim, E, T) ||
         !be.prefill_gemm(GGMLType::Q4_K, weight(be, *lw.k), normb->data(), ktb->data(),
                          kv_dim, E, T) ||
         !be.prefill_gemm(lw.v->type, weight(be, *lw.v), normb->data(), vtb->data(),
-                         kv_dim, E, T))
+                         kv_dim, E, T)))
       return false;
     if (!be.prefill_rope_kv(static_cast<float*>(qb->data()),
                             static_cast<const float*>(ktb->data()),
@@ -1722,23 +1731,51 @@ bool DenseEngine::prefill_run(Backend& be, const uint32_t* tokens, uint32_t n_to
     if (!be.prefill_gemm(GGMLType::Q4_K, weight(be, *lw.o), attnb->data(), projb->data(),
                          E, q_dim, T))
       return false;
-    be.add_inplace(static_cast<float*>(xb->data()), static_cast<const float*>(projb->data()),
-                   static_cast<uint64_t>(T) * E);
-    be.rms_norm_grouped(static_cast<const float*>(xb->data()), ffn_gamma,
-                        static_cast<float*>(normb->data()), T, E, cfg_.eps, 1);
-    if (!be.prefill_gemm(GGMLType::Q4_K, weight(be, *lw.gate), normb->data(),
-                         gateb->data(), FF, E, T) ||
-        !be.prefill_gemm(GGMLType::Q4_K, weight(be, *lw.up), normb->data(), upb->data(),
-                         FF, E, T))
-      return false;
-    be.silu_mul(static_cast<const float*>(gateb->data()),
-                static_cast<const float*>(upb->data()),
-                static_cast<float*>(hb->data()), static_cast<uint64_t>(T) * FF);
+    if (!be.prefill_add_rms_norm_pack_wh(
+            static_cast<float*>(xb->data()),
+            static_cast<const float*>(projb->data()), ffn_gamma,
+            static_cast<float*>(normb->data()), T, E, cfg_.eps,
+            normb->data()))
+      be.add_rms_norm_rows(static_cast<float*>(xb->data()),
+                           static_cast<const float*>(projb->data()), ffn_gamma,
+                           static_cast<float*>(normb->data()), T, E, cfg_.eps);
+    bool gu_done = false;
+    if (lw.gate->type == GGMLType::Q4_K && lw.up->type == GGMLType::Q4_K)
+      gu_done = be.prefill_gate_up_silu(
+          GGMLType::Q4_K, weight(be, *lw.gate), weight(be, *lw.up),
+          normb->data(), hb->data(), FF, E, T);
+    if (!gu_done) {
+      if (!be.prefill_gemm(GGMLType::Q4_K, weight(be, *lw.gate), normb->data(),
+                           gateb->data(), FF, E, T) ||
+          !be.prefill_gemm(GGMLType::Q4_K, weight(be, *lw.up), normb->data(),
+                           upb->data(), FF, E, T))
+        return false;
+      if (!be.prefill_silu_mul_pack(
+              static_cast<const float*>(gateb->data()),
+              static_cast<const float*>(upb->data()), hb->data(),
+              static_cast<uint64_t>(T) * FF, FF, T, E, lw.down->type))
+        be.silu_mul(static_cast<const float*>(gateb->data()),
+                    static_cast<const float*>(upb->data()),
+                    static_cast<float*>(hb->data()), static_cast<uint64_t>(T) * FF);
+    }
     if (!be.prefill_gemm(lw.down->type, weight(be, *lw.down), hb->data(), projb->data(),
                          E, FF, T))
       return false;
-    be.add_inplace(static_cast<float*>(xb->data()), static_cast<const float*>(projb->data()),
-                   static_cast<uint64_t>(T) * E);
+    if (il + 1u < cfg_.n_layer) {
+      const float* ga = static_cast<const float*>(weight(be, *layers_[il + 1u].attn_norm));
+      if (!be.prefill_add_rms_norm_pack_wh(
+              static_cast<float*>(xb->data()),
+              static_cast<const float*>(projb->data()), ga,
+              static_cast<float*>(normb->data()), T, E, cfg_.eps,
+              normb->data()))
+        be.add_rms_norm_rows(static_cast<float*>(xb->data()),
+                             static_cast<const float*>(projb->data()), ga,
+                             static_cast<float*>(normb->data()), T, E, cfg_.eps);
+    } else {
+      be.add_inplace(static_cast<float*>(xb->data()),
+                     static_cast<const float*>(projb->data()),
+                     static_cast<uint64_t>(T) * E);
+    }
   }
   const uint8_t* last = static_cast<const uint8_t*>(xb->data()) +
                         static_cast<size_t>(T - 1) * E * f4;
