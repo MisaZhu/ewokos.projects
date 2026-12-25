@@ -3053,11 +3053,48 @@ static void resolve_cubin(const char *arg, char *path, size_t cap)
         snprintf(path, cap, "%s/ops.cubin", arg);
 }
 
+/* LLM_ONLY=<comma-separated substrings> restricts --selftest to sections
+ * whose family token contains one of the listed substrings, e.g.
+ * LLM_ONLY=qwen35,qwen4exp runs just the qwen35/qwen4exp sections, and
+ * LLM_ONLY=qwen catches every qwen variant. Unset/empty runs everything.
+ * This is a diagnostic section selector only: it never alters a check,
+ * just which sections execute, so a single family can be exercised in a
+ * fresh process without the cumulative churn of the full suite. */
+static int selftest_selected(const char *token)
+{
+    const char *only = getenv("LLM_ONLY");
+    if (!only || !only[0])
+        return 1;
+    const char *p = only;
+    while (*p) {
+        const char *e = p;
+        while (*e && *e != ',')
+            e++;
+        const char *s = p;
+        while (s < e && *s == ' ')
+            s++;
+        const char *t = e;
+        while (t > s && t[-1] == ' ')
+            t--;
+        if (t > s) {
+            size_t n = (size_t)(t - s);
+            for (const char *h = token; *h; h++) {
+                if (!strncmp(h, s, n))
+                    return 1;
+            }
+        }
+        p = (*e == ',') ? e + 1 : e;
+    }
+    return 0;
+}
+
 static int selftest(const char *cubin_arg)
 {
     char cubin[512];
     resolve_cubin(cubin_arg, cubin, sizeof(cubin));
     for (int fi = 0; fi < N_FAM; fi++) {
+        if (!selftest_selected(fams[fi].arch))
+            continue;
         for (int q = 0; q < 2; q++) {
             char path[128];
             snprintf(path, sizeof(path), "llm_selftest_%s_%s.gguf",
@@ -3078,6 +3115,8 @@ static int selftest(const char *cubin_arg)
         }
     }
     for (int q = 0; q < 2; q++) {
+        if (!selftest_selected("gemma4"))
+            continue;
         const char *path = "llm_selftest_gemma4.gguf";
         lcg = 777;
         SYN_WRITE(path, syn4_write(path, q));
@@ -3091,6 +3130,8 @@ static int selftest(const char *cubin_arg)
         syn_remove(path);
     }
     for (int q = 0; q < 2; q++) {
+        if (!selftest_selected("qwen35"))
+            continue;
         const char *path = "llm_selftest_qwen35.gguf";
         lcg = 777;
         SYN_WRITE(path, syn35_write(path, q, T_SEQ, 1));
@@ -3106,8 +3147,21 @@ static int selftest(const char *cubin_arg)
         llm_free(e);
         syn_remove(path);
     }
+    /* Diagnostic isolation (LLM_ONLY=pk5): write the Q5_K packed fixture
+     * alone in a fresh process, with NO llm_load / GPU setup and no prior
+     * file at this path.  If the whole-system freeze reproduces here it is
+     * intrinsic to the file-write path, independent of GPU and of any
+     * preceding Q8_0 lifecycle. */
+    if (selftest_selected("pk5")) {
+        const char *path = "llm_selftest_qwen35_packed_embedding.gguf";
+        lcg = 777;
+        SYN_WRITE(path, syn35_write_with_embedding(path, 1, T_SEQ, 0, GGML_TYPE_Q5_K));
+        remove(path);
+    }
     const uint32_t packed_types[] = { GGML_TYPE_Q8_0, GGML_TYPE_Q5_K };
     for (size_t i = 0; i < sizeof(packed_types) / sizeof(packed_types[0]); i++) {
+        if (!selftest_selected("qwen35") && !selftest_selected("packed"))
+            continue;
         const char *path = "llm_selftest_qwen35_packed_embedding.gguf";
         uint32_t type = packed_types[i];
         lcg = 777;
@@ -3126,15 +3180,17 @@ static int selftest(const char *cubin_arg)
      * quantized iq*_gemv path + the dequant -> F32 GEMV correctness path
      * as A/B); the router / indexer / PLE / iq-GEMV unit checks need no
      * model */
-    run_q4e_route_checks();
-    run_q4e_idx_checks();
-    run_q4e_ple_checks();
-    run_q4e_iq_gemv_checks();
-    run_q4e_iq_group_checks();
+    if (selftest_selected("qwen4exp")) {
+        run_q4e_route_checks();
+        run_q4e_idx_checks();
+        run_q4e_ple_checks();
+        run_q4e_iq_gemv_checks();
+        run_q4e_iq_group_checks();
 #ifdef KUDA_SIM
-    run_q4e_dev_route_checks();
-    run_q4e_dev_idx_checks();
+        run_q4e_dev_route_checks();
+        run_q4e_dev_idx_checks();
 #endif
+    }
     static const struct { uint32_t t; const char *lbl; } evars[] = {
         { GGML_TYPE_F32,     "qwen4exp F32" },
         { GGML_TYPE_IQ2_XXS, "qwen4exp IQ2_XXS experts" },
@@ -3148,6 +3204,8 @@ static int selftest(const char *cubin_arg)
         { GGML_TYPE_IQ4_NL,  "qwen4exp IQ4_NL experts" },
     };
     for (unsigned v = 0; v < sizeof(evars) / sizeof(evars[0]); v++) {
+        if (!selftest_selected("qwen4exp"))
+            continue;
         const char *path = "llm_selftest_qwen4exp.gguf";
         char spath[256];
         syn4e_shard_path(path, spath, sizeof(spath));
@@ -3169,7 +3227,7 @@ static int selftest(const char *cubin_arg)
     /* qwen4exp long context: a small indexer top_k so the block selection
      * leaves its identity regime early (pos 19); F32 experts keep the sim
      * runtime of the 100-token replays sane */
-    {
+    if (selftest_selected("qwen4exp")) {
         const char *path = "llm_selftest_qwen4exp_long.gguf";
         char spath[256];
         syn4e_shard_path(path, spath, sizeof(spath));
@@ -3191,6 +3249,8 @@ static int selftest(const char *cubin_arg)
     T_H = 4 * T_KV;
     T_CTX = T_LONG;
     for (int q = 0; q < 2; q++) {
+        if (!selftest_selected("llama"))
+            continue;
         const char *path = "llm_selftest_long.gguf";
         lcg = 777;
         SYN_WRITE(path, syn_write(&fams[0], path, q));
@@ -3206,6 +3266,8 @@ static int selftest(const char *cubin_arg)
     }
     /* the recurrent state over a long sequence */
     for (int q = 0; q < 2; q++) {
+        if (!selftest_selected("qwen35"))
+            continue;
         const char *path = "llm_selftest_qwen35_long.gguf";
         lcg = 777;
         /* the quantized model also carries a trimmed draft head */
