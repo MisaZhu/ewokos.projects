@@ -20,7 +20,7 @@ ok()  { echo "  ok:   $1"; pass=$((pass+1)); }
 bad() { echo "  FAIL: $1"; fail=$((fail+1)); }
 
 echo "== kudacc-vk parallel compilation & determinism =="
-(cd "$work" && "$kudacc" --target vulkan -keep -o ops_default.kfatbin "$ops" >ops.log 2>&1)
+(cd "$work" && "$kudacc" --target vulkan -keep --expect "$here/../kuda/scripts/ops_all.vk.kernels" -o ops_default.kfatbin "$ops" >ops.log 2>&1)
 KUDACC_VK_JOBS=1 "$vk" "$work/ops_all.vk.kmeta" -o "$work/ops_j1.kvk"
 KUDACC_VK_JOBS=4 "$vk" "$work/ops_all.vk.kmeta" -o "$work/ops_j4.kvk"
 "$vk" "$work/ops_all.vk.kmeta" -o "$work/ops_jauto.kvk"
@@ -187,8 +187,8 @@ ck(all(v == (0, 0, 0) for v in noa.values()),
    "ops_all.cu with KUDACC_VK_NO_SUBGROUP_ARITH=1 emits 0 subgroup arith ops")
 for k in ('softmax', 'attention_decode', 'attention_decode_gqa_rows'):
     ck(ops[k] == (1, 0, 1), f"ops_all.cu {k}: FAdd=1, FMax=1 (got {ops[k]})")
-ck(ops['attention_decode_gqa2'] == (1, 0, 0),
-   f"ops_all.cu attention_decode_gqa2: ShuffleXor -> FAdd=1 (got {ops['attention_decode_gqa2']})")
+ck(ops['attention_decode_gqa2'] == (4, 0, 2),
+   f"ops_all.cu attention_decode_gqa2: ShuffleXor + cooperative gqa_body -> FAdd=4 FMax=2 (got {ops['attention_decode_gqa2']})")
 ck(ops['route_topk'] == (0, 0, 1),
    f"ops_all.cu route_topk: ShuffleDown max -> FMax=1 (got {ops['route_topk']})")
 for k in ('attention_decode_gqa3', 'argmax_f32_v2', 'argmax_q6k_embed'):
