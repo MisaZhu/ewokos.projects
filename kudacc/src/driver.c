@@ -690,7 +690,7 @@ static void enforce_coverage(const struct opts *o, struct target_run *tr,
 
 static void run_preprocess(const struct opts *o, const char *incdir,
                            const char *out_path, int define_rv, int define_qc,
-                           int define_vk)
+                           int define_vk, int define_v3d)
 {
     const char *av[MAX_EXTRA + 26];
     static char incflag[PATH_MAX + 4];
@@ -726,6 +726,12 @@ static void run_preprocess(const struct opts *o, const char *incdir,
      * while keeping KUDACC_PORTABLE defined to gate out NVIDIA mma.sync paths. */
     if (define_vk)
         av[n++] = "-DKUDACC_VK";
+    /* V3D (raspi5) shares the portable macro set with orin.nano but has no
+     * warp shuffle / __shared__ (the CSD CL subset declines them), so ops
+     * sources gate scalar one-thread-per-row bodies on KUDACC_V3D to keep
+     * the engine-contract kernel names emitted in the v3d image. */
+    if (define_v3d)
+        av[n++] = "-DKUDACC_V3D";
     snprintf(incflag, sizeof incflag, "-I%s", incdir);
     av[n++] = incflag;
     for (j = 0; j < o->nextra; j++) av[n++] = o->extra[j];
@@ -946,20 +952,21 @@ int main(int argc, char **argv)
      * deliberately NOT defined: kudacc always compiles the GPU/device branch. */
     if (o.mode == MODE_E) {
         run_preprocess(&o, incdir, o.output, o.want_rv && !want_gpu, o.want_qc,
-                       o.want_vk);
+                       o.want_vk, o.want_v3d);
         return 0;
     }
 
     /* phase 2 + 3a: each GPU target preprocesses its own TU without
-     * KUDACC_RV.  KUDACC_QC and KUDACC_VK are target-specific: the
-     * cooperative/warp bodies they gate use __shared__ or warp shuffles,
+     * KUDACC_RV.  KUDACC_QC, KUDACC_VK and KUDACC_V3D are target-specific:
+     * the cooperative/warp bodies they gate use __shared__ or warp shuffles,
      * which the V3D CSD CL route declines, so sharing one preprocessed TU
      * would silently drop kernels (e.g. rmsnorm) that V3D otherwise compiles
      * from the scalar portable bodies. */
     if (want_gpu) {
         for (t = 0; t < 5; t++) {
             if (tr[t].is_rv || !tr[t].want) continue;
-            run_preprocess(&o, incdir, tr[t].pp_path, 0, t == 1, t == 4);
+            run_preprocess(&o, incdir, tr[t].pp_path, 0, t == 1, t == 4,
+                           t == 2);
             tr[t].pp_src = read_file(tr[t].pp_path, &tr[t].pp_src_n);
         }
     }
@@ -969,7 +976,7 @@ int main(int argc, char **argv)
      * AST in place, so the RV pipeline must never consume the GPU tree. */
     if (o.want_rv) {
         const char *rv_pp_path = want_gpu ? rvpp : pp;
-        run_preprocess(&o, incdir, rv_pp_path, 1, 0, 0);
+        run_preprocess(&o, incdir, rv_pp_path, 1, 0, 0, 0);
         if (want_gpu) has_rvpp = 1;
         rv_src = read_file(rv_pp_path, &rv_src_n);
     }
