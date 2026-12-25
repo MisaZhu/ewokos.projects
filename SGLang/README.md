@@ -155,6 +155,19 @@ PyTorch); there is no `sglang-ext` target because there is no C module.
   (`flushed_pages=3`), `/v1/models`, `/v1/completions`,
   `/v1/chat/completions`, and both SSE modes (cumulative native
   `/generate`, delta chat chunks) — all as for the vLLM subset.
+- **Real board (8gen3, Adreno 690)**: verified — the pure-Python
+  package and test suite deployed onto a board already running the
+  torch/vLLM stack; `python3 /data/test/sglang/run_all.py` ran the same
+  39 cases in-process (`Ran 39 tests ... OK`, 2.98 s, cpu↔kuda
+  equivalence included). Server verified host→board over WLAN, 17/17
+  checks: health/model_info/server_info, greedy determinism, radix
+  reuse (`cached_tokens=4`), flush_cache reset, input_ids, cumulative
+  native SSE, OpenAI models/completions/chat (non-stream + delta SSE),
+  usage arithmetic, 400/404. The board's `_torch.so` links the portable
+  KUDA CPU-sim runtime (device name `EwokOS KUDA sim (CPU)`), so `kuda`
+  there is the same simulation backend as on QEMU; a BSP operator image
+  via `TORCH_KUDA_IMAGE` requires a BSP-linked KUDA runtime (the native
+  `llm`/kudacc Adreno path).
 
 ## Threading & process model
 
