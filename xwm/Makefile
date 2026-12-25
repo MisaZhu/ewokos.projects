@@ -1,5 +1,4 @@
-DIRS = opencde \
-	mac9 \
+DIRS = mac9 \
 	macosx
 
 all: $(DIRS)
