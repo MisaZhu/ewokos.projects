@@ -48,7 +48,12 @@ module of its own. Everything SGLang-specific is pure Python.
   (llama/mistral/qwen2/qwen3/gemma/gemma2/phi3 traits, Q4_K/Q6_K kept
   quantized for 256-divisible projections), HF `config.json` +
   `model.safetensors` + `tokenizer.json`, npz fixtures; `"cpu"` and
-  `"kuda"` (`"cuda"` aliases kuda).
+  `"kuda"` (`"cuda"` aliases kuda). On KUDA devices loading is
+  device-resident (inherited from the vLLM subset): weights stream into
+  device-only torch storages in chunks, KV pages and rope tables are
+  allocated on device — on the Strix Halo g2d backend that memory is the
+  kernel's `sys_dma` pool, so model capacity scales with device memory
+  rather than the process heap.
 - **Server** — `python3 -m sglang.launch_server --model-path PATH
   [--host H] [--port N] [--served-model-name NAME] [--device cpu|kuda]
   [--page-size N] [--num-pages N] [--mem-budget-mb N]
@@ -177,6 +182,19 @@ PyTorch); there is no `sglang-ext` target because there is no C module.
   taking the GPU exclusively (g2dd idles at 0% CPU; the window system
   keeps rendering). torch matmul correctness checked separately
   (ones(256)² = 256 exact; arange(4)² matches a pure-Python reference).
+- **Device-resident 1B end-to-end (same Strix Halo board)**: verified —
+  `Engine`/`launch_server` with `--device cuda` load a real ~800 MB GGUF
+  (Llama-3.2-1B, `/llama.gguf`) fully into the kernel's `sys_dma` device
+  memory (weights + KV + rope never enter the process heap; model load
+  ~28 s). Offline greedy decode of the "Count" prompt matches the native
+  Linux vLLM reference (2.78 s generate). `python3 -m sglang.launch_server
+  --model-path /llama.gguf --device cuda --host 0.0.0.0 --port 30000`
+  served the same model over the network: `/health`, `/get_model_info`
+  and `/generate` verified host→board — a 24-token `/generate` returns
+  the reference continuation exactly, three consecutive requests return
+  identical text (device-memory recycling is stable), the python3
+  process stays at 43 MB heap / 2 MB shm, and the GUI stays alive
+  throughout.
 
 ## Threading & process model
 

@@ -274,6 +274,8 @@ const char *torch_kuda_device_name(void)
 
 int torch_kuda_alloc(size_t bytes, torch_dptr *out)
 {
+    if (torch_kuda_ready() != 0)
+        return -1;
     /* Round up to a 4-byte multiple so word-addressed SSBO backends (e.g.
      * Vulkan/GLSL reading 2-byte-aligned 210B Q6_K tail scales as uint32)
      * never straddle the end of a device buffer under robustBufferAccess. */
@@ -302,6 +304,21 @@ int torch_kuda_upload(const void *host, size_t bytes, torch_dptr *out)
             return fail(r, "kuMemcpyHtoD");
         }
     }
+    return 0;
+}
+
+int torch_kuda_upload_at(torch_dptr d, size_t off, const void *host,
+                         size_t bytes)
+{
+    if (!d)
+        return fail(KUDA_ERROR_INVALID_VALUE, "upload_at null device ptr");
+    if (torch_kuda_ready() != 0)
+        return -1;
+    if (bytes == 0)
+        return 0;
+    CUresult r = kuMemcpyHtoD((CUdeviceptr)(d + off), host, bytes);
+    if (r != KUDA_SUCCESS)
+        return fail(r, "kuMemcpyHtoD(at)");
     return 0;
 }
 
@@ -408,9 +425,39 @@ void torch_kuda_cache_stats(unsigned long long *hits,
 
 int torch_kuda_download(void *host, torch_dptr d, size_t bytes)
 {
+    if (torch_kuda_ready() != 0)
+        return -1;
     CUresult r = kuMemcpyDtoH(host, (CUdeviceptr)d, bytes);
     if (r != KUDA_SUCCESS)
         return fail(r, "kuMemcpyDtoH");
+    return 0;
+}
+
+int torch_kuda_copy_dtod(torch_dptr dst, torch_dptr src, size_t bytes)
+{
+    if (!dst || !src)
+        return fail(KUDA_ERROR_INVALID_VALUE, "copy_dtod null device ptr");
+    if (torch_kuda_ready() != 0)
+        return -1;
+    if (bytes == 0)
+        return 0;
+    CUresult r = kuMemcpyDtoD((CUdeviceptr)dst, (CUdeviceptr)src, bytes);
+    if (r != KUDA_SUCCESS)
+        return fail(r, "kuMemcpyDtoD");
+    return 0;
+}
+
+int torch_kuda_memset(torch_dptr d, unsigned char value, size_t bytes)
+{
+    if (!d)
+        return fail(KUDA_ERROR_INVALID_VALUE, "memset null device ptr");
+    if (torch_kuda_ready() != 0)
+        return -1;
+    if (bytes == 0)
+        return 0;
+    CUresult r = kuMemsetD8((CUdeviceptr)d, value, bytes);
+    if (r != KUDA_SUCCESS)
+        return fail(r, "kuMemsetD8");
     return 0;
 }
 

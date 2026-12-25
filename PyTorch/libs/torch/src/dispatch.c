@@ -58,6 +58,21 @@ static int can_cache_tensor(const torch_tensor *orig,
 static int pin_input(const torch_tensor *orig, const torch_tensor *contig,
                      size_t bytes, torch_dptr *out, int *cached)
 {
+    /* device-only storage: the weight already lives on KUDA; use its buffer
+     * directly (cached==2 marks "owned by storage", never released here). */
+    if (contig && contig->storage && contig->storage->dptr &&
+        !contig->storage->data) {
+        size_t off;
+        if (torch_dtype_is_quant(contig->dtype)) {
+            size_t blk = contig->dtype == TORCH_Q4_K ? 144 : 210;
+            off = (size_t)(contig->offset / 256) * blk;
+        } else {
+            off = (size_t)contig->offset * torch_dtype_size(contig->dtype);
+        }
+        *out = contig->storage->dptr + off;
+        *cached = 2;
+        return 0;
+    }
     if (can_cache_tensor(orig, contig))
         return torch_kuda_cache_pin(contig->storage, torch_tensor_data(contig),
                                     bytes, out, cached);
@@ -68,8 +83,8 @@ static int pin_input(const torch_tensor *orig, const torch_tensor *contig,
 static void unpin_input(const torch_tensor *contig, size_t bytes,
                         torch_dptr d, int cached)
 {
-    if (!d)
-        return;
+    if (!d || cached == 2)
+        return;                      /* owned by storage: leave it resident */
     torch_kuda_cache_unpin(contig ? contig->storage : NULL,
                            contig ? torch_tensor_data(contig) : NULL,
                            bytes, d, cached);
@@ -433,13 +448,23 @@ static torch_tensor *kuda_quant_linear(const torch_tensor *x,
         torch_kuda_alloc((size_t)M * N * 4, &dy) != 0)
         goto done;
     {
-        int grid = grid_warps(N, WARP_BLOCK);
+        /* Q4_K large-vocabulary launches stay within the kernel's tested row
+         * range (mirrors llm.c): chunk rows at 65536, offsetting the weight
+         * and output device pointers per chunk. */
+        int64_t chunk = (w->dtype == TORCH_Q4_K && N > 65536) ? 65536 : N;
+        size_t rowbytes = torch_quant_nbytes(w->dtype, K);
         for (int64_t m = 0; m < M; m++) {
             torch_dptr dxm = dx + (torch_dptr)m * K * 4;
             torch_dptr dym = dy + (torch_dptr)m * N * 4;
-            void *p[] = { &dw, &dxm, &dym, &N, &K };
-            if (torch_kuda_launch_async(kname, grid, WARP_BLOCK, p) != 0)
-                goto done;
+            for (int64_t row = 0; row < N; row += chunk) {
+                int nr = (int)(N - row < chunk ? N - row : chunk);
+                torch_dptr dwr = dw + (torch_dptr)row * rowbytes;
+                torch_dptr dyr = dym + (torch_dptr)row * 4;
+                int grid = grid_warps(nr, WARP_BLOCK);
+                void *p[] = { &dwr, &dxm, &dyr, &nr, &K };
+                if (torch_kuda_launch_async(kname, grid, WARP_BLOCK, p) != 0)
+                    goto done;
+            }
         }
     }
     if (torch_kuda_sync() != 0)
