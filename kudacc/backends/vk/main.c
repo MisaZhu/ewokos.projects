@@ -8,7 +8,7 @@
  * glslc to SPIR-V, and packs a portable KVK1 image (.kvk) for any Vulkan 1.1
  * compute device.
  *
- * Usage: kudacc-vk <input.kmeta> -o <output.kvk>
+ * Usage: kudacc-vk <input.kmeta> -o <output.kvk> [--report <file>] [--caps]
  */
 #ifdef __APPLE__
 #ifndef _DARWIN_C_SOURCE
@@ -18,6 +18,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <limits.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -26,8 +27,26 @@
 #include <unistd.h>
 
 #include "kmeta.h"
+#include "kcaps.h"
 #include "kmeta_contract.h"
 #include "vk_kuda_image.h"
+
+/* Compile-time ABI lock between kmeta.h and the freestanding vk_kuda_image.h */
+typedef char vk_kuda_name_abi_ok[(VK_KUDA_NAME_MAX == KMETA_NAME_MAX) ? 1 : -1];
+typedef char vk_kuda_params_abi_ok[(VK_KUDA_MAX_PARAMS == KMETA_MAX_PARAMS) ? 1 : -1];
+typedef char vk_kuda_ssbo_abi_ok[(VK_KUDA_MAX_SSBO == KMETA_MAX_SSBO) ? 1 : -1];
+typedef char vk_kuda_param_size_ok[(sizeof(struct vk_kuda_param) == sizeof(struct kmeta_param)) ? 1 : -1];
+typedef char vk_kuda_param_layout_ok[
+    (offsetof(struct vk_kuda_param, ordinal) == offsetof(struct kmeta_param, ordinal) &&
+     offsetof(struct vk_kuda_param, kind) == offsetof(struct kmeta_param, kind) &&
+     offsetof(struct vk_kuda_param, size) == offsetof(struct kmeta_param, size) &&
+     offsetof(struct vk_kuda_param, offset) == offsetof(struct kmeta_param, offset) &&
+     offsetof(struct vk_kuda_param, elem_size) == offsetof(struct kmeta_param, elem_size) &&
+     offsetof(struct vk_kuda_param, elem_base) == offsetof(struct kmeta_param, elem_base) &&
+     offsetof(struct vk_kuda_param, flags) == offsetof(struct kmeta_param, flags) &&
+     offsetof(struct vk_kuda_param, binding) == offsetof(struct kmeta_param, binding) &&
+     offsetof(struct vk_kuda_param, uniform_dword) == offsetof(struct kmeta_param, uniform_dword) &&
+     offsetof(struct vk_kuda_param, reserved) == offsetof(struct kmeta_param, reserved)) ? 1 : -1];
 
 struct strbuf {
     char  *data;
@@ -821,25 +840,74 @@ static int compile_all_parallel(const char *glslc_bin,
     return 0;
 }
 
+/* The single capability declaration for the portable Vulkan 1.1 SPIR-V target.
+ * warp_lanes is the CUDA logical warp (32) the source programs against;
+ * subgroup_lanes stays 0 because physical subgroup width varies across Vulkan
+ * 1.1 devices and is queried via gl_SubgroupSize at runtime.  Optional Vulkan
+ * extensions (shaderInt64/shaderFloat64/shaderFloat16) stay hw=0 because they
+ * are not guaranteed by core Vulkan 1.1. */
+static void emit_caps(void)
+{
+    struct kcaps c;
+    memset(&c, 0, sizeof c);
+    c.target = "vulkan";
+    c.arch = "spirv1.3";
+    c.backend = "kudacc-vk";
+    c.container = "kvk";
+    c.glsl_profile = "320 es";
+    c.pointer_bytes = 8;
+    c.param_base = KMETA_PARAM_BASE;
+    c.max_params = VK_KUDA_MAX_PARAMS;
+    c.max_ssbo = VK_KUDA_MAX_SSBO;
+    c.warp_lanes = 32;
+    /* 32-bit integer SSBO atomics, device memory barriers, and subgroup
+     * shuffle are lowered to Vulkan 1.1 SPIR-V; runtime/tested stay 0 until a
+     * target-device parity suite runs in CI. */
+    c.feat[KCAP_ATOMICS].hw = 1;
+    c.feat[KCAP_ATOMICS].compiler = 1;
+    c.feat[KCAP_THREADFENCE].hw = 1;
+    c.feat[KCAP_THREADFENCE].compiler = 1;
+    c.feat[KCAP_WARP_SHUFFLE].hw = 1;
+    c.feat[KCAP_WARP_SHUFFLE].compiler = 1;
+    /* Divergent-flow shuffle lowering is a build-time configuration decision,
+     * matching kudacc-nv and kudacc-qc. */
+    c.feat[KCAP_DIV_SHFL].hw = 1;
+    {
+        const char *e = getenv("KUDACC_DIV_SHFL");
+        c.feat[KCAP_DIV_SHFL].compiler = (e && e[0] == '1') ? 1 : 0;
+    }
+    kcaps_emit_json(&c, stdout);
+}
+
 int main(int argc, char **argv)
 {
     const char *in_path = NULL;
     const char *out_path = NULL;
+    const char *report_path = NULL;
+    struct kcap_list report;
     const char *glslc_bin = getenv("KUDACC_GLSLC");
     if (!glslc_bin || !glslc_bin[0]) glslc_bin = "glslc";
 
+    memset(&report, 0, sizeof report);
     for (int i = 1; i < argc; i++) {
-        if (!strcmp(argv[i], "-o") && i + 1 < argc) {
+        if (!strcmp(argv[i], "--caps")) {
+            emit_caps();
+            return 0;
+        } else if (!strcmp(argv[i], "-o") && i + 1 < argc) {
             out_path = argv[++i];
+        } else if (!strcmp(argv[i], "--report") && i + 1 < argc) {
+            report_path = argv[++i];
         } else if (!in_path) {
             in_path = argv[i];
         } else {
-            fprintf(stderr, "Usage: kudacc-vk <input.kmeta> -o <output.kvk>\n");
+            fprintf(stderr, "Usage: kudacc-vk <input.kmeta> -o <output.kvk> "
+                    "[--report <file>] [--caps]\n");
             return 1;
         }
     }
     if (!in_path || !out_path) {
-        fprintf(stderr, "Usage: kudacc-vk <input.kmeta> -o <output.kvk>\n");
+        fprintf(stderr, "Usage: kudacc-vk <input.kmeta> -o <output.kvk> "
+                "[--report <file>] [--caps]\n");
         return 1;
     }
 
@@ -938,6 +1006,10 @@ int main(int argc, char **argv)
         vr->spv_offset = (uint32_t)payload_total;
         vr->spv_bytes  = (uint32_t)spv_lens[i];
         payload_total += spv_lens[i];
+        if (kcap_list_add(&report, vr->name, KCAP_EMIT, -1, NULL) != 0) {
+            fprintf(stderr, "kudacc-vk: out of memory recording report\n");
+            return 1;
+        }
     }
     rmdir(tmpdir);
     free(comp_paths);
@@ -964,6 +1036,12 @@ int main(int argc, char **argv)
         free(spvs[i]);
     }
     write_file(out_path, img, total);
+
+    if (report_path && kcap_report_write(&report, report_path) != 0) {
+        fprintf(stderr, "kudacc-vk: cannot write report %s\n", report_path);
+        return 1;
+    }
+    kcap_list_free(&report);
 
     free(img);
     free(spvs);
