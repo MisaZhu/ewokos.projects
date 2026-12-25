@@ -168,6 +168,15 @@ PyTorch); there is no `sglang-ext` target because there is no C module.
   there is the same simulation backend as on QEMU; a BSP operator image
   via `TORCH_KUDA_IMAGE` requires a BSP-linked KUDA runtime (the native
   `llm`/kudacc Adreno path).
+- **Real GPU board (AMD Strix Halo, Radeon 8060S gfx1151)**: verified —
+  the same 39 cases ran on the *actual GPU* in 0.939 s (`Ran 39 tests
+  ... OK`, device `AMD Radeon 8060S (gfx1151, Strix Halo)`), with
+  `TORCH_KUDA_IMAGE=/lib/kuda/ops.gfx1151` and a BSP-linked `_torch.so`
+  whose KUDA backend dispatches through g2dd's CL transport
+  (`CL_DISPATCH_KARG`) — compute coexists with the live GUI instead of
+  taking the GPU exclusively (g2dd idles at 0% CPU; the window system
+  keeps rendering). torch matmul correctness checked separately
+  (ones(256)² = 256 exact; arange(4)² matches a pure-Python reference).
 
 ## Threading & process model
 
