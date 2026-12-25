@@ -257,6 +257,7 @@ check-vk: vk bin/verify_vk bin/verify_kmeta test-vk-coverage
 	./bin/verify_kmeta bin/vk-check/ops_all.vk.kmeta
 	./bin/verify_vk bin/vk-check/ops_all.kvk bin/vk-check/ops_all.vk.kmeta
 	./bin/verify_vk bin/vk-check/ops_vk.kfatbin bin/vk-check/ops_all.vk.kmeta
+	./tests/test_vk_macro.sh bin/vk-check
 
 RV_CC    ?= riscv64-unknown-linux-gnu-gcc
 RV_MARCH ?= rv64gcv_zfh_zvfh_zba_zbb_zbs_zicbop_zicond
