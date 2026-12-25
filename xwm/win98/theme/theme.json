@@ -15,7 +15,8 @@
 
     "#bg_effect": "0: none; 1: transparent; 2: dots; 3: gaussian",
     "bg_effect": 0,
-    "frame_alpha": 0,
+    "#frame_alpha": "1: keeps client pixels in frame_g so the sizing grip can overdraw the content corner; ring stays opaque (round/shadow 0)",
+    "frame_alpha": 1,
     "frame_blur": 0,
     "ws_blur": 0,
 

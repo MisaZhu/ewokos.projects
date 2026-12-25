@@ -9,22 +9,22 @@ using namespace Ewok;
 
 /*Windows 98 appearance. The silver face below is the SAME value the x server
   theme (usr/x/themes/win98/x/theme.json) uses for "bg_color", so the window
-  chrome and every client widget bevel from one identical base. The highlight
-  and shadow are not hard-coded: they are read back through
-  graph_get_3d_color(), the exact function Widget/Button.cc uses, guaranteeing
-  the frame ring and the caption buttons render pixel-identical to the
-  widgets inside the window.
+  chrome and the client widgets share one identical base colour.
 
-  Frame ring (frame_width logical px, raised outer + sunken inner lip):
-    outer 1px  = bright top/left, dark bottom/right   (raised edge)
-    middle     = flat silver face
-    inner 1px  = dark top/left, bright bottom/right   (sunken client lip)
-  Caption bar: horizontal gradient navy->blue (focused) / gray->light-gray
-  (unfocused), a small application glyph and a left-aligned title. Caption
-  buttons are silver beveled squares (graph_box_3d, like a widget button)
-  carrying black minimize / maximize / close glyphs. Square corners, no
-  shadow.*/
+  The window edge and the three caption buttons are drawn with the authentic
+  Win98 raised bevel (DrawEdge BDR_RAISEDOUTER|BDR_RAISEDINNER): a two-step 3D
+  edge, white outer top/left + black outer bottom/right, then light-gray inner
+  top/left + gray inner bottom/right, over the silver face. That two-tone edge
+  is what gives the border its depth; a single highlight line reads flat. The
+  frame ring and the caption buttons stroke the SAME win98Edge() primitive so
+  their 3D feel is identical. Caption buttons are SQUARE. Square corners, no
+  shadow. Caption bar: horizontal gradient navy->blue (focused) /
+  gray->light-gray (unfocused), a small app glyph and a left-aligned title.*/
 #define WIN98_FACE        0xffc0c0c0   /* classic silver button face          */
+#define WIN98_HILITE      0xffffffff   /* raised bevel outer top/left (white) */
+#define WIN98_SHADOW      0xff000000   /* raised bevel outer bottom/right     */
+#define WIN98_LIGHT       0xffdfdfdf   /* raised bevel inner top/left         */
+#define WIN98_GRAY        0xff808080   /* raised bevel inner bottom/right     */
 #define WIN98_DESKTOP     0xff008080   /* classic teal desktop                */
 #define WIN98_TITLE_L     0xff000080   /* active caption gradient left (navy) */
 #define WIN98_TITLE_R     0xff1084d0   /* active caption gradient right       */
@@ -37,8 +37,8 @@ using namespace Ewok;
 /*logical (1x) metrics measured on the reference, scaled by the HiDPI factor*/
 #define WIN98_FRAME_W     4
 #define WIN98_TITLE_H     20
-#define WIN98_BTN_W       16   /* caption button width  */
-#define WIN98_BTN_H       14   /* caption button height */
+#define WIN98_BTN_W       16   /* caption button width  (square) */
+#define WIN98_BTN_H       16   /* caption button height (square) */
 #define WIN98_BTN_GAP     2    /* gap between caption buttons */
 #define WIN98_BTN_PAD     2    /* right inset from the inner frame edge */
 #define WIN98_GROW_SIDE   16   /* sizing grip corner span */
@@ -74,6 +74,35 @@ static void win98Bevel(uint32_t face, uint32_t* bright, uint32_t* dark) {
 	graph_get_3d_color(face, dark, bright);
 }
 
+/*The authentic Win98 two-step 3D edge (DrawEdge raised/sunken). Strokes a
+  border 2 logical px thick: an outer ring then an inner ring, each bright on
+  top/left and dark on bottom/right for "raised", reversed for "sunken"
+  (pressed). Bands are t physical px thick so the bevel scales with HiDPI.
+  Top/left bands are laid first, bottom/right after, so the top-left corner
+  takes the highlight and the bottom-right corner takes the shadow - the same
+  corner convention as graph_box_3d. Used by BOTH the window frame and the
+  caption buttons so their depth is identical.*/
+static void win98Edge(graph_t* g, int x, int y, int w, int h, bool raised) {
+	int t = hs(1);
+	if(t < 1) t = 1;
+	if(w < 4*t || h < 4*t)
+		return;
+	uint32_t o_tl = raised ? WIN98_HILITE : WIN98_GRAY;
+	uint32_t o_br = raised ? WIN98_SHADOW : WIN98_HILITE;
+	uint32_t i_tl = raised ? WIN98_LIGHT  : WIN98_SHADOW;
+	uint32_t i_br = raised ? WIN98_GRAY   : WIN98_LIGHT;
+	/*outer ring*/
+	graph_fill_rect(g, x, y, w, t, o_tl);
+	graph_fill_rect(g, x, y, t, h, o_tl);
+	graph_fill_rect(g, x, y+h-t, w, t, o_br);
+	graph_fill_rect(g, x+w-t, y, t, h, o_br);
+	/*inner ring*/
+	graph_fill_rect(g, x+t, y+t, w-2*t, t, i_tl);
+	graph_fill_rect(g, x+t, y+t, t, h-2*t, i_tl);
+	graph_fill_rect(g, x+t, y+h-2*t, w-2*t, t, i_br);
+	graph_fill_rect(g, x+w-2*t, y+t, t, h-2*t, i_br);
+}
+
 /*Caption button geometry shared by get* and draw*: the three buttons sit at
   the top-right, vertically centred in the caption band. Order left->right is
   minimize, maximize, close; close is flush to the right pad. kind: 0 min,
@@ -97,23 +126,17 @@ static void win98ButtonRect(xinfo_t* info, const xwm_theme_t* theme,
 	r->h = bh;
 }
 
-/*A Win98 caption button: a silver beveled square drawn EXACTLY like
-  Widget/Button.cc (fill face, graph_box_3d with the shared bevel), pressed
-  swaps to the sunken face. The black glyph is offset one pixel when pressed
-  so it tracks the sunken face. kind: 0 minimize, 1 maximize/restore,
-  2 close.*/
+/*A Win98 caption button: a SQUARE silver face carrying the same two-step 3D
+  raised bevel as the window frame (win98Edge), pressed swaps to the sunken
+  edge. The black glyph is offset one pixel when pressed so it tracks the
+  sunken face. kind: 0 minimize, 1 maximize/restore, 2 close.*/
 static void win98Button(graph_t* g, grect_t* r, uint32_t face,
 		bool pressed, int kind, bool maximized) {
-	uint32_t bright, dark;
-	win98Bevel(face, &bright, &dark);
 	int t = hs(1);
 	if(t < 1) t = 1;
 
 	graph_fill_rect(g, r->x, r->y, r->w, r->h, face);
-	if(pressed)
-		graph_box_3d(g, r->x, r->y, r->w, r->h, dark, bright);
-	else
-		graph_box_3d(g, r->x, r->y, r->w, r->h, bright, dark);
+	win98Edge(g, r->x, r->y, r->w, r->h, !pressed);
 
 	int off = pressed ? t : 0;
 	int cx = r->x + off, cy = r->y + off;
@@ -276,11 +299,7 @@ void Win98WM::drawFrame(graph_t* desktop_g, graph_t* frame_g, graph_t* ws_g,
 	int fw = (int)xwm.theme.frameW;
 	if(fw < 1 || r->w <= fw*2 || r->h <= fw*2)
 		return;
-	int t = hs(1);
-	if(t < 1) t = 1;
 	uint32_t face = xwm.theme.frameBGColor;
-	uint32_t bright, dark;
-	win98Bevel(face, &bright, &dark);
 
 	/*flat silver ring*/
 	graph_fill_rect(frame_g, r->x, r->y, r->w, fw, face);
@@ -288,17 +307,11 @@ void Win98WM::drawFrame(graph_t* desktop_g, graph_t* frame_g, graph_t* ws_g,
 	graph_fill_rect(frame_g, r->x, r->y+fw, fw, r->h-fw*2, face);
 	graph_fill_rect(frame_g, r->x+r->w-fw, r->y+fw, fw, r->h-fw*2, face);
 
-	/*raised outer edge: bright top/left, dark bottom/right (a widget button
-	  bevel, scaled to the whole window)*/
-	graph_box_3d(frame_g, r->x, r->y, r->w, r->h, bright, dark);
-	if(fw >= 3*t)
-		graph_box_3d(frame_g, r->x+t, r->y+t, r->w-2*t, r->h-2*t, bright, dark);
-
-	/*sunken inner lip where the frame meets the client: dark top/left,
-	  bright bottom/right, so the content reads recessed into the frame*/
-	if(fw >= 2*t)
-		graph_box_3d(frame_g, r->x+fw-t, r->y+fw-t,
-				r->w-2*(fw-t), r->h-2*(fw-t), dark, bright);
+	/*authentic Win98 raised 3D edge: the same two-step win98Edge bevel the
+	  caption buttons use (white/black outer + light/gray inner), so the window
+	  border has real depth and matches the buttons exactly. The client well's
+	  own sunken edge is drawn by the app widgets, not here.*/
+	win98Edge(frame_g, r->x, r->y, r->w, r->h, true);
 }
 
 void Win98WM::drawTitle(graph_t* desktop_g, graph_t* g, xinfo_t* info,
@@ -373,5 +386,7 @@ Win98WM::Win98WM(void) {
 	xwm.theme.shadow = 0;
 	xwm.theme.round = 0;
 	xwm.theme.bgEffect = BG_EFFECT_NONE;
-	xwm.theme.frameAlpha = false;
+	/*frameAlpha keeps the client pixels in frame_g so the sizing grip can sit
+	  over the content corner; with round/shadow at 0 the ring stays opaque*/
+	xwm.theme.frameAlpha = true;
 }
