@@ -1,5 +1,6 @@
 DIRS = mac9 \
-	macosx
+	macosx \
+	win98
 
 all: $(DIRS)
 
