@@ -2,7 +2,7 @@
  * tensor.c - storage/refcount, factories, views and shape ops.
  * Host master copy model: data always lives in host memory (see torch.h).
  */
-#include "torch.h"
+#include "torch_internal.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -84,6 +84,7 @@ static void storage_release(torch_storage *s)
 {
     if (--s->refcount > 0)
         return;
+    torch_kuda_cache_invalidate(s);
     if (s->release)
         s->release(s->owner);
     else
@@ -649,6 +650,7 @@ int torch_fill_(torch_tensor *t, double value)
         torch_set_error("fill_: quantized weights are opaque");
         return -1;
     }
+    torch_kuda_cache_invalidate(t->storage);
     int64_t n = torch_tensor_numel(t);
     if (torch_tensor_is_contiguous(t)) {
         if (t->dtype == TORCH_I64) {
@@ -706,6 +708,7 @@ int torch_copy_(torch_tensor *dst, const torch_tensor *src)
         ss[i] = sz == 1 ? 0 : st;
     }
     int64_t n = torch_tensor_numel(dst);
+    torch_kuda_cache_invalidate(dst->storage);
     int64_t idx[TORCH_MAX_DIMS] = {0};
     int64_t soff = src->offset;
     for (int64_t i = 0; i < n; i++) {
