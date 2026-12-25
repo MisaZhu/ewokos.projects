@@ -17,6 +17,7 @@ vec_mul                          emit                       emit
 attention_decode                 emit                       emit
 q4k_gemv                         emit                       emit
 q4k_gemvr8s1                     emit                       emit
+q4k_gemv3p                       emit                       emit
 q6k_gemv                         emit                       emit
 q6k_gemvw                        emit                       emit
 q8_0_gemv                        emit                       emit
