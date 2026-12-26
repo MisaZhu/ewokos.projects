@@ -36,7 +36,8 @@ DIRS = sdl2 \
 	PyTorch \
 	vLLM \
 	SGLang \
-	ewuikit
+	ewuikit \
+	nshdesk
 
 # qt needs the Qt tree that projects/qt/build.sh produces; if it is missing for
 # the current ARCH/HW, qt's Makefile now runs build.sh automatically and then
@@ -150,8 +151,19 @@ kudacc:
 	@$(MAKE) -C kudacc
 
 
+# nshdesk (git submodule of purefactory/ewokos-desktop, with nested third_party/nsh)
+# provides a pure-EwokOS AArch64 native desktop stack (deskd compositor, audiod,
+# xdeskd, /bin/nsh TSX runtime, libdesk.a/libdui.a, and apps).  It links only
+# system SDK archives staged before projs runs, so it carries no ordering edge
+# against other projects.  It skips gracefully if the submodule is uninitialized,
+# on non-aarch64 targets, or on hosts without Rust >= 1.97 + aarch64-unknown-linux-musl.
+
 $(DIRS):
-	@$(MAKE) -C $@
+	@if [ -f "$@/Makefile" ]; then \
+		$(MAKE) -C $@; \
+	else \
+		echo "[$@] skipping: $@/Makefile not found (run: git submodule update --init --recursive $@)"; \
+	fi
 
 # One-line canonical buildable-project list, consumed by the interactive
 # selector in system/platform/make.inc's projs recipe (tools/projsel.sh).
@@ -183,5 +195,7 @@ list_deps:
 
 clean:	
 	@for dir in $(DIRS); do \
-		$(MAKE) -C $$dir clean; \
+		if [ -f "$$dir/Makefile" ]; then \
+			$(MAKE) -C $$dir clean; \
+		fi; \
 	done
