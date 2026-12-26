@@ -2869,6 +2869,11 @@ static int mtp_gen(llm_engine *e, const int *ids, int n, int *out, int cap,
 static void run_mtp_gen_checks(llm_engine *e, const char *label)
 {
     printf("== %s: MTP drafting ==\n", label);
+    if (!llm_has_device_argmax()) {
+        printf("  skipped: no device argmax kernel, so greedy decode is on host "
+               "and speculative drafting is off\n");
+        return;
+    }
     int V = llm_config(e)->n_vocab;
     enum { NP = 10, NG = 24 };
     int prompt[NP], ref[NG], o[NG];
@@ -3015,15 +3020,20 @@ static void run_ckpt_checks(llm_engine *e, const char *label)
     ck_step(e, "y diverging at 30", &y, 0, 0);
     ck_step(e, "z, x's checkpoint at 33 stale", &z, 30, 0);
 
-    /* MTP drafting resumes only where its block's KV is covered */
-    setenv("LLM_SPEC_FORCE", "1", 1);
-    llm_step(e, 0, 0, NULL);
-    ck_step(e, "plain step 1", &ag[1], 0, 0);
-    ck_step(e, "plain step 2", &ag[2], 0, 0);
-    ck_step(e, "mtp step 3, no MTP KV kept", &ag[3], 0, 1);
-    ck_step(e, "mtp step 4", &ag[4], CK_S + CK_A, 1);
-    ck_step(e, "plain step 4 re-sent", &ag[4], ag[4].n - 1, 0);
-    unsetenv("LLM_SPEC_FORCE");
+    /* MTP drafting resumes only where its block's KV is covered; without a
+     * device argmax kernel greedy decode runs on the host and never drafts */
+    if (llm_has_device_argmax()) {
+        setenv("LLM_SPEC_FORCE", "1", 1);
+        llm_step(e, 0, 0, NULL);
+        ck_step(e, "plain step 1", &ag[1], 0, 0);
+        ck_step(e, "plain step 2", &ag[2], 0, 0);
+        ck_step(e, "mtp step 3, no MTP KV kept", &ag[3], 0, 1);
+        ck_step(e, "mtp step 4", &ag[4], CK_S + CK_A, 1);
+        ck_step(e, "plain step 4 re-sent", &ag[4], ag[4].n - 1, 0);
+        unsetenv("LLM_SPEC_FORCE");
+    } else {
+        printf("  MTP checkpoint checks skipped: no device argmax kernel\n");
+    }
     unsetenv("LLM_CKPT_MIN");
     if (pb0)
         setenv("LLM_PB", pb_save, 1);
