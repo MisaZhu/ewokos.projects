@@ -1,4 +1,5 @@
 #include <ewui/SwitchButton.h>
+#include <x++/X.h>
 
 namespace Ewok {
 
@@ -33,10 +34,10 @@ void SwitchButton::paintDisabled(graph_t* g, XTheme* theme, const grect_t& rect)
 void SwitchButton::onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
 	if(hasStyle()) {
 		paintStyle(g, theme, r, true);
-		int inset = 4;
+		int inset = X::hidpiSize(4);
 		int dia = r.h - inset * 2;
 		if(dia > r.w / 2) dia = r.w / 2;
-		if(dia < 4) dia = 4;
+		if(dia < X::hidpiSize(4)) dia = X::hidpiSize(4);
 		int x = on ? (r.x + r.w - dia - inset) : (r.x + inset);
 		int y = r.y + (r.h - dia) / 2;
 		uint32_t knob = theme != NULL ? theme->basic.bgColor : 0xffffffff;
@@ -91,7 +92,7 @@ void SwitchButton::setAttr(const string& attr, json_var_t*value) {
 SwitchButton::SwitchButton() {
 	on = false;
 	onColor = 0xff00aa00;
-	roundWidth = 2;
+	roundWidth = X::hidpiSize(2);
 	onSwitchFunc = NULL;
 	onSwitchFuncArg = NULL;
 }

@@ -19,6 +19,7 @@
 #include <x++/X.h>
 #include <x++/XTheme.h>
 #include <graph/graph_image.h>
+#include <zlib.h>
 #include <ewoksys/keydef.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -189,6 +190,7 @@ struct Inline {
 	string text;    /* literal text, math source, image alt, or svg source */
 	string src;     /* image path */
 	string title;
+	string href;     /* link target for F_LINK inlines */
 	uint8_t flags;
 	bool displayMath;
 	Inline(): type(Text), flags(0), displayMath(false) {}
@@ -506,7 +508,15 @@ static void parseInline(const string& s, uint8_t flags, vector<Inline>& out) {
 				string dest, title;
 				if(parseLinkTail(s, (size_t)close + 1, endPos, dest, title)) {
 					string label = s.substr(i + 1, (size_t)close - (i + 1));
+					size_t before = out.size();
 					parseInline(label, flags | F_LINK, out);
+					for(size_t k = before; k < out.size(); k++) {
+						if(out[k].flags & F_LINK) {
+							out[k].href = dest;
+							if(out[k].title.empty())
+								out[k].title = title;
+						}
+					}
 					i = endPos;
 					continue;
 				}
@@ -556,6 +566,7 @@ static void parseInline(const string& s, uint8_t flags, vector<Inline>& out) {
 					Inline in;
 					in.type = Inline::Text;
 					in.flags = flags | F_LINK;
+					in.href = inner;
 					in.text = inner;
 					out.push_back(in);
 					i = gt + 1;
@@ -2501,7 +2512,7 @@ void Markdown::ensureLayout(int width, int height) {
 	if(contentW < 60)
 		contentW = 60;
 	if(impl->layoutDirty || impl->layoutWidth != contentW) {
-		impl->baseSize = fontSize > 0 ? (int)fontSize : 15;
+		impl->baseSize = X::hidpiSize(fontSize > 0 ? (int)fontSize : 15);
 		impl->layout(contentW);
 		updateScroller();
 	}
@@ -2723,6 +2734,350 @@ void Markdown::updateScroller() {
 	uint32_t view = impl->viewportH > 0 ? (uint32_t)impl->viewportH :
 			(area.h > 0 ? (uint32_t)area.h : 0);
 	setScrollerInfo(range, pos, view, false);
+}
+
+
+/* ------------------------------------------------------------------ */
+/* Markdown -> HTML exporter (reuses the block/inline parser above)    */
+/* ------------------------------------------------------------------ */
+static string htmlEscapeText(const string& s) {
+	string out;
+	out.reserve(s.size() + 16);
+	for(size_t i = 0; i < s.size(); i++) {
+		char c = s[i];
+		switch(c) {
+		case '&': out += "&amp;"; break;
+		case '<': out += "&lt;"; break;
+		case '>': out += "&gt;"; break;
+		case '"': out += "&quot;"; break;
+		case '\'': out += "&#39;"; break;
+		default: out += c; break;
+		}
+	}
+	return out;
+}
+
+static string htmlEscapeAttr(const string& s) {
+	return htmlEscapeText(s);
+}
+
+/* ------------------------------------------------------------------ */
+/* Math rasterizer -> PNG data URI for the HTML exporter               */
+/* ------------------------------------------------------------------ */
+static string base64Encode(const string& in) {
+	static const char* tbl =
+		"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+	string out;
+	out.reserve(((in.size() + 2) / 3) * 4);
+	size_t i = 0;
+	while(i + 2 < in.size()) {
+		unsigned v = ((unsigned char)in[i] << 16) |
+			((unsigned char)in[i + 1] << 8) | (unsigned char)in[i + 2];
+		out += tbl[(v >> 18) & 63];
+		out += tbl[(v >> 12) & 63];
+		out += tbl[(v >> 6) & 63];
+		out += tbl[v & 63];
+		i += 3;
+	}
+	if(i < in.size()) {
+		unsigned v = (unsigned char)in[i] << 16;
+		bool two = (i + 1 < in.size());
+		if(two)
+			v |= (unsigned char)in[i + 1] << 8;
+		out += tbl[(v >> 18) & 63];
+		out += tbl[(v >> 12) & 63];
+		out += two ? tbl[(v >> 6) & 63] : '=';
+		out += '=';
+	}
+	return out;
+}
+
+static void appendBe32(string& out, uint32_t v) {
+	out += (char)((v >> 24) & 0xff);
+	out += (char)((v >> 16) & 0xff);
+	out += (char)((v >> 8) & 0xff);
+	out += (char)(v & 0xff);
+}
+
+static void appendPngChunk(string& png, const char type[4],
+		const unsigned char* data, uint32_t len) {
+	appendBe32(png, len);
+	size_t start = png.size();
+	png.append(type, 4);
+	if(len > 0 && data != NULL)
+		png.append((const char*)data, len);
+	uLong crc = crc32(0L, Z_NULL, 0);
+	crc = crc32(crc, (const Bytef*)png.data() + start, (uInt)(4 + len));
+	appendBe32(png, (uint32_t)crc);
+}
+
+/* Encode an ARGB graph_t (straight-alpha pixels) as an RGBA8 PNG data URI. */
+static string graphToPngDataUri(graph_t* g) {
+	if(g == NULL || g->buffer == NULL || g->w <= 0 || g->h <= 0)
+		return "";
+	int w = g->w, h = g->h;
+	size_t rowBytes = (size_t)w * 4 + 1;
+	vector<unsigned char> raw(rowBytes * (size_t)h);
+	for(int y = 0; y < h; y++) {
+		unsigned char* dst = raw.data() + rowBytes * (size_t)y;
+		*dst++ = 0; /* filter: none */
+		for(int x = 0; x < w; x++) {
+			uint32_t p = g->buffer[y * w + x];
+			dst[0] = (unsigned char)((p >> 16) & 0xff);
+			dst[1] = (unsigned char)((p >> 8) & 0xff);
+			dst[2] = (unsigned char)(p & 0xff);
+			dst[3] = (unsigned char)((p >> 24) & 0xff);
+			dst += 4;
+		}
+	}
+	uLongf compLen = compressBound((uLong)raw.size());
+	vector<unsigned char> comp(compLen > 0 ? compLen : 1);
+	if(compress2(comp.data(), &compLen, raw.data(), (uLong)raw.size(), 6) != Z_OK)
+		return "";
+
+	string png;
+	png.append("\x89PNG\r\n\x1a\n", 8);
+	unsigned char ihdr[13];
+	ihdr[0] = (unsigned char)((w >> 24) & 0xff);
+	ihdr[1] = (unsigned char)((w >> 16) & 0xff);
+	ihdr[2] = (unsigned char)((w >> 8) & 0xff);
+	ihdr[3] = (unsigned char)(w & 0xff);
+	ihdr[4] = (unsigned char)((h >> 24) & 0xff);
+	ihdr[5] = (unsigned char)((h >> 16) & 0xff);
+	ihdr[6] = (unsigned char)((h >> 8) & 0xff);
+	ihdr[7] = (unsigned char)(h & 0xff);
+	ihdr[8] = 8;  /* bit depth */
+	ihdr[9] = 6;  /* RGBA */
+	ihdr[10] = 0;
+	ihdr[11] = 0;
+	ihdr[12] = 0;
+	appendPngChunk(png, "IHDR", ihdr, sizeof(ihdr));
+	appendPngChunk(png, "IDAT", comp.data(), (uint32_t)compLen);
+	appendPngChunk(png, "IEND", NULL, 0);
+	return string("data:image/png;base64,") + base64Encode(png);
+}
+
+/* Typeset a TeX formula with the shared MarkdownMath engine and embed the
+ * rendered bitmap as a 2x-supersampled PNG image in the HTML output. */
+static string mathImageTag(const string& tex, bool display, font_t* font) {
+	if(font == NULL || tex.empty())
+		return "";
+	int scale = 2;
+	int fontSize = (display ? 20 : 16) * scale;
+	shared_ptr<MarkdownMath::Box> box = MarkdownMath::parse(tex, fontSize, display, font);
+	if(box == NULL || box->width <= 0 || box->height() <= 0)
+		return "";
+	int pad = 2 * scale;
+	int pw = box->width + pad * 2;
+	int ph = box->height() + pad * 2;
+	if(pw <= 0 || ph <= 0 || pw > 2400 || ph > 800)
+		return "";
+	graph_t* g = graph_new(NULL, pw, ph);
+	if(g == NULL)
+		return "";
+	graph_clear(g, 0x00000000);
+	MarkdownMath::draw(g, box.get(), pad, pad + box->ascent, 0xff0f172a, font);
+	string uri = graphToPngDataUri(g);
+	graph_free(g);
+	if(uri.empty())
+		return "";
+	int cssW = (pw + scale - 1) / scale;
+	int cssH = (ph + scale - 1) / scale;
+	char buf[96];
+	snprintf(buf, sizeof(buf),
+			" width=\"%d\" height=\"%d\" style=\"vertical-align:middle;\"",
+			cssW, cssH);
+	return "<img src=\"" + uri + "\" alt=\"math\"" + buf + ">";
+}
+
+static void htmlSerializeInline(const vector<Inline>& inlines, string& out, font_t* mathFont) {
+	for(size_t i = 0; i < inlines.size(); i++) {
+		const Inline& in = inlines[i];
+		if(in.type == Inline::Break) {
+			out += "<br>";
+			continue;
+		}
+		if(in.type == Inline::Image) {
+			out += "<img src=\"" + htmlEscapeAttr(in.src) + "\" alt=\"" +
+				htmlEscapeAttr(in.text) + "\"";
+			if(!in.title.empty())
+				out += " title=\"" + htmlEscapeAttr(in.title) + "\"";
+			out += ">";
+			continue;
+		}
+		if(in.type == Inline::Svg) {
+			out += in.text;
+			continue;
+		}
+		if(in.type == Inline::Math) {
+			string tag = mathImageTag(in.text, in.displayMath, mathFont);
+			if(tag.empty()) {
+				if(in.displayMath)
+					out += "<span class=\"math-block\">" + htmlEscapeText(in.text) + "</span>";
+				else
+					out += "<span class=\"math-inline\">" + htmlEscapeText(in.text) + "</span>";
+			}
+			else if(in.displayMath) {
+				out += "<span class=\"math-block\">" + tag + "</span>";
+			}
+			else {
+				out += "<span class=\"math-inline\">" + tag + "</span>";
+			}
+			continue;
+		}
+		string inner = htmlEscapeText(in.text);
+		if(in.flags & F_CODE)
+			inner = "<code>" + inner + "</code>";
+		if(in.flags & F_STRIKE)
+			inner = "<del>" + inner + "</del>";
+		if(in.flags & F_ITALIC)
+			inner = "<em>" + inner + "</em>";
+		if(in.flags & F_BOLD)
+			inner = "<strong>" + inner + "</strong>";
+		if(in.flags & F_LINK) {
+			if(!in.href.empty()) {
+				string attr = " href=\"" + htmlEscapeAttr(in.href) + "\"";
+				if(!in.title.empty())
+					attr += " title=\"" + htmlEscapeAttr(in.title) + "\"";
+				out += "<a" + attr + ">" + inner + "</a>";
+				continue;
+			}
+			inner = "<span class=\"link\">" + inner + "</span>";
+		}
+		out += inner;
+	}
+}
+
+static void htmlSerializeBlocks(const vector<Block>& arena, const vector<int>& ids, string& out, font_t* mathFont) {
+	for(size_t k = 0; k < ids.size(); k++) {
+		const Block& b = arena[ids[k]];
+		switch(b.type) {
+		case Block::Heading: {
+			int lv = b.level < 1 ? 1 : (b.level > 6 ? 6 : b.level);
+			char tag[8];
+			snprintf(tag, sizeof(tag), "h%d", lv);
+			out += "<";
+			out += tag;
+			out += ">";
+			htmlSerializeInline(b.inlines, out, mathFont);
+			out += "</";
+			out += tag;
+			out += ">\n";
+			break;
+		}
+		case Block::Paragraph:
+			out += "<p>";
+			htmlSerializeInline(b.inlines, out, mathFont);
+			out += "</p>\n";
+			break;
+		case Block::Code:
+			out += "<pre><code";
+			if(!b.lang.empty())
+				out += " class=\"language-" + htmlEscapeAttr(b.lang) + "\"";
+			out += ">" + htmlEscapeText(b.text) + "</code></pre>\n";
+			break;
+		case Block::Quote:
+			out += "<blockquote>\n";
+			htmlSerializeBlocks(arena, b.children, out, mathFont);
+			out += "</blockquote>\n";
+			break;
+		case Block::List:
+			out += b.ordered ? "<ol>" : "<ul>";
+			if(b.ordered && b.startNum != 1) {
+				char nbuf[32];
+				snprintf(nbuf, sizeof(nbuf), " start=\"%d\"", b.startNum);
+				out += nbuf;
+			}
+			out += "\n";
+			for(size_t j = 0; j < b.children.size(); j++) {
+				if(b.children[j] < 0 || (size_t)b.children[j] >= arena.size())
+					continue;
+				const Block& item = arena[b.children[j]];
+				out += "<li";
+				if(item.task)
+					out += " class=\"task-item\"";
+				out += ">";
+				if(item.task) {
+					out += "<input type=\"checkbox\" disabled";
+					if(item.taskChecked)
+						out += " checked";
+					out += "> ";
+				}
+				htmlSerializeBlocks(arena, item.children, out, mathFont);
+				out += "</li>\n";
+			}
+			out += b.ordered ? "</ol>\n" : "</ul>\n";
+			break;
+		case Block::Table: {
+			if(b.rows.empty())
+				break;
+			out += "<table>\n<thead>\n<tr>";
+			size_t cols = b.rows[0].size();
+			for(size_t c = 0; c < cols; c++) {
+				out += "<th";
+				if(c < b.aligns.size() && b.aligns[c] == 1)
+					out += " style=\"text-align:center\"";
+				else if(c < b.aligns.size() && b.aligns[c] == 2)
+					out += " style=\"text-align:right\"";
+				out += ">";
+				vector<Inline> in;
+				parseInline(b.rows[0][c], F_BOLD, in);
+				htmlSerializeInline(in, out, mathFont);
+				out += "</th>";
+			}
+			out += "</tr>\n</thead>\n<tbody>\n";
+			for(size_t r = 1; r < b.rows.size(); r++) {
+				out += "<tr>";
+				for(size_t c = 0; c < b.rows[r].size(); c++) {
+					out += "<td";
+					if(c < b.aligns.size() && b.aligns[c] == 1)
+						out += " style=\"text-align:center\"";
+					else if(c < b.aligns.size() && b.aligns[c] == 2)
+						out += " style=\"text-align:right\"";
+					out += ">";
+					vector<Inline> in;
+					parseInline(b.rows[r][c], 0, in);
+					htmlSerializeInline(in, out, mathFont);
+					out += "</td>";
+				}
+				out += "</tr>\n";
+			}
+			out += "</tbody>\n</table>\n";
+			break;
+		}
+		case Block::HR:
+			out += "<hr>\n";
+			break;
+		case Block::MathBlock: {
+			string tag = mathImageTag(b.text, true, mathFont);
+			if(!tag.empty())
+				out += "<div class=\"math-block\">" + tag + "</div>\n";
+			else
+				out += "<div class=\"math-block\">" + htmlEscapeText(b.text) + "</div>\n";
+			break;
+		}
+		case Block::SvgBlock:
+			out += "<div class=\"svg-block\">\n" + b.text + "\n</div>\n";
+			break;
+		case Block::ListItem:
+			htmlSerializeBlocks(arena, b.children, out, mathFont);
+			break;
+		}
+	}
+}
+
+string markdownToHtml(const string& text) {
+	vector<Block> arena;
+	vector<int> roots;
+	parseBlocks(splitLines(text), arena, roots);
+	font_t* mathFont = font_new("system-cn", true);
+	if(mathFont == NULL)
+		mathFont = font_new("system", true);
+	string out;
+	htmlSerializeBlocks(arena, roots, out, mathFont);
+	if(mathFont != NULL)
+		font_free(mathFont);
+	return out;
 }
 
 } /* namespace Ewok */

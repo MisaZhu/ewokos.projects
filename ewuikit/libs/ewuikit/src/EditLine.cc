@@ -1,5 +1,7 @@
 #include <ewui/EditLine.h>
+#include <ewui/TextDraw.h>
 #include <x++/XTheme.h>
+#include <x++/X.h>
 #include <ewoksys/keydef.h>
 
 using namespace std;
@@ -29,20 +31,22 @@ void EditLine::onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
 		int th = r.h - padT - padB;
 		int size = s.fontSize > 0 ? s.fontSize : (int)theme->basic.fontSize;
 		string shown = masked ? string(content.length(), '*') : content;
+		grect_t tr = {tx, ty, tw, th};
 		if(tw > 0 && th > 0) {
 			if(shown.empty() && !placeholder.empty() && !focused()) {
 				uint32_t ph = (fg & 0xffffffu) | 0x80000000u;
-				graph_draw_text_font_align(g, tx, ty, tw, th, placeholder.c_str(), font, size,
-						ph, FONT_ALIGN_LEFT | FONT_ALIGN_V_CENTER);
+				drawStyledText(g, theme, tr, placeholder.c_str(), &s,
+						FONT_ALIGN_LEFT | FONT_ALIGN_V_CENTER, ph, disabled);
 			}
 			else
-				graph_draw_text_font_align(g, tx, ty, tw, th, shown.c_str(), font, size,
-						fg, FONT_ALIGN_LEFT | FONT_ALIGN_V_CENTER);
+				drawStyledText(g, theme, tr, shown.c_str(), &s,
+						FONT_ALIGN_LEFT | FONT_ALIGN_V_CENTER, fg, disabled);
 		}
 		if(focused() && showCur && !readonlyFlag) {
-			int cw = 0;
-			font_text_size(shown.c_str(), font, size, (uint32_t*)&cw, NULL);
-			graph_fill_rect(g, tx + cw + 2, ty + (th - size) / 2, 4, size, fg);
+			gsize_t csz = measureStyledText(theme, shown.c_str(), &s);
+			int cw = csz.w;
+			int off = X::hidpiSize(2);
+			graph_fill_rect(g, tx + cw + off, ty + (th - size) / 2, X::hidpiSize(4), size, fg);
 		}
 		return;
 	}
@@ -70,7 +74,7 @@ void EditLine::onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
 	if(focused() && showCur && !readonlyFlag) {
 		int32_t cw;
 		font_text_size(shown.c_str(), font, theme->basic.fontSize, (uint32_t*)&cw, NULL);
-		graph_fill_rect(g, r.x+marginH + cw + 2, r.y + (r.h-theme->basic.fontSize)/2, 4, theme->basic.fontSize, fgColor); 
+		graph_fill_rect(g, r.x+marginH + cw + X::hidpiSize(2), r.y + (r.h-theme->basic.fontSize)/2, X::hidpiSize(4), theme->basic.fontSize, fgColor); 
 	}
 }
 

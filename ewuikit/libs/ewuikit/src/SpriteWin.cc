@@ -48,6 +48,6 @@ void SpriteWin::onRepaint(graph_t* g) {
         int y = X::hidpiSize(12);
         graph_fill_circle(g, x, y, X::hidpiSize(8), 0xffcccccc);
         graph_fill_circle(g, x, y, X::hidpiSize(4), 0xff222222);
-        graph_circle(g, x, y, X::hidpiSize(8), 2, 0xff222222);
+        graph_circle(g, x, y, X::hidpiSize(8), X::hidpiSize(2), 0xff222222);
     }
 }

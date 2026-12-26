@@ -13,9 +13,10 @@ namespace Ewok {
 /* ------------------------------------------------------------------ */
 Textarea::Textarea(const string& initial, const string& ph)
 	: content(initial), placeholder(ph), focusedFlag(false) { alpha = true; }
-void Textarea::onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
+void Textarea::onRepaint(graph_t* g, XTheme* theme, const grect_t& rDev) {
+	grect_t r = kitLogicalRect(rDev);
 	if(hasStyle())
-		paintStyle(g, theme, r, false);
+		paintStyle(g, theme, rDev, false);
 	const Style* s = computedStyle();
 	if(s == NULL || !s->hasBackground)
 		fillR(g, r.x, r.y, r.w, r.h, 8, C_SURFACE);
@@ -23,7 +24,7 @@ void Textarea::onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
 		strokeR(g, r.x, r.y, r.w, r.h, 8, 1,
 				focused() ? C_INDIGO : C_LINE);
 	int padX = 10, padY = 8;
-	int fs = (s != NULL && s->fontSize > 0) ? s->fontSize : 13;
+	int fs = kitFontSize(s, 13);
 	Metrics m = fontMetrics(font(), fs);
 	int lineH = m.height + 4;
 	int availW = r.w - padX * 2;
@@ -166,9 +167,10 @@ const string& Select::getSelectedText() const {
 		return empty;
 	return options[selected];
 }
-void Select::onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
+void Select::onRepaint(graph_t* g, XTheme* theme, const grect_t& rDev) {
+	grect_t r = kitLogicalRect(rDev);
 	if(hasStyle())
-		paintStyle(g, theme, r, false);
+		paintStyle(g, theme, rDev, false);
 	const Style* s = computedStyle();
 	if(s == NULL || !s->hasBackground)
 		fillR(g, r.x, r.y, r.w, r.h, 8, C_SURFACE);
@@ -219,9 +221,10 @@ void Combobox::setValue(const string& v, bool notify) {
 	if(notify && onChange)
 		onChange(value);
 }
-void Combobox::onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
+void Combobox::onRepaint(graph_t* g, XTheme* theme, const grect_t& rDev) {
+	grect_t r = kitLogicalRect(rDev);
 	if(hasStyle())
-		paintStyle(g, theme, r, false);
+		paintStyle(g, theme, rDev, false);
 	const Style* s = computedStyle();
 	if(s == NULL || !s->hasBackground)
 		fillR(g, r.x, r.y, r.w, r.h, 8, C_SURFACE);
@@ -286,9 +289,10 @@ int Calendar::weekdayOf(int y, int m, int d) {
 	return (h + 6) % 7;
 }
 Calendar::Calendar(int y, int m, int d): year(y), month(m), day(d) { alpha = true; }
-void Calendar::onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
+void Calendar::onRepaint(graph_t* g, XTheme* theme, const grect_t& rDev) {
+	grect_t r = kitLogicalRect(rDev);
 	if(hasStyle())
-		paintStyle(g, theme, r, false);
+		paintStyle(g, theme, rDev, false);
 	const Style* s = computedStyle();
 	if(s == NULL || !s->hasBackground)
 		fillR(g, r.x, r.y, r.w, r.h, 12, C_SURFACE);
@@ -340,15 +344,15 @@ void Calendar::onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
 bool Calendar::onMouse(xevent_t* ev) {
 	if(ev->state != MOUSE_STATE_CLICK)
 		return Widget::onMouse(ev);
-	gpos_t p = getInsidePos(ev->value.mouse.x, ev->value.mouse.y);
+	gpos_t p = kitInsidePos(this, ev);
 	if(p.y < 30 && p.y >= 4) {
-		if(p.x >= area.w - 50 && p.x < area.w - 30) {
+		if(p.x >= kitLogical(area.w) - 50 && p.x < kitLogical(area.w) - 30) {
 			month--;
 			if(month < 1) { month = 12; year--; }
 			update();
 			return true;
 		}
-		if(p.x >= area.w - 30) {
+		if(p.x >= kitLogical(area.w) - 30) {
 			month++;
 			if(month > 12) { month = 1; year++; }
 			update();
@@ -356,9 +360,9 @@ bool Calendar::onMouse(xevent_t* ev) {
 		}
 	}
 	int pad = 8;
-	int cellW = (area.w - pad * 2) / 7;
+	int cellW = (kitLogical(area.w) - pad * 2) / 7;
 	int y0 = 34;
-	int cellH = (area.h - 34 - pad - 14) / 6;
+	int cellH = (kitLogical(area.h) - 34 - pad - 14) / 6;
 	if(cellH > 26) cellH = 26;
 	if(p.y >= y0 + 14) {
 		int col = (p.x - pad) / cellW;
@@ -399,9 +403,10 @@ public:
 } /* anonymous namespace */
 
 DatePicker::DatePicker(int y, int m, int d): year(y), month(m), day(d) { alpha = true; }
-void DatePicker::onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
+void DatePicker::onRepaint(graph_t* g, XTheme* theme, const grect_t& rDev) {
+	grect_t r = kitLogicalRect(rDev);
 	if(hasStyle())
-		paintStyle(g, theme, r, false);
+		paintStyle(g, theme, rDev, false);
 	const Style* s = computedStyle();
 	if(s == NULL || !s->hasBackground)
 		fillR(g, r.x, r.y, r.w, r.h, 8, C_SURFACE);
@@ -451,7 +456,7 @@ bool DatePicker::onMouse(xevent_t* ev) {
 				if(h->catcher != NULL) h->catcher->hide();
 				if(onChange) onChange(year, month, day);
 			});
-			h->cal->fix(260, 220);
+			h->cal->fix(kitPx(260), kitPx(220));
 			rc->addOverlay(h->catcher);
 			h->catcher->setArea(0, 0, rc->getRootArea(false).w, rc->getRootArea(false).h);
 			h->catcher->hide();
@@ -462,13 +467,14 @@ bool DatePicker::onMouse(xevent_t* ev) {
 		grect_t oa = getRootArea(false);
 		gpos_t rp = getRootContainer()->getRootPos();
 		int px = oa.x - rp.x;
-		int py = oa.y - rp.y + oa.h + 4;
-		if(py + 220 > ra.h)
-			py = oa.y - rp.y - 224;
+		int py = oa.y - rp.y + oa.h + kitPx(4);
+		int pw = kitPx(260), ph = kitPx(220);
+		if(py + ph > ra.h)
+			py = oa.y - rp.y - ph - kitPx(4);
 		if(py < 0) py = 0;
-		if(px + 260 > ra.w) px = ra.w - 264;
+		if(px + pw > ra.w) px = ra.w - pw - kitPx(4);
 		if(px < 0) px = 0;
-		h->cal->setArea(px, py, 260, 220);
+		h->cal->setArea(px, py, pw, ph);
 		h->cal->setDate(year, month, day);
 		h->catcher->show();
 		h->cal->show();
@@ -482,9 +488,10 @@ bool DatePicker::onMouse(xevent_t* ev) {
 /* ------------------------------------------------------------------ */
 TimeField::TimeField(int h, int m, int s): hour(h), minute(m), second(s) { alpha = true; }
 void TimeField::changed() { if(onChange) onChange(hour, minute, second); }
-void TimeField::onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
+void TimeField::onRepaint(graph_t* g, XTheme* theme, const grect_t& rDev) {
+	grect_t r = kitLogicalRect(rDev);
 	if(hasStyle())
-		paintStyle(g, theme, r, false);
+		paintStyle(g, theme, rDev, false);
 	const Style* s = computedStyle();
 	if(s == NULL || !s->hasBackground)
 		fillR(g, r.x, r.y, r.w, r.h, 8, C_SURFACE);
@@ -510,13 +517,13 @@ void TimeField::onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
 bool TimeField::onMouse(xevent_t* ev) {
 	if(ev->state != MOUSE_STATE_CLICK)
 		return Widget::onMouse(ev);
-	gpos_t p = getInsidePos(ev->value.mouse.x, ev->value.mouse.y);
-	int boxW = (area.w - 28) / 3;
+	gpos_t p = kitInsidePos(this, ev);
+	int boxW = (kitLogical(area.w) - 28) / 3;
 	if(boxW > 62) boxW = 62;
 	for(int i = 0; i < 3; i++) {
 		int bx = 8 + i * (boxW + 8);
 		if(p.x >= bx && p.x < bx + boxW) {
-			bool up = p.y < area.h / 2;
+			bool up = p.y < kitLogical(area.h) / 2;
 			int dir = up ? 1 : -1;
 			if(i == 0) hour = (hour + dir + 24) % 24;
 			else if(i == 1) minute = (minute + dir + 60) % 60;
@@ -557,9 +564,10 @@ uint32_t ColorPicker::getColor() const {
 		return colors[selected];
 	return 0;
 }
-void ColorPicker::onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
+void ColorPicker::onRepaint(graph_t* g, XTheme* theme, const grect_t& rDev) {
+	grect_t r = kitLogicalRect(rDev);
 	if(hasStyle())
-		paintStyle(g, theme, r, false);
+		paintStyle(g, theme, rDev, false);
 	int gap = 8;
 	int sw = 26;
 	int cols = (r.w - 8 + gap) / (sw + gap);
@@ -581,9 +589,9 @@ void ColorPicker::onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
 bool ColorPicker::onMouse(xevent_t* ev) {
 	if(ev->state != MOUSE_STATE_CLICK)
 		return Widget::onMouse(ev);
-	gpos_t p = getInsidePos(ev->value.mouse.x, ev->value.mouse.y);
+	gpos_t p = kitInsidePos(this, ev);
 	int gap = 8, sw = 26;
-	int cols = (area.w - 8 + gap) / (sw + gap);
+	int cols = (kitLogical(area.w) - 8 + gap) / (sw + gap);
 	if(cols < 1) cols = 1;
 	int col = (p.x - 4) / (sw + gap);
 	int row = (p.y - 4) / (sw + gap);
@@ -646,9 +654,10 @@ void SpeechButton::doTimer(uint32_t fps, uint32_t steps) {
 	}
 	Widget::doTimer(fps, steps);
 }
-void SpeechButton::onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
+void SpeechButton::onRepaint(graph_t* g, XTheme* theme, const grect_t& rDev) {
+	grect_t r = kitLogicalRect(rDev);
 	if(hasStyle())
-		paintStyle(g, theme, r, false);
+		paintStyle(g, theme, rDev, false);
 	const Style* s = computedStyle();
 	uint32_t bg = (s != NULL && s->hasBackground) ? s->background :
 			(recording ? C_ROSE : C_INDIGO);
@@ -676,9 +685,10 @@ bool SpeechButton::onMouse(xevent_t* ev) {
 /* Settings                                                            */
 /* ------------------------------------------------------------------ */
 Settings::Settings() { alpha = true; }
-void Settings::onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
+void Settings::onRepaint(graph_t* g, XTheme* theme, const grect_t& rDev) {
+	grect_t r = kitLogicalRect(rDev);
 	if(hasStyle())
-		paintStyle(g, theme, r, false);
+		paintStyle(g, theme, rDev, false);
 	const Style* s = computedStyle();
 	if(s == NULL || !s->hasBackground)
 		fillR(g, r.x, r.y, r.w, r.h, 12, C_SURFACE);
@@ -713,7 +723,7 @@ void Settings::onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
 bool Settings::onMouse(xevent_t* ev) {
 	if(ev->state != MOUSE_STATE_CLICK)
 		return Widget::onMouse(ev);
-	gpos_t p = getInsidePos(ev->value.mouse.x, ev->value.mouse.y);
+	gpos_t p = kitInsidePos(this, ev);
 	int idx = p.y / 56;
 	if(idx < 0 || idx >= (int)rows.size())
 		return true;
@@ -738,9 +748,10 @@ void Questionnaire::addQuestion(const string& title, const vector<string>& optio
 	answers.push_back(-1);
 	update();
 }
-void Questionnaire::onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
+void Questionnaire::onRepaint(graph_t* g, XTheme* theme, const grect_t& rDev) {
+	grect_t r = kitLogicalRect(rDev);
 	if(hasStyle())
-		paintStyle(g, theme, r, false);
+		paintStyle(g, theme, rDev, false);
 	const Style* s = computedStyle();
 	if(s == NULL || !s->hasBackground)
 		fillR(g, r.x, r.y, r.w, r.h, 12, C_SURFACE);
@@ -784,7 +795,7 @@ bool Questionnaire::onMouse(xevent_t* ev) {
 		return Widget::onMouse(ev);
 	if(questions.empty())
 		return true;
-	gpos_t p = getInsidePos(ev->value.mouse.x, ev->value.mouse.y);
+	gpos_t p = kitInsidePos(this, ev);
 	int idx = current;
 	if(idx < 0) idx = 0;
 	if(idx >= (int)questions.size()) idx = (int)questions.size() - 1;

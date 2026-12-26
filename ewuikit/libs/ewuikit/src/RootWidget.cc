@@ -5,6 +5,10 @@ namespace Ewok {
 
 RootWidget::RootWidget() {
 	dark = false;
+	reducedMotion = false;
+	rtl = false;
+	printMode = false;
+	forcedColors = false;
 	palette = StyleTheme::defaults(false);
 	doRefresh = false;
 	focusedWidget = NULL;
@@ -213,4 +217,24 @@ bool RootWidget::sendEvent(xevent_t* ev) {
 	return ret;
 }
 
+
+void RootWidget::setStyleReducedMotion(bool value) {
+	reducedMotion = value;
+	markFull();
+}
+
+void RootWidget::setStyleRtl(bool value) {
+	rtl = value;
+	markFull();
+}
+
+void RootWidget::setStylePrintMode(bool value) {
+	printMode = value;
+	markFull();
+}
+
+void RootWidget::setStyleForcedColors(bool value) {
+	forcedColors = value;
+	markFull();
+}
 }

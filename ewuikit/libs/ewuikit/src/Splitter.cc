@@ -1,6 +1,7 @@
 #include <ewui/Splitter.h>
 #include <ewui/Container.h>
 #include <ewui/RootWidget.h>
+#include <x++/X.h>
 
 namespace Ewok {
 
@@ -11,12 +12,12 @@ void Splitter::onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
 
 	if(!horizontal) {
 		int dx = (r.w - barSize)/2;
-		graph_draw_dot_pattern(g, r.x+dx, r.y, barSize, r.h, theme->basic.bgColor, theme->basic.fgColor, 1, 1);
+		graph_draw_dot_pattern(g, r.x+dx, r.y, barSize, r.h, theme->basic.bgColor, theme->basic.fgColor, X::hidpiSize(1), X::hidpiSize(1));
 		graph_box_3d(g, r.x+dx, r.y, barSize, r.h, d, b);
 	}
 	else {
 		int dy = (r.h - barSize)/2;
-		graph_draw_dot_pattern(g, r.x, r.y+dy, r.w, barSize, theme->basic.bgColor, theme->basic.fgColor, 1, 1);
+		graph_draw_dot_pattern(g, r.x, r.y+dy, r.w, barSize, theme->basic.bgColor, theme->basic.fgColor, X::hidpiSize(1), X::hidpiSize(1));
 		graph_box_3d(g, r.x, r.y+dy, r.w, barSize, d, b);
 	}
 
@@ -134,9 +135,9 @@ void Splitter::attach(Widget* wd, bool after) {
 
 Splitter::Splitter() {
 	last_mouse_down = 0;
-	width = 8;
-	barSize = 16;
-	step = 8;
+	width = X::hidpiSize(8);
+	barSize = X::hidpiSize(16);
+	step = X::hidpiSize(8);
 	horizontal = false;
 	attachedAfter = false;
 	attachedWidget = NULL;

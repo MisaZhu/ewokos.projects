@@ -11,6 +11,10 @@ class RootWidget: public Container {
 	WidgetWin* xwin;
 	bool doRefresh;
 	bool dark;
+	bool reducedMotion;
+	bool rtl;
+	bool printMode;
+	bool forcedColors;
 	StyleTheme palette;
 	Widget* focusedWidget;
 	Widget* dragedWidget;
@@ -36,6 +40,14 @@ public:
 	void setStyleTheme(bool value, const StyleTheme* colors = NULL);
 	bool isStyleDark() const { return dark; }
 	const StyleTheme* styleTheme() const { return &palette; }
+	void setStyleReducedMotion(bool value);
+	bool isStyleReducedMotion() const { return reducedMotion; }
+	void setStyleRtl(bool value);
+	bool isStyleRtl() const { return rtl; }
+	void setStylePrintMode(bool value);
+	bool isStylePrintMode() const { return printMode; }
+	void setStyleForcedColors(bool value);
+	bool isStyleForcedColors() const { return forcedColors; }
 
 	RootWidget* getRoot(void);
 	inline WidgetWin* getWin() { return xwin; }

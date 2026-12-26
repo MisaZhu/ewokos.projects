@@ -1,6 +1,7 @@
 #include <ewui/Scroller.h>
 #include <ewui/Scrollable.h>
 #include <x++/XTheme.h>
+#include <x++/X.h>
 
 namespace Ewok {
 
@@ -17,31 +18,32 @@ void Scroller::drawPos(graph_t* g, XTheme* theme, const grect_t& r) {
 void Scroller::onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
 	drawBG(g, theme, r);
 	grect_t pos_r;
+	int b1 = X::hidpiSize(1), b2 = X::hidpiSize(2), minKnob = X::hidpiSize(4);
 	if(horizontal) {
-		pos_r.h = r.h-2;
-		pos_r.y = r.y+1;
+		pos_r.h = r.h - b2;
+		pos_r.y = r.y + b1;
 
 		pos_r.w = r.w * ((float)scrollW/range);
-		if(pos_r.w < 4)
-			pos_r.w = 4;
+		if(pos_r.w < minKnob)
+			pos_r.w = minKnob;
 
 		pos_r.x = r.x + r.w * ((float)pos/range);
 		if(pos_r.x >= (r.x+r.w-pos_r.w))
-			pos_r.x = r.x+r.w-pos_r.w-1;
+			pos_r.x = r.x+r.w-pos_r.w-b1;
 		if(pos_r.x < 0)
 			pos_r.x = 0;
 	}
 	else {
-		pos_r.w = r.w-2;
-		pos_r.x = r.x+1;
+		pos_r.w = r.w - b2;
+		pos_r.x = r.x + b1;
 
 		pos_r.h = r.h * ((float)scrollW/range);
-		if(pos_r.h < 4)
-			pos_r.h = 4;
+		if(pos_r.h < minKnob)
+			pos_r.h = minKnob;
 
 		pos_r.y = r.y + r.h * ((float)pos/range);
 		if(pos_r.y >= (r.y+r.h-pos_r.h))
-			pos_r.y = r.y+r.h-pos_r.h-1;
+			pos_r.y = r.y+r.h-pos_r.h-b1;
 		if(pos_r.y < 0)
 			pos_r.y = 0;
 	}

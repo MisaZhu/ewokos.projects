@@ -1,4 +1,5 @@
 #include <ewui/Radio.h>
+#include <x++/X.h>
 #include <ewui/ControlUtil.h>
 #include <ewui/RootWidget.h>
 #include <ewoksys/keydef.h>
@@ -81,9 +82,9 @@ void Radio::onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
 		paintStyle(g, theme, r, false);
 	const Style* s = computedStyle();
 	int availH = r.h - ControlUtil::insetTop(s) - ControlUtil::insetBottom(s);
-	int dia = availH - 4;
-	if(dia > 20) dia = 20;
-	if(dia < 8) dia = 8;
+	int dia = availH - X::hidpiSize(4);
+	if(dia > X::hidpiSize(20)) dia = X::hidpiSize(20);
+	if(dia < X::hidpiSize(8)) dia = X::hidpiSize(8);
 	int x = r.x + ControlUtil::insetLeft(s);
 	int y = r.y + (r.h - dia) / 2;
 	int radius = dia / 2;
@@ -93,14 +94,14 @@ void Radio::onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
 			(theme != NULL ? theme->basic.fgColor : 0xff000000));
 	uint32_t fill = theme != NULL ? theme->basic.bgColor : 0xffffffff;
 	graph_fill_circle(g, x + radius, y + radius, radius, fill);
-	graph_circle(g, x + radius, y + radius, radius, 1, ring);
+	graph_circle(g, x + radius, y + radius, radius, X::hidpiSize(1), ring);
 	if(checked) {
 		int dot = radius / 2;
-		if(dot < 2) dot = 2;
+		if(dot < X::hidpiSize(2)) dot = X::hidpiSize(2);
 		graph_fill_circle(g, x + radius, y + radius, dot, accent);
 	}
 	if(!label.empty()) {
-		int tx = x + dia + 8;
+		int tx = x + dia + X::hidpiSize(8);
 		grect_t tr = {tx, r.y + ControlUtil::insetTop(s), r.x + r.w - ControlUtil::insetRight(s) - tx,
 			r.h - ControlUtil::insetTop(s) - ControlUtil::insetBottom(s)};
 		ControlUtil::drawText(g, theme, tr, label.c_str(), s,

@@ -1,4 +1,5 @@
 #include <ewui/Grid.h>
+#include <x++/X.h>
 #include <ewoksys/basic_math.h>
 #include <ewoksys/keydef.h>
 
@@ -51,8 +52,8 @@ void Grid::onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
 }
 
 Grid::Grid() {
-	itemW = 32;
-	itemH = 32;
+	itemW = X::hidpiSize(32);
+	itemH = X::hidpiSize(32);
 	cols = 1;
 	rows = 1;
 	last_mouse_down = 0;

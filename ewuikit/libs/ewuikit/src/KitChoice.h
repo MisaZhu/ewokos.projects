@@ -58,13 +58,14 @@ public:
 	int rowH() const { return 28; }
 	int headerH() const { return searchable ? 34 : 0; }
 	int drawnCount() const {
-		if(area.h <= headerH()) return 0;
-		int n = (area.h - headerH() - 8) / rowH();
+		if(kitLogical(area.h) <= headerH()) return 0;
+		int n = (kitLogical(area.h) - headerH() - 8) / rowH();
 		if(n < 1) n = 1;
 		if(n > (int)filtered.size()) n = (int)filtered.size();
 		return n;
 	}
-	void onRepaint(graph_t* g, XTheme* theme, const grect_t& r) override {
+	void onRepaint(graph_t* g, XTheme* theme, const grect_t& rDev) override {
+		grect_t r = kitLogicalRect(rDev);
 		fillR(g, r.x, r.y, r.w, r.h, 10, 0xffffffff);
 		strokeR(g, r.x, r.y, r.w, r.h, 10, 1, C_LINE);
 		int y = r.y + 4;
@@ -114,7 +115,7 @@ public:
 		if(cb) cb(idx);
 	}
 	bool onMouse(xevent_t* ev) override {
-		gpos_t p = getInsidePos(ev->value.mouse.x, ev->value.mouse.y);
+		gpos_t p = kitInsidePos(this, ev);
 		if(ev->state == MOUSE_STATE_MOVE) {
 			if(ev->value.mouse.button == MOUSE_BUTTON_SCROLL_UP) {
 				scrollY -= rowH();
@@ -123,7 +124,7 @@ public:
 				return true;
 			}
 			if(ev->value.mouse.button == MOUSE_BUTTON_SCROLL_DOWN) {
-				int maxS = (int)filtered.size() * rowH() - (area.h - headerH() - 8);
+				int maxS = (int)filtered.size() * rowH() - (kitLogical(area.h) - headerH() - 8);
 				if(maxS < 0) maxS = 0;
 				scrollY += rowH();
 				if(scrollY > maxS) scrollY = maxS;
@@ -256,28 +257,32 @@ public:
 		int want = headerH + (int)items.size() * rowH + 10;
 		if(want > 220) want = 220;
 		if(want < headerH + rowH + 6) want = headerH + rowH + 6;
-		grect_t wa = root->getRootArea(false);
-		grect_t oa = owner->getRootArea(false);
-		gpos_t rp = owner->getRootContainer() != NULL ? owner->getRootContainer()->getRootPos() : gpos_t{0, 0};
-		int px = oa.x - rp.x;
-		int pyBelow = oa.y - rp.y + oa.h + 4;
-		int below = wa.y + wa.h - (oa.y + oa.h) - 6;
+		grect_t waDev = root->getRootArea(false);
+		grect_t oaDev = owner->getRootArea(false);
+		gpos_t rpDev = owner->getRootContainer() != NULL ? owner->getRootContainer()->getRootPos() : gpos_t{0, 0};
+		grect_t wa = kitLogicalRect(waDev);
+		int oax = kitLogical(oaDev.x), oay = kitLogical(oaDev.y);
+		int oaw = kitLogical(oaDev.w), oah = kitLogical(oaDev.h);
+		int rpx = kitLogical(rpDev.x), rpy = kitLogical(rpDev.y);
+		int px = oax - rpx;
+		int pyBelow = oay - rpy + oah + 4;
+		int below = wa.y + wa.h - (oay + oah) - 6;
 		int ph = want;
 		int py = pyBelow;
 		if(ph > below) {
-			int above = oa.y - wa.y - 6;
+			int above = oay - wa.y - 6;
 			if(above > below) {
 				ph = want > above ? above : want;
-				py = oa.y - rp.y - ph - 4;
+				py = oay - rpy - ph - 4;
 			}
 			else if(below > headerH + rowH + 6) {
 				ph = below;
 			}
 		}
-		int pw = oa.w > 180 ? oa.w : 180;
+		int pw = oaw > 180 ? oaw : 180;
 		if(pw > wa.w - 8) pw = wa.w - 8;
-		popup->setArea(px, py, pw, ph);
-		catcher->setArea(0, 0, wa.w, wa.h);
+		popup->setArea(kitPx(px), kitPx(py), kitPx(pw), kitPx(ph));
+		catcher->setArea(0, 0, waDev.w, waDev.h);
 		catcher->show();
 		popup->show();
 		if(searchable)

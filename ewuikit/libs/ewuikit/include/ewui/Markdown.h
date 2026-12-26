@@ -15,6 +15,10 @@ namespace Ewok {
  * the FreeType/graph stack; content scrolls with the wheel, pointer drag,
  * the built-in scrollbar, or arrow keys / Home / End when focused.
  */
+/* Convert Markdown to an HTML fragment using the same CommonMark/GFM parser
+ * as the Markdown widget (used by WebView::loadMarkdown). */
+std::string markdownToHtml(const std::string& text);
+
 class Markdown: public Scrollable {
 public:
 	Markdown(const std::string& text = "");

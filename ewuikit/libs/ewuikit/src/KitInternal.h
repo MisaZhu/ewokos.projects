@@ -44,6 +44,114 @@ static const uint32_t C_ROSE_D = 0xffbe123c;
 static const uint32_t C_ROSE_L = 0xfffff1f2;
 static const uint32_t C_VIOLET = 0xff8b5cf6;
 
+/* ------------------------------------------------------------------ */
+/* HiDPI logical coordinate layer                                      */
+/*                                                                    */
+/* EWUI Kit components paint in logical pixels (the same constants    */
+/* used in the original 1x design). Widget rects and child areas are  */
+/* physical pixels; onRepaint converts r to logical coordinates and   */
+/* the drawing primitives below scale them back to device pixels via  */
+/* X::hidpiSize(). Mouse positions and hit areas use logical units    */
+/* as well.                                                            */
+/* ------------------------------------------------------------------ */
+inline int kitPx(int v) {
+	return X::hidpiSize(v);
+}
+
+inline int kitLogical(int v) {
+	float ratio = x_hidpi_ratio();
+	if(!(ratio > 0.0f) || ratio == 1.0f)
+		return v;
+	float f = (float)v / ratio;
+	return (int)(f >= 0 ? f + 0.5f : f - 0.5f);
+}
+
+inline grect_t kitLogicalRect(const grect_t& r) {
+	grect_t out;
+	out.x = kitLogical(r.x);
+	out.y = kitLogical(r.y);
+	out.w = kitLogical(r.w);
+	out.h = kitLogical(r.h);
+	return out;
+}
+
+/* Style font sizes are resolved to device pixels by Style::resolve(); Kit
+   drawing works in logical pixels, so convert styled sizes back. */
+inline int kitFontSize(const Style* s, int fallback) {
+	if(s != NULL && s->fontSize > 0)
+		return kitLogical(s->fontSize);
+	return fallback;
+}
+
+inline void kitGraphFillRect(graph_t* g, int32_t x, int32_t y, int32_t w, int32_t h, uint32_t color) {
+	graph_fill_rect(g, kitPx(x), kitPx(y), kitPx(w), kitPx(h), color);
+}
+
+inline void kitGraphSetClip(graph_t* g, int x, int y, int w, int h) {
+	graph_set_clip(g, kitPx(x), kitPx(y), kitPx(w), kitPx(h));
+}
+
+inline void kitGraphWLine(graph_t* g, int32_t x1, int32_t y1, int32_t x2, int32_t y2,
+		uint32_t w, uint32_t color) {
+	uint32_t tw = (uint32_t)(w > 0 ? kitPx((int)w) : 1);
+	if(tw < 1) tw = 1;
+	graph_wline(g, kitPx(x1), kitPx(y1), kitPx(x2), kitPx(y2), tw, color);
+}
+
+inline void kitGraphFillCircle(graph_t* g, int32_t x, int32_t y, int32_t radius, uint32_t color) {
+	graph_fill_circle(g, kitPx(x), kitPx(y), kitPx(radius), color);
+}
+
+inline void kitGraphArc(graph_t* g, int32_t x, int32_t y, int32_t radius, int32_t rw,
+		float start_angle, float end_angle, uint32_t color) {
+	int trw = rw > 0 ? kitPx(rw) : 1;
+	if(trw < 1) trw = 1;
+	graph_arc(g, kitPx(x), kitPx(y), kitPx(radius), trw, start_angle, end_angle, color);
+}
+
+inline void kitGraphPixelArgbRaw(graph_t* g, int32_t x, int32_t y,
+		uint8_t a, uint8_t r, uint8_t gr, uint8_t b) {
+	graph_pixel_argb_raw(g, kitPx(x), kitPx(y), a, r, gr, b);
+}
+
+inline void kitGraphDrawUnicodeFontEx(graph_t* g, int32_t x, int32_t y, uint32_t c,
+		font_t* font, uint32_t size, uint32_t color, int bold, int italic,
+		uint32_t* w, uint32_t* h) {
+	uint32_t devW = 0, devH = 0;
+	graph_draw_unicode_font_ex(g, kitPx(x), kitPx(y), c, font,
+			(uint32_t)(size > 0 ? kitPx((int)size) : 0), color, bold, italic,
+			w != NULL ? &devW : NULL, h != NULL ? &devH : NULL);
+	if(w != NULL) *w = (uint32_t)(kitLogical((int)devW) > 0 ? kitLogical((int)devW) : 0);
+	if(h != NULL) *h = (uint32_t)(kitLogical((int)devH) > 0 ? kitLogical((int)devH) : 0);
+}
+
+inline void kitFillRound(graph_t* g, int x, int y, int w, int h, int radius, uint32_t color) {
+	ControlUtil::fillRound(g, kitPx(x), kitPx(y), kitPx(w), kitPx(h), kitPx(radius), color);
+}
+
+inline void kitStrokeRound(graph_t* g, int x, int y, int w, int h, int radius, int th, uint32_t color) {
+	int tt = th > 0 ? kitPx(th) : 1;
+	if(tt < 1) tt = 1;
+	ControlUtil::contourRound(g, kitPx(x), kitPx(y), kitPx(w), kitPx(h), kitPx(radius), tt, color);
+}
+
+/* Logical-event helpers: convert an event's physical widget-local position
+   to logical coordinates and expose the logical widget size. */
+inline gpos_t kitInsidePos(Widget* w, xevent_t* ev) {
+	gpos_t p = w->getInsidePos(ev->value.mouse.x, ev->value.mouse.y);
+	p.x = kitLogical(p.x);
+	p.y = kitLogical(p.y);
+	return p;
+}
+
+#define graph_fill_rect kitGraphFillRect
+#define graph_set_clip kitGraphSetClip
+#define graph_wline kitGraphWLine
+#define graph_fill_circle kitGraphFillCircle
+#define graph_arc kitGraphArc
+#define graph_pixel_argb_raw kitGraphPixelArgbRaw
+#define graph_draw_unicode_font_ex kitGraphDrawUnicodeFontEx
+
 struct Metrics {
 	int ascent;
 	int descent;
@@ -78,7 +186,7 @@ inline int utf8Decode(const char* s, uint32_t& cp) {
 	return len;
 }
 
-/* Cached face metrics for a font at size. */
+/* Cached face metrics for a font at logical size (converted to logical). */
 inline Metrics fontMetrics(font_t* ft, int size) {
 	static std::map<int, Metrics> cache;
 	if(size < 1)
@@ -88,9 +196,11 @@ inline Metrics fontMetrics(font_t* ft, int size) {
 		return it->second;
 	Metrics m;
 	face_info_t f;
-	if(ft != NULL && font_get_face(ft, (uint32_t)size, &f) == 0 && f.height > 0) {
-		m.ascent = f.ascender / 64;
-		m.height = (int)(f.height / 64);
+	int devSize = kitPx(size);
+	if(devSize < 1) devSize = 1;
+	if(ft != NULL && font_get_face(ft, (uint32_t)devSize, &f) == 0 && f.height > 0) {
+		m.ascent = kitLogical((int)(f.ascender / 64));
+		m.height = kitLogical((int)(f.height / 64));
 		if(m.ascent <= 0)
 			m.ascent = (size * 4) / 5;
 		if(m.height <= m.ascent)
@@ -120,7 +230,9 @@ inline int textW(const std::string& s, int size) {
 	font_t* ft = font();
 	if(ft == NULL)
 		return (int)s.size() * size / 2;
-	int w = 0;
+	int devW = 0;
+	int devSize = kitPx(size);
+	if(devSize < 1) devSize = 1;
 	const char* p = s.c_str();
 	while(*p != 0) {
 		uint32_t cp = 0;
@@ -128,11 +240,11 @@ inline int textW(const std::string& s, int size) {
 		if(len <= 0)
 			break;
 		uint32_t cw = 0;
-		font_char_size(cp, ft, (uint32_t)size, &cw, NULL);
-		w += (int)cw;
+		font_char_size(cp, ft, (uint32_t)devSize, &cw, NULL);
+		devW += (int)cw;
 		p += len;
 	}
-	return w;
+	return kitLogical(devW);
 }
 
 inline void text(graph_t* g, const std::string& s, int x, int yTop, int size,
@@ -173,13 +285,13 @@ inline void fillR(graph_t* g, int x, int y, int w, int h, int radius, uint32_t c
 	if(w <= 0 || h <= 0)
 		return;
 	if(radius > 1)
-		ControlUtil::fillRound(g, x, y, w, h, radius, color);
+		kitFillRound(g, x, y, w, h, radius, color);
 	else
 		graph_fill_rect(g, x, y, w, h, color);
 }
 
 inline void strokeR(graph_t* g, int x, int y, int w, int h, int radius, int th, uint32_t color) {
-	ControlUtil::contourRound(g, x, y, w, h, radius, th, color);
+	kitStrokeRound(g, x, y, w, h, radius, th, color);
 }
 
 inline uint32_t mix(uint32_t a, uint32_t b, int pct) {

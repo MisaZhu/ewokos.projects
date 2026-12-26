@@ -1,4 +1,5 @@
 #include <ewui/Scrollable.h>
+#include <x++/X.h>
 #include <ewui/Container.h>
 #include <ewoksys/basic_math.h>
 #include <x++/XTheme.h>
@@ -77,7 +78,7 @@ Scrollable::Scrollable() {
 	scrollerV = NULL;
 	scrollerH = NULL;
 	defaultScrollType = SCROLL_TYPE_V;
-	dragStep = 8;
+	dragStep = X::hidpiSize(8);
 }
 
 bool Scrollable::onMouse(xevent_t* ev) {

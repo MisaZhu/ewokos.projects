@@ -1,4 +1,5 @@
 #include <ewui/TitleBar.h>
+#include <x++/X.h>
 #include <ewui/ControlUtil.h>
 #include <ewui/RootWidget.h>
 using namespace Ewok;
@@ -13,7 +14,7 @@ void TitleBar::onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
 		paintStyle(g, theme, r, false);
 	else if(theme != NULL) {
 		graph_fill_rect(g, r.x, r.y, r.w, r.h, theme->basic.bgColor);
-		graph_fill_rect(g, r.x, r.y + r.h - 1, r.w, 1, theme->basic.fgDisableColor);
+		graph_fill_rect(g, r.x, r.y + r.h - X::hidpiSize(1), r.w, X::hidpiSize(1), theme->basic.fgDisableColor);
 	}
 	const Style* s = computedStyle();
 	int left = ControlUtil::insetLeft(s);
@@ -26,11 +27,12 @@ void TitleBar::onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
 				FONT_ALIGN_LEFT | FONT_ALIGN_V_CENTER, disabled);
 	if(!subtitle.empty()) {
 		int size = ControlUtil::fontSize(s, theme);
-		int subSize = size > 4 ? size - 2 : size;
+		int subSize = size > 4 ? size - X::hidpiSize(2) : size;
 		int titleW = 0;
 		if(theme != NULL && theme->getFont() != NULL)
 			font_text_size(title.c_str(), theme->getFont(), size, (uint32_t*)&titleW, NULL);
-		grect_t sr = {x + titleW + 16, tr.y, tr.w - titleW - 16, tr.h};
+		int gap = X::hidpiSize(16);
+		grect_t sr = {x + titleW + gap, tr.y, tr.w - titleW - gap, tr.h};
 		uint32_t ink = ControlUtil::textColor(s, theme, disabled);
 		uint32_t c = ControlUtil::withOpacity(ink, 70);
 		if(theme != NULL && theme->getFont() != NULL && sr.w > 0)
