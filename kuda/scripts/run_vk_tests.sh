@@ -3,6 +3,7 @@
 # fallback, and quantized packed_ops suites.
 #
 # Environment variables:
+#   KUDA_VK_INCLUDE=...   Vulkan header root (default: ../vulkan/include)
 #   KUDA_SANITIZE=1       build with -fsanitize=address,undefined
 #   KUDA_VK_DEVICE=...    select Vulkan physical device by index, name, or PCI ID
 #   KUDA_VK_LIB=...       override Vulkan loader library path
@@ -12,6 +13,7 @@ set -eu
 cd "$(dirname "$0")/.."
 ROOT=$(pwd)
 KUDACC_DIR="$ROOT/../kudacc"
+VK_HDR_DIR=${KUDA_VK_INCLUDE:-"$ROOT/../vulkan/include"}
 BUILD=${BUILD_DIR:-/tmp/kuda-vk-host-tests}
 CC=${CC:-cc}
 REQUIRE_GPU=${KUDA_VK_REQUIRE_GPU:-0}
@@ -31,6 +33,20 @@ case "$(uname)" in
     *)     DL_LIBS="" ;;
 esac
 
+VK_INC_ARGS=""
+if [ -f "$VK_HDR_DIR/vulkan/vulkan.h" ]; then
+    VK_INC_ARGS="-I$VK_HDR_DIR"
+elif [ -n "${KUDA_VK_INCLUDE:-}" ]; then
+    echo "ERROR: $KUDA_VK_INCLUDE/vulkan/vulkan.h not found (KUDA_VK_INCLUDE)" >&2
+    exit 1
+elif [ -n "${VULKAN_SDK:-}" ] && [ -f "$VULKAN_SDK/include/vulkan/vulkan.h" ]; then
+    VK_INC_ARGS="-I$VULKAN_SDK/include"
+elif [ -f "/opt/homebrew/include/vulkan/vulkan.h" ]; then
+    VK_INC_ARGS="-I/opt/homebrew/include"
+elif [ -f "/usr/local/include/vulkan/vulkan.h" ]; then
+    VK_INC_ARGS="-I/usr/local/include"
+fi
+
 CFLAGS="-std=c11 -D_POSIX_C_SOURCE=200809L -DKUDA_VK -O2 -Wall -Wextra -Werror -Iinclude -Ilibs/kuda/include -Ilibs/kuda/src"
 LDFLAGS=""
 if [ "${KUDA_SANITIZE:-0}" = "1" ]; then
@@ -45,14 +61,25 @@ UNITS="api backend_sim backend_vk bsp_default cubin fatbin graph kfatbin launch 
 OBJS=""
 for unit in $UNITS; do
     obj="$BUILD/obj/$unit.o"
-    $CC $CFLAGS -c "libs/kuda/src/$unit.c" -o "$obj"
+    if [ -n "$VK_INC_ARGS" ]; then
+        $CC $CFLAGS "$VK_INC_ARGS" -c "libs/kuda/src/$unit.c" -o "$obj"
+    else
+        $CC $CFLAGS -c "libs/kuda/src/$unit.c" -o "$obj"
+    fi
     OBJS="$OBJS $obj"
 done
 
-$CC $CFLAGS tests/host/test_vk_backend.c $OBJS $LDFLAGS -lm $DL_LIBS \
-    -o "$BUILD/test_vk_backend"
-$CC $CFLAGS -Itests tests/packed_ops.c $OBJS $LDFLAGS -lm $DL_LIBS \
-    -o "$BUILD/packed_ops_vk"
+if [ -n "$VK_INC_ARGS" ]; then
+    $CC $CFLAGS "$VK_INC_ARGS" tests/host/test_vk_backend.c $OBJS $LDFLAGS -lm $DL_LIBS \
+        -o "$BUILD/test_vk_backend"
+    $CC $CFLAGS "$VK_INC_ARGS" -Itests tests/packed_ops.c $OBJS $LDFLAGS -lm $DL_LIBS \
+        -o "$BUILD/packed_ops_vk"
+else
+    $CC $CFLAGS tests/host/test_vk_backend.c $OBJS $LDFLAGS -lm $DL_LIBS \
+        -o "$BUILD/test_vk_backend"
+    $CC $CFLAGS -Itests tests/packed_ops.c $OBJS $LDFLAGS -lm $DL_LIBS \
+        -o "$BUILD/packed_ops_vk"
+fi
 
 # 1. Always verify zero-device / disabled-loader fallback to CPU simulation.
 KUDA_VK_DISABLE=1 "$BUILD/test_vk_backend" --expect-sim

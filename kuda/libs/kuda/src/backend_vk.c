@@ -34,16 +34,11 @@
 
 #define VK_NO_PROTOTYPES
 #if defined(__has_include)
-#if __has_include("../../../../vulkan/include/vulkan/vulkan.h")
-#include "../../../../vulkan/include/vulkan/vulkan.h"
-#elif __has_include(<vulkan/vulkan.h>)
+#if !__has_include(<vulkan/vulkan.h>)
+#error "Vulkan headers not found: pass -I<projects>/vulkan/include (or install system vulkan-headers)"
+#endif
+#endif
 #include <vulkan/vulkan.h>
-#else
-#error "Vulkan headers not found (expected projects/vulkan/include)"
-#endif
-#else
-#include "../../../../vulkan/include/vulkan/vulkan.h"
-#endif
 
 #include "internal.h"
 #include "kfatbin.h"
