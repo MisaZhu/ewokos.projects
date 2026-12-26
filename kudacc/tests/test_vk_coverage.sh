@@ -97,21 +97,22 @@ extern "C" __global__ void k_fp64(const float *a, float *b, int n)
 extern "C" __global__ void k_decl(const unsigned int *a, unsigned int *b, int n)
 {
     int i = threadIdx.x;
-    if (i < n) b[i] = __byte_perm(a[i], a[i], 0x3210u);
+    __syncwarp(0xffffu);
+    if (i < n) b[i] = a[i];
 }
 CU
 cat > "$work/mini.kernels" <<'LED'
 # synthetic vulkan ledger
 k_ok                             emit                       emit
 k_fp64                           diverge:fp64               diverge:fp64
-k_decl                           decline:inline_ptx         decline:inline_ptx
+k_decl                           decline:warp_sync          decline:warp_sync
 LED
 
 run_vk "$work/mini.cu" "$work/mini.kernels" 0 \
     "synthetic mirrored ledger passes" \
     "coverage vulkan: 1 emitted, 1 divergent (not supported), 1 registered declines"
 
-tamper "$work/mini.kernels" k_ok decline:inline_ptx "$work/m_demote.kernels"
+tamper "$work/mini.kernels" k_ok decline:warp_sync "$work/m_demote.kernels"
 run_vk "$work/mini.cu" "$work/m_demote.kernels" 1 \
     "emitted kernel marked decline fails" "ledger stale"
 
@@ -177,6 +178,41 @@ extern "C" __global__ void fence_atom(const int *x, int *h, int *q, int n)
 CU
 run_vk "$work/feats.cu" NONE 0 \
     "integer atomicAdd + __threadfence emit cleanly on vulkan"
+
+cat > "$work/prmt_dp4a.cu" <<'CU'
+extern "C" __global__ void prmt_dp4a_k(const unsigned int *a, const int *b,
+                                       int *out, unsigned int *uout, int n)
+{
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        unsigned int p = __byte_perm(a[i], a[i] ^ 0x80402010u, 0x9420u);
+        int s = __dp4a((int)p, b[i], 7);
+        s = __dp4a(p, b[i], s);
+        s = __dp4a(b[i], p, s);
+        char4 c4 = make_char4(1, -2, 3, -4);
+        uchar4 u4 = make_uchar4(5, 6, 7, 8);
+        s = __dp4a(c4, u4, s);
+        out[i] = s;
+        uout[i] = __dp4a(p, a[i], 3u);
+    }
+}
+CU
+run_vk "$work/prmt_dp4a.cu" NONE 0 \
+    "__byte_perm + __dp4a (ss/uu/su/us/char4/uchar4) emit cleanly on vulkan"
+
+cat > "$work/imma_only.cu" <<'CU'
+extern "C" __global__ void imma_only(unsigned int *out)
+{
+    unsigned int d0, d1, d2, d3;
+    asm volatile("mma.sync.aligned.m16n8k64.row.col.s32.u4.s4.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};"
+        : "=r"(d0), "=r"(d1), "=r"(d2), "=r"(d3)
+        : "r"(0u), "r"(0u), "r"(0u), "r"(0u), "r"(0u), "r"(0u), "r"(0u));
+    out[threadIdx.x] = d0 + d1 + d2 + d3;
+}
+CU
+run_vk "$work/imma_only.cu" NONE 1 \
+    "mma.sync without __byte_perm declines cleanly as inline_ptx on vulkan" \
+    "mma.sync not lowerable"
 
 cat > "$work/div.cu" <<'CU'
 extern "C" __global__ void div_shfl(const float *a, float *c, int n)
