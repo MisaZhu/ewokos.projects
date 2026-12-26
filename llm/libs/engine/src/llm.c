@@ -5425,6 +5425,7 @@ static void q4e_pf_destroy(void)
         pthread_mutex_unlock(&q4e_pf_mu);
         for (int i = 0; i < q4e_pf_nthreads; i++)
             pthread_join(q4e_pf_threads[i], NULL);
+        q4e_pf_nthreads = 0;
         q4e_pf_running = 0;
     }
     q4e_pf_fg_head = q4e_pf_fg_tail = NULL;
@@ -5438,7 +5439,15 @@ static void q4e_pf_destroy(void)
 static int q4e_pf_init(void)
 {
     const char *t = getenv("LLM_EXPERT_PF_THREADS");
+#ifdef LLM_HOST
     int nt = t ? atoi(t) : 2;
+#else
+    /* EwokOS routes VFS reads through the process-wide path, so worker
+     * threads doing their own fopen/fread/fclose race the main thread and
+     * make close ownership ambiguous; default to the synchronous inline
+     * prefetch on gguf->fp.  LLM_EXPERT_PF_THREADS can still opt in. */
+    int nt = t ? atoi(t) : 0;
+#endif
     if (nt < 0) nt = 0;
     if (nt > Q4E_PF_MAX_THREADS) nt = Q4E_PF_MAX_THREADS;
     q4e_pf_nthreads = nt;
@@ -5446,6 +5455,9 @@ static int q4e_pf_init(void)
     for (int i = 0; i < nt; i++) {
         if (pthread_create(&q4e_pf_threads[i], NULL, q4e_pf_worker, NULL)) {
             q4e_pf_nthreads = i;
+            /* mark running so destroy() stops and joins the threads that
+             * were already created instead of leaking them */
+            q4e_pf_running = 1;
             q4e_pf_destroy();
             return 0;
         }
