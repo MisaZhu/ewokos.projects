@@ -7,9 +7,9 @@
 ## 1. 目录结构
 
 ```
-projects/ewuikit/demo/markdownDemo/
+projects/ewuikit/apps/ewuikit_demos/markdownDemo/
 ├── markdownDemo.cc     # 应用入口：加载 res/demo.md 并放入 Markdown 控件
-├── Makefile            # 薄封装，共用 ../demo.mk，安装到 rootfs/apps/markdownDemo
+├── Makefile            # 薄封装，共用 ../../demo.mk，安装到 rootfs/apps/ewuikit_demos/markdownDemo
 ├── res/
 │   ├── demo.md         # 演示文档（覆盖全部语法）
 │   ├── flowchart.svg   # SVG 流程图（渐变圆角框 + 箭头 + 矢量描边文字）
@@ -23,7 +23,7 @@ projects/ewuikit/demo/markdownDemo/
 ```sh
 make -C system/gui/libs/font ARCH=aarch64 HW=virt
 make -C projects/ewuikit ARCH=aarch64 HW=virt
-make -C projects/ewuikit/demo/markdownDemo ARCH=aarch64 HW=virt
+make -C projects/ewuikit/apps/ewuikit_demos/markdownDemo ARCH=aarch64 HW=virt
 # 或构建全部 EWUI Kit 库与 demo：make -C projects/ewuikit ARCH=aarch64 HW=virt
 # 或者完整构建 QEMU X 根文件系统 + 项目：
 make -C porting.qemu/system ARCH=aarch64 x -j8
@@ -33,7 +33,7 @@ make -C porting.qemu/system ARCH=aarch64 projs ewuikit
 在 QEMU 桌面中从 `xapps` 打开 **markdownDemo**，或运行：
 
 ```sh
-/apps/markdownDemo/markdownDemo
+/apps/ewuikit_demos/markdownDemo/markdownDemo
 ```
 
 窗口大小 `1240×860`，上方是标题栏，下方白色圆角卡片就是 `Markdown` 控件。
@@ -41,7 +41,7 @@ make -C porting.qemu/system ARCH=aarch64 projs ewuikit
 ## 3. 应用代码（markdownDemo.cc）
 
 ```cpp
-string demoPath = X::getResFullName("demo.md");   // /apps/markdownDemo/res/demo.md
+string demoPath = X::getResFullName("demo.md");   // /apps/ewuikit_demos/markdownDemo/res/demo.md
 string resDir = demoPath;
 size_t slash = resDir.rfind('/');
 if(slash != string::npos)
@@ -219,7 +219,7 @@ $$
 
 ## 5. 在自己的应用中使用 `Markdown`
 
-1. 链接 `libewuikit`（与 `tailwindDemo` / `widgetLab` 相同，见 `../demo.mk`）；
+1. 链接 `libewuikit`（与 `tailwindDemo` / `widgetLab` 相同，见 `../../demo.mk`）；
 2. `#include <ewui/Markdown.h>` 与 `<ewui/Ewui.h>`；
 3. 用 `markdown(doc)` 创建控件并设置 Tailwind 样式类；
 4. 调用 `setBasePath()` 指定图片/SVG 基准目录、`setFontSize()`、`setTextColor()`；

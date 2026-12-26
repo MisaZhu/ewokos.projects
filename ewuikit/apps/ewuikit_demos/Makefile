@@ -1,13 +1,10 @@
-# Demo applications:
+# EWUI Kit demo applications (installed to /apps/ewuikit_demos/<app>):
 #   tailwindDemo   minimal Tailwind + EWUI demo
 #   widgetGallery  core Widget++ controls overview
 #   widgetLab      22 core controls interactive reference (preview/code/docs)
 #   markdownDemo   Markdown widget showcase
 #   ewuiKitDemo    EWUI Kit 59-component showcase (links libewuikit.a)
-#   gomoku         Gomoku (five in a row) against the built-in AI
-#   tetris         Tetris — Neon Edition
-#   snake          Snake — Neon Garden Edition
-DIRS = tailwindDemo widgetGallery widgetLab markdownDemo ewuiKitDemo gomoku tetris snake
+DIRS = tailwindDemo widgetGallery widgetLab markdownDemo ewuiKitDemo
 
 all: $(DIRS)
 

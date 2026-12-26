@@ -8,7 +8,7 @@ Widget Lab 是一个完整的原生 Widget++ 示例应用，用来：
 - **阅读控件说明**：右侧可滚动查看，用 `Accordion` 折叠面板竖排展示 **支持的属性**、**支持的样式**、**支持的事件** 和 **组合使用说明**；
 - **学习多控件组合**：最后提供一个 `Composite Demo`（复合工作台）案例，把 15+ 个控件组合成一个可交互的任务看板。
 
-整个应用只依赖 `libewuikit` 和 EwokOS XWin，界面全部由 [`ewui/Ewui.h`](../../libs/ewuikit/include/ewui/Ewui.h) 的 EWUI 风格构建器和 Tailwind 工具类开发，不需要 QuickJS、HTML 或任何外部样式表。
+整个应用只依赖 `libewuikit` 和 EwokOS XWin，界面全部由 [`ewui/Ewui.h`](../../../libs/ewuikit/include/ewui/Ewui.h) 的 EWUI 风格构建器和 Tailwind 工具类开发，不需要 QuickJS、HTML 或任何外部样式表。
 
 ---
 
@@ -57,9 +57,9 @@ Widget Lab 是一个完整的原生 Widget++ 示例应用，用来：
 ## 2. 目录结构
 
 ```
-projects/ewuikit/demo/widgetLab/
+projects/ewuikit/apps/ewuikit_demos/widgetLab/
 ├── widgetLab.cc      # 应用全部代码：RichText、NavList、预览、文档页、组合案例、main
-├── Makefile          # 薄封装，共用 ../demo.mk，安装到 rootfs/apps/widgetLab
+├── Makefile          # 薄封装，共用 ../../demo.mk，安装到 rootfs/apps/ewuikit_demos/widgetLab
 ├── res/icon.png      # 应用图标（xapps 列表显示）
 ├── aarch64/          # 构建中间文件（忽略）
 └── README.md         # 本文档
@@ -94,12 +94,12 @@ make -C projects/ewuikit/libs/ewuikit ARCH=aarch64 HW=virt test-style
 ### 3.2 单独构建 Widget Lab
 
 ```sh
-make -C projects/ewuikit/demo/widgetLab ARCH=aarch64 HW=virt
+make -C projects/ewuikit/apps/ewuikit_demos/widgetLab ARCH=aarch64 HW=virt
 # 或构建全部 EWUI Kit 库与 demo：
 make -C projects/ewuikit ARCH=aarch64 HW=virt
 ```
 
-产物会安装到 `system/build_aarch64/virt/rootfs/apps/widgetLab/widgetLab`。
+产物会安装到 `system/build_aarch64/virt/rootfs/apps/ewuikit_demos/widgetLab/widgetLab`。
 
 ### 3.3 构建完整 QEMU X 根文件系统
 
@@ -117,7 +117,7 @@ make -C porting.qemu/system ARCH=aarch64 projs ewuikit
 在 QEMU 的 X 桌面中，可以从 `xapps` 应用列表点击 **widgetLab** 图标，或者在 `xterm` 中直接运行：
 
 ```sh
-/apps/widgetLab/widgetLab
+/apps/ewuikit_demos/widgetLab/widgetLab
 ```
 
 窗口大小为 `1200×840`（`X::hidpiSize(600) x X::hidpiSize(420)`），每秒约 60 次定时器刷新（`win.setTimer(16)`），用于 Toast 自动消失和状态重绘。
@@ -487,7 +487,7 @@ previewBadge},
 
 ```sh
 make -C projects/ewuikit ARCH=aarch64 HW=virt
-make -C projects/ewuikit/demo/widgetLab ARCH=aarch64 HW=virt
+make -C projects/ewuikit/apps/ewuikit_demos/widgetLab ARCH=aarch64 HW=virt
 make -C porting.qemu/system ARCH=aarch64 x -j8
 ```
 
@@ -639,7 +639,7 @@ win.setRoot(static_cast<RootWidget*>(view.release()));
 
 ## 8. 在 QEMU 中验证
 
-构建镜像并启动带 X 桌面的 QEMU 后，打开 `/apps/widgetLab/widgetLab`，可以按以下清单逐项验证：
+构建镜像并启动带 X 桌面的 QEMU 后，打开 `/apps/ewuikit_demos/widgetLab/widgetLab`，可以按以下清单逐项验证：
 
 1. 侧栏按字母顺序显示 22 个控件（`Accordion` … `Toolbar`）和末尾的 `Composite Demo`；
 2. 点击左侧每个条目，确认顶部编号 chip、标题/摘要、`Tailwind CSS` 标签、实时预览卡片、代码卡片以及竖排的四个 Accordion 面板正确渲染；
@@ -669,7 +669,7 @@ TeX 数学公式、图片与 SVG 流程图，并自带滚动。Widget Lab 的 `M
 
 ### 9.1 在 Widget Lab 中查看
 
-1. 启动 `/apps/widgetLab/widgetLab`；
+1. 启动 `/apps/ewuikit_demos/widgetLab/widgetLab`；
 2. 点击侧栏 `Markdown`（位于 `Link` 与 `NumberInput` 之间，按字母排序第 10 项）；
 3. 预览卡片高 320px，内嵌一个真实的 `Markdown` 控件（13px）：`## Markdown Widget` 标题、**粗体**、*斜体*、`code`、行内公式 $E=mc^2$、任务列表和 `$$\frac{a}{b} + \sqrt{x}$$` 公式全部完整可见；
 4. 当窗口变窄、内容变长时预览内会出现滚动条，可按住预览内容向上/向下拖拽（或滚轮）滚动；
@@ -761,7 +761,7 @@ md->setMarkdown(newDoc);     // 重新解析、回到顶部并重绘
 
 ### 9.6 完整示例
 
-完整文档与资源见 `projects/ewuikit/demo/markdownDemo/`：
+完整文档与资源见 `projects/ewuikit/apps/ewuikit_demos/markdownDemo/`：
 
 - `res/demo.md`：覆盖标题、强调、列表、任务、引用、表格、代码块、图片、SVG 流程图与多组数学公式；
 - `res/flowchart.svg`：`MARKDOWN → PARSE → LAYOUT → RENDER` 渐变流程图；
@@ -772,8 +772,8 @@ md->setMarkdown(newDoc);     // 重新解析、回到顶部并重绘
 
 ## 10. 相关文档
 
-- Widget++ Tailwind 样式与 EWUI 构建器说明：[`projects/ewuikit/docs/ewui-core.md`](../../docs/ewui-core.md)
-- Tailwind 入门 Demo：`projects/ewuikit/demo/tailwindDemo/`
-- Markdown 完整示例：`projects/ewuikit/demo/markdownDemo/`（见其 `README.md`）
-- 控件总览应用：`projects/ewuikit/demo/widgetGallery/`
+- Widget++ Tailwind 样式与 EWUI 构建器说明：[`projects/ewuikit/docs/ewui-core.md`](../../../docs/ewui-core.md)
+- Tailwind 入门 Demo：`projects/ewuikit/apps/ewuikit_demos/tailwindDemo/`
+- Markdown 完整示例：`projects/ewuikit/apps/ewuikit_demos/markdownDemo/`（见其 `README.md`）
+- 控件总览应用：`projects/ewuikit/apps/ewuikit_demos/widgetGallery/`
 - NSH 元素参考（控件语义对齐来源）：<https://nsh.dev/zh-CN/elements/>

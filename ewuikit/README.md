@@ -10,13 +10,13 @@ EWUI 是 EwokOS 的独立 GUI 扩展工具包项目（`projects/ewuikit`）。�
   命名空间保持 `Ewok`，头文件统一位于 `include/ewui/`（`#include <ewui/...>`），
   编译为自包含的 `libewuikit.a`（不依赖系统 `libwidget++`）。
 - **EWUI Kit**（`Kit.h`）：59 个 Tailwind 风格的扩展组件（基础 / 表单 / 布局 / 高级）。
-- **Demo**（`demo/`）：8 个展示应用（含五子棋、俄罗斯方块、贪吃蛇 3 个原生游戏），全部只链接 `libewuikit.a`。
+- **Demo**（`apps/`）：8 个展示应用（含五子棋、俄罗斯方块、贪吃蛇 3 个原生游戏），全部只链接 `libewuikit.a`；其中 EWUI Kit 的 5 个 demo 归入 `apps/ewuikit_demos/`，安装到 `/apps/ewuikit_demos/<app>`。
 
 ## 目录结构
 
 ```
 projects/ewuikit/
-├── Makefile                 # 顶层入口：libs -> demo
+├── Makefile                 # 顶层入口：libs -> apps
 ├── README.md                # 本文件
 ├── libs/
 │   ├── Makefile
@@ -36,14 +36,16 @@ projects/ewuikit/
 ├── docs/
 │   ├── README.md            # EWUI Kit 组件总览、使用方式与约定
 │   └── ewui-core.md         # EWUI 核心工具包：Tailwind 样式、EWUI 构建器、核心控件、Markdown
-└── demo/
+└── apps/
     ├── Makefile             # 构建全部 demo（DIRS）
     ├── demo.mk              # 各 demo 共用的构建规则（make.inc/链接/安装）
-    ├── tailwindDemo/        # Tailwind + EWUI 最小示例（EWUI 核心）
-    ├── widgetGallery/       # 核心控件总览（EWUI 核心）
-    ├── widgetLab/           # 22 个核心控件交互参考 + 开发教程（EWUI 核心）
-    ├── markdownDemo/        # Markdown 控件完整演示（EWUI 核心）
-    ├── ewuiKitDemo/         # 59 个 EWUI Kit 组件四分类展示（链接 libewuikit.a）
+    ├── ewuikit_demos/       # EWUI Kit demo 分组（安装到 /apps/ewuikit_demos/<app>）
+    │   ├── Makefile         # 构建 5 个 EWUI Kit demo
+    │   ├── tailwindDemo/    # Tailwind + EWUI 最小示例（EWUI 核心）
+    │   ├── widgetGallery/   # 核心控件总览（EWUI 核心）
+    │   ├── widgetLab/       # 22 个核心控件交互参考 + 开发教程（EWUI 核心）
+    │   ├── markdownDemo/    # Markdown 控件完整演示（EWUI 核心）
+    │   └── ewuiKitDemo/     # 59 个 EWUI Kit 组件四分类展示（链接 libewuikit.a）
     ├── gameCommon.h         # 游戏共用绘制辅助（文本、渐变圆角、阴影）
     ├── gomoku/              # 五子棋（Jade & Wood Edition，AI 对战）
     ├── tetris/              # 俄罗斯方块（Neon Edition）
@@ -54,18 +56,19 @@ projects/ewuikit/
 
 | 应用 | 路径 | 说明 | 依赖 |
 | --- | --- | --- | --- |
-| `tailwindDemo` | `demo/tailwindDemo/` | Tailwind + EWUI 最小示例 | `libewuikit.a` |
-| `widgetGallery` | `demo/widgetGallery/` | 核心控件总览 | `libewuikit.a` |
-| `widgetLab` | `demo/widgetLab/` | 22 个核心控件交互参考（预览 + 代码 + 属性/样式/事件/组合说明） | `libewuikit.a` |
-| `markdownDemo` | `demo/markdownDemo/` | Markdown 控件完整演示 | `libewuikit.a` |
-| `ewuiKitDemo` | `demo/ewuiKitDemo/` | 59 个 EWUI Kit 组件四分类展示 | `libewuikit.a` |
-| `gomoku` | `demo/gomoku/` | 五子棋：木纹棋盘、三档 AI、悔棋/提示/先后手切换 | `libewuikit.a` |
-| `tetris` | `demo/tetris/` | 俄罗斯方块 Neon 版：渐变发光方块、HOLD/NEXT、幽灵落点、7-bag | `libewuikit.a` |
-| `snake` | `demo/snake/` | 贪吃蛇 Neon Garden 版：渐变蛇身、表情蛇头、苹果光晕、速度条 | `libewuikit.a` |
+| `tailwindDemo` | `apps/ewuikit_demos/tailwindDemo/` | Tailwind + EWUI 最小示例 | `libewuikit.a` |
+| `widgetGallery` | `apps/ewuikit_demos/widgetGallery/` | 核心控件总览 | `libewuikit.a` |
+| `widgetLab` | `apps/ewuikit_demos/widgetLab/` | 22 个核心控件交互参考（预览 + 代码 + 属性/样式/事件/组合说明） | `libewuikit.a` |
+| `markdownDemo` | `apps/ewuikit_demos/markdownDemo/` | Markdown 控件完整演示 | `libewuikit.a` |
+| `ewuiKitDemo` | `apps/ewuikit_demos/ewuiKitDemo/` | 59 个 EWUI Kit 组件四分类展示 | `libewuikit.a` |
+| `gomoku` | `apps/gomoku/` | 五子棋：木纹棋盘、三档 AI、悔棋/提示/先后手切换 | `libewuikit.a` |
+| `tetris` | `apps/tetris/` | 俄罗斯方块 Neon 版：渐变发光方块、HOLD/NEXT、幽灵落点、7-bag | `libewuikit.a` |
+| `snake` | `apps/snake/` | 贪吃蛇 Neon Garden 版：渐变蛇身、表情蛇头、苹果光晕、速度条 | `libewuikit.a` |
 
-所有 demo 使用同一套 `demo/demo.mk` 构建规则，统一链接 `libewuikit.a`（不链接
-系统 `libwidget++`），安装到 `$(SDK_DIR)/rootfs/apps/<app>/<app>`（运行路径
-`/apps/<app>/<app>` 保持不变）。
+所有 demo 使用同一套 `apps/demo.mk` 构建规则，统一链接 `libewuikit.a`（不链接
+系统 `libwidget++`），安装到 `$(SDK_DIR)/rootfs/apps/<app>/<app>`；EWUI Kit 的
+5 个 demo 通过 `APP_SUBDIR = ewuikit_demos` 安装到
+`$(SDK_DIR)/rootfs/apps/ewuikit_demos/<app>/<app>`。
 
 ## 依赖
 
@@ -102,12 +105,13 @@ make -C porting.qemu/system ARCH=aarch64 projs ewuikit
 
 - `system/build_aarch64/virt/lib/libewuikit.a`
 - `system/build_aarch64/virt/include/ewui/*.h`（`Kit.h`、`Ewui.h`、`Style.h` 等全部头文件）
-- `system/build_aarch64/virt/rootfs/apps/{tailwindDemo,widgetGallery,widgetLab,markdownDemo,ewuiKitDemo,gomoku,tetris,snake}/<app>`（8 个 demo）
+- `system/build_aarch64/virt/rootfs/apps/ewuikit_demos/{tailwindDemo,widgetGallery,widgetLab,markdownDemo,ewuiKitDemo}/<app>`（EWUI Kit demo，经 xapps 显示在 `ewuikit_demos` 分组文件夹下）
+- `system/build_aarch64/virt/rootfs/apps/{gomoku,tetris,snake}/<app>`（3 个游戏）
 
 ## 使用
 
 应用只需链接 `libewuikit.a`（并链接 `-lx++ -lx -ltinyjson -lclipboard -lewokstl`，
-不链接 `-lwidget++`，参考 `demo/demo.mk`），并：
+不链接 `-lwidget++`，参考 `apps/demo.mk`），并：
 
 ```cpp
 #include <ewui/Ewui.h>
@@ -129,7 +133,7 @@ sel->setOnChange([](int idx) { /* ... */ });
 
 完整组件清单、API 约定见 [`docs/README.md`](docs/README.md)、核心工具包说明
 [`docs/ewui-core.md`](docs/ewui-core.md) 与
-[`demo/ewuiKitDemo/README.md`](demo/ewuiKitDemo/README.md)，开发教程见 wiki：
+[`apps/ewuikit_demos/ewuiKitDemo/README.md`](apps/ewuikit_demos/ewuiKitDemo/README.md)，开发教程见 wiki：
 
 - 中文：[docs/wiki/36-ewui-kit.zh.md](../../docs/wiki/36-ewui-kit.zh.md)
 - English: [docs/wiki/36-ewui-kit.md](../../docs/wiki/36-ewui-kit.md)
@@ -140,18 +144,18 @@ sel->setOnChange([](int idx) { /* ... */ });
 QEMU X 桌面启动后，从 `xapps` 打开，或在 `xterm` 中运行：
 
 ```sh
-/apps/tailwindDemo/tailwindDemo      # Tailwind + EWUI 最小示例
-/apps/widgetGallery/widgetGallery    # 核心控件总览
-/apps/widgetLab/widgetLab            # 22 个核心控件交互参考与教程
-/apps/markdownDemo/markdownDemo      # Markdown 控件完整演示
-/apps/ewuiKitDemo/ewuiKitDemo        # 59 个 EWUI Kit 组件展示
+/apps/ewuikit_demos/tailwindDemo/tailwindDemo      # Tailwind + EWUI 最小示例
+/apps/ewuikit_demos/widgetGallery/widgetGallery    # 核心控件总览
+/apps/ewuikit_demos/widgetLab/widgetLab            # 22 个核心控件交互参考与教程
+/apps/ewuikit_demos/markdownDemo/markdownDemo      # Markdown 控件完整演示
+/apps/ewuikit_demos/ewuiKitDemo/ewuiKitDemo        # 59 个 EWUI Kit 组件展示
 /apps/gomoku/gomoku                  # 五子棋（AI 对战）
 /apps/tetris/tetris                  # 俄罗斯方块 Neon 版
 /apps/snake/snake                    # 贪吃蛇 Neon Garden 版
 ```
 
 `ewuiKitDemo` 左侧 `Sidebar` 切换 Basics / Forms / Layout / Advanced 四类页面，
-右侧 `ScrollView` 展示各组件卡片；详见 [`demo/ewuiKitDemo/README.md`](demo/ewuiKitDemo/README.md)。
+右侧 `ScrollView` 展示各组件卡片；详见 [`apps/ewuikit_demos/ewuiKitDemo/README.md`](apps/ewuikit_demos/ewuiKitDemo/README.md)。
 
 ## 说明
 

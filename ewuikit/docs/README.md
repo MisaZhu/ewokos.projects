@@ -13,7 +13,7 @@ make -C projects/ewuikit ARCH=aarch64 HW=virt
 
 库产物为 `system/build_aarch64/virt/lib/libewuikit.a`（自包含 EWUI 核心工具包 +
 EWUI Kit），头文件安装到 `system/build_aarch64/virt/include/ewui/*.h`；demo 安装到
-rootfs 的 `/apps/ewuiKitDemo/ewuiKitDemo`。
+rootfs 的 `/apps/ewuikit_demos/ewuiKitDemo/ewuiKitDemo`。
 
 逐组件的完整开发教程（含每个组件的代码示例）见：
 
@@ -157,4 +157,4 @@ dlg->open(rootWidget);   /* 关闭或析构时自动移除 overlay */
   RootWidget 上，点击空白处的 `ChoiceCatcher` 自动关闭。
 
 完整展示应用、四个分类页面和交互说明见
-[`demo/ewuiKitDemo`](../demo/ewuiKitDemo/README.md)。
+[`apps/ewuikit_demos/ewuiKitDemo`](../apps/ewuikit_demos/ewuiKitDemo/README.md)。

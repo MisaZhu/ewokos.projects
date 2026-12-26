@@ -17,7 +17,7 @@ make -C projects/ewuikit ARCH=aarch64 HW=virt
 
 # 启动 X 桌面后在 xapps 里打开 "EWUI Kit"
 # 或在 xterm 中直接运行
-/apps/ewuiKitDemo/ewuiKitDemo
+/apps/ewuikit_demos/ewuiKitDemo/ewuiKitDemo
 ```
 
 ## 2. 界面结构
@@ -174,9 +174,9 @@ scroll->setContentHeight(16 + 16 + cardH1 + 12);  // 上下 padding + 卡片高�
   容器中，与控件同生命周期（应用常驻场景无需释放）。
 
 完整组件 API、配色与绘制约定见
-[`projects/ewuikit/docs/README.md`](../../docs/README.md)、
-[`projects/ewuikit/docs/ewui-core.md`](../../docs/ewui-core.md)
+[`projects/ewuikit/docs/README.md`](../../../docs/README.md)、
+[`projects/ewuikit/docs/ewui-core.md`](../../../docs/ewui-core.md)
 以及 `projects/ewuikit/libs/ewuikit/include/ewui/Kit.h`；
 逐组件开发教程见 wiki
-[`docs/wiki/36-ewui-kit.zh.md`](../../../../docs/wiki/36-ewui-kit.zh.md) /
-[`36-ewui-kit.md`](../../../../docs/wiki/36-ewui-kit.md)。
+[`docs/wiki/36-ewui-kit.zh.md`](../../../../../docs/wiki/36-ewui-kit.zh.md) /
+[`36-ewui-kit.md`](../../../../../docs/wiki/36-ewui-kit.md)。

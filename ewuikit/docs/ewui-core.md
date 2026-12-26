@@ -60,13 +60,13 @@ button->setClass("px-6 py-2 rounded-xl bg-indigo-500 hover:bg-indigo-400");
 
 ## 示例 Demo
 
-完整示例位于 [`../demo/tailwindDemo`](../demo/tailwindDemo)：
+完整示例位于 [`../apps/ewuikit_demos/tailwindDemo`](../apps/ewuikit_demos/tailwindDemo)：
 一个带计数器、调色板、渐变、阴影、禁用/悬停按钮和深浅主题切换的窗口。
-窗口打开后会在 Applications（xapps）中以 **tailwindDemo** 图标出现，也可以在
+窗口打开后会在 Applications（xapps）的 **ewuikit_demos** 文件夹中以 **tailwindDemo** 图标出现，也可以在
 xterm 中运行：
 
 ```sh
-/apps/tailwindDemo/tailwindDemo
+/apps/ewuikit_demos/tailwindDemo/tailwindDemo
 ```
 
 构建：
@@ -74,7 +74,7 @@ xterm 中运行：
 ```sh
 make -C projects/ewuikit ARCH=aarch64 HW=virt
 # 单个 demo：
-make -C projects/ewuikit/demo/tailwindDemo ARCH=aarch64 HW=virt
+make -C projects/ewuikit/apps/ewuikit_demos/tailwindDemo ARCH=aarch64 HW=virt
 ```
 
 或在构建系统 SDK 后走项目集成入口：
@@ -153,10 +153,10 @@ EWUI 风格工厂也已补齐：`checkbox()`、`radio()`、`radioGroup()`、`tog
 `otpInput()`、`pagination()`、`toolbar()`、`toolbarGroup()`、
 `toolbarSeparator()`、`titleBar()`、`toast()`、`toastStack()`、`canvas()`。
 
-控件总览示例位于 [`projects/ewuikit/demo/widgetGallery`](../demo/widgetGallery)。
+控件总览示例位于 [`projects/ewuikit/apps/ewuikit_demos/widgetGallery`](../apps/ewuikit_demos/widgetGallery) 。
 
 带有控件列表、实时预览、C++ 代码、中文开发教程以及多控件组合工作台案例的
-完整示例与教程见 [`projects/ewuikit/demo/widgetLab`](../demo/widgetLab/README.md)
+完整示例与教程见 [`projects/ewuikit/apps/ewuikit_demos/widgetLab`](../apps/ewuikit_demos/widgetLab/README.md)
 （其中 `Markdown` 页展示 Markdown 控件并附使用说明）。
 
 裁剪扩展：`Container::setClipChildren(bool)` 会在重绘时把子控件绘制裁剪到容器自身矩形，
@@ -201,7 +201,7 @@ md->setMarkdown(newDoc);       // 重新解析、布局并回到顶部
 - 背景、圆角、内边距与文字颜色可由 `setClass()`/EWUI 的 Tailwind 工具类控制
   （`bg-white p-6 rounded-2xl` 等）；
 - 图片路径解析顺序：绝对路径 → `setBasePath()` 目录 → 当前目录 → 应用 `res/`；
-- 完整示例见 [`../demo/markdownDemo`](../demo/markdownDemo/README.md)。
+- 完整示例见 [`../apps/ewuikit_demos/markdownDemo`](../apps/ewuikit_demos/markdownDemo/README.md)。
 
 
 
@@ -212,9 +212,9 @@ md->setMarkdown(newDoc);       // 重新解析、布局并回到顶部
 编译进 `libewuikit.a`：
 
 - 组件参考：[`README.md`](README.md)
-- Demo：[`../demo/ewuiKitDemo`](../demo/ewuiKitDemo/README.md)
+- Demo：[`../apps/ewuikit_demos/ewuiKitDemo`](../apps/ewuikit_demos/ewuiKitDemo/README.md)
 - Wiki 教程：[中文](../../../docs/wiki/36-ewui-kit.zh.md) / [English](../../../docs/wiki/36-ewui-kit.md)
 - 构建：`make -C projects/ewuikit ARCH=aarch64 HW=virt`
 
-应用只需链接 `libewuikit.a`（不链接 `libwidget++`，参考 `demo/demo.mk`）并包含
+应用只需链接 `libewuikit.a`（不链接 `libwidget++`，参考 `apps/demo.mk`）并包含
 `<ewui/Ewui.h>`、`<ewui/Kit.h>`、`<ewui/ScrollView.h>`。

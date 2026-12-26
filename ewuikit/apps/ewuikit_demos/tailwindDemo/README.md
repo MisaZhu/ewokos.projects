@@ -11,14 +11,14 @@
 make -C porting.qemu/system ARCH=aarch64 x -j8
 
 # 构建本 demo（或全部 demo：make -C projects/ewuikit ARCH=aarch64 HW=virt）
-make -C projects/ewuikit/demo/tailwindDemo ARCH=aarch64 HW=virt
+make -C projects/ewuikit/apps/ewuikit_demos/tailwindDemo ARCH=aarch64 HW=virt
 ```
 
-启动 QEMU X 桌面后从 `xapps` 打开 **tailwindDemo**，或在 `xterm` 中运行：
+启动 QEMU X 桌面后从 `xapps` 的 **ewuikit_demos** 文件夹打开 **tailwindDemo**，或在 `xterm` 中运行：
 
 ```sh
-/apps/tailwindDemo/tailwindDemo
+/apps/ewuikit_demos/tailwindDemo/tailwindDemo
 ```
 
 源码：`tailwindDemo.cc`。样式与构建器 API 说明见
-[`projects/ewuikit/docs/ewui-core.md`](../../docs/ewui-core.md)。
+[`projects/ewuikit/docs/ewui-core.md`](../../../docs/ewui-core.md)。

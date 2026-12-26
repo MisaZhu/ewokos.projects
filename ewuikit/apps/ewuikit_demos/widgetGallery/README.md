@@ -10,15 +10,15 @@ Widget++ 基础控件总览示例：以简单页面展示常用控件的外观�
 make -C porting.qemu/system ARCH=aarch64 x -j8
 
 # 构建本 demo（或全部 demo：make -C projects/ewuikit ARCH=aarch64 HW=virt）
-make -C projects/ewuikit/demo/widgetGallery ARCH=aarch64 HW=virt
+make -C projects/ewuikit/apps/ewuikit_demos/widgetGallery ARCH=aarch64 HW=virt
 ```
 
-启动 QEMU X 桌面后从 `xapps` 打开 **widgetGallery**，或在 `xterm` 中运行：
+启动 QEMU X 桌面后从 `xapps` 的 **ewuikit_demos** 文件夹打开 **widgetGallery**，或在 `xterm` 中运行：
 
 ```sh
-/apps/widgetGallery/widgetGallery
+/apps/ewuikit_demos/widgetGallery/widgetGallery
 ```
 
 需要逐个控件的交互式预览、代码示例与属性/样式/事件/组合说明时，请使用
 [`../widgetLab`](../widgetLab/README.md)；完整组件说明见
-[`projects/ewuikit/docs/ewui-core.md`](../../docs/ewui-core.md)。
+[`projects/ewuikit/docs/ewui-core.md`](../../../docs/ewui-core.md)。
