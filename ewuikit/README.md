@@ -10,7 +10,7 @@ EWUI 是 EwokOS 的独立 GUI 扩展工具包项目（`projects/ewuikit`）。�
   命名空间保持 `Ewok`，头文件统一位于 `include/ewui/`（`#include <ewui/...>`），
   编译为自包含的 `libewuikit.a`（不依赖系统 `libwidget++`）。
 - **EWUI Kit**（`Kit.h`）：59 个 Tailwind 风格的扩展组件（基础 / 表单 / 布局 / 高级）。
-- **Demo**（`demo/`）：5 个展示应用，全部只链接 `libewuikit.a`。
+- **Demo**（`demo/`）：8 个展示应用（含五子棋、俄罗斯方块、贪吃蛇 3 个原生游戏），全部只链接 `libewuikit.a`。
 
 ## 目录结构
 
@@ -43,7 +43,11 @@ projects/ewuikit/
     ├── widgetGallery/       # 核心控件总览（EWUI 核心）
     ├── widgetLab/           # 22 个核心控件交互参考 + 开发教程（EWUI 核心）
     ├── markdownDemo/        # Markdown 控件完整演示（EWUI 核心）
-    └── ewuiKitDemo/         # 59 个 EWUI Kit 组件四分类展示（链接 libewuikit.a）
+    ├── ewuiKitDemo/         # 59 个 EWUI Kit 组件四分类展示（链接 libewuikit.a）
+    ├── gameCommon.h         # 游戏共用绘制辅助（文本、渐变圆角、阴影）
+    ├── gomoku/              # 五子棋（Jade & Wood Edition，AI 对战）
+    ├── tetris/              # 俄罗斯方块（Neon Edition）
+    └── snake/               # 贪吃蛇（Neon Garden Edition）
 ```
 
 ## Demo 应用
@@ -55,6 +59,9 @@ projects/ewuikit/
 | `widgetLab` | `demo/widgetLab/` | 22 个核心控件交互参考（预览 + 代码 + 属性/样式/事件/组合说明） | `libewuikit.a` |
 | `markdownDemo` | `demo/markdownDemo/` | Markdown 控件完整演示 | `libewuikit.a` |
 | `ewuiKitDemo` | `demo/ewuiKitDemo/` | 59 个 EWUI Kit 组件四分类展示 | `libewuikit.a` |
+| `gomoku` | `demo/gomoku/` | 五子棋：木纹棋盘、三档 AI、悔棋/提示/先后手切换 | `libewuikit.a` |
+| `tetris` | `demo/tetris/` | 俄罗斯方块 Neon 版：渐变发光方块、HOLD/NEXT、幽灵落点、7-bag | `libewuikit.a` |
+| `snake` | `demo/snake/` | 贪吃蛇 Neon Garden 版：渐变蛇身、表情蛇头、苹果光晕、速度条 | `libewuikit.a` |
 
 所有 demo 使用同一套 `demo/demo.mk` 构建规则，统一链接 `libewuikit.a`（不链接
 系统 `libwidget++`），安装到 `$(SDK_DIR)/rootfs/apps/<app>/<app>`（运行路径
@@ -95,7 +102,7 @@ make -C porting.qemu/system ARCH=aarch64 projs ewuikit
 
 - `system/build_aarch64/virt/lib/libewuikit.a`
 - `system/build_aarch64/virt/include/ewui/*.h`（`Kit.h`、`Ewui.h`、`Style.h` 等全部头文件）
-- `system/build_aarch64/virt/rootfs/apps/{tailwindDemo,widgetGallery,widgetLab,markdownDemo,ewuiKitDemo}/<app>`（5 个 demo）
+- `system/build_aarch64/virt/rootfs/apps/{tailwindDemo,widgetGallery,widgetLab,markdownDemo,ewuiKitDemo,gomoku,tetris,snake}/<app>`（8 个 demo）
 
 ## 使用
 
@@ -138,6 +145,9 @@ QEMU X 桌面启动后，从 `xapps` 打开，或在 `xterm` 中运行：
 /apps/widgetLab/widgetLab            # 22 个核心控件交互参考与教程
 /apps/markdownDemo/markdownDemo      # Markdown 控件完整演示
 /apps/ewuiKitDemo/ewuiKitDemo        # 59 个 EWUI Kit 组件展示
+/apps/gomoku/gomoku                  # 五子棋（AI 对战）
+/apps/tetris/tetris                  # 俄罗斯方块 Neon 版
+/apps/snake/snake                    # 贪吃蛇 Neon Garden 版
 ```
 
 `ewuiKitDemo` 左侧 `Sidebar` 切换 Basics / Forms / Layout / Advanced 四类页面，
