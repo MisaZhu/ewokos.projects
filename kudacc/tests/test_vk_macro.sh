@@ -90,6 +90,8 @@ for cu, must_have, must_not in [
     ("gemv.cu",      "v3d_grid_stride", "__shfl_down_sync"),
     ("rmsnorm.cu",   "v3d_grid_stride", "rms_block_sum"),
     ("q8_0_gemv.cu", "q8_0_row_dot",    "__shfl_down_sync"),
+    ("q6k_gemv.cu",  "q6k_row_dot",     "q6k_vk_gemv_body"),
+    ("q4k_gemv.cu",  "q4k_row_dot",     "q4k_gemv3p"),
 ]:
     out = pp("raspi5", os.path.join(opsdir, cu), ("-I" + opsdir,))
     ck(must_have in out and must_not not in out,
@@ -125,8 +127,11 @@ expected_vk = [
     ("q8_0_gemv",               1,     0, ["subgroupShuffleDown"]),
     ("attention_decode_gqa",    1, 12000, ["subgroupShuffleDown", "shared float"]),
     ("attention_decode_gqa_sc", 1, 12000, ["subgroupShuffleDown", "shared float"]),
-    # Regression guard for already-working shuffle kernels
-    ("q4k_gemv",                1,     0, ["subgroupShuffleDown"]),
+    # Regression guard for already-working and newly unlocked shuffle kernels
+    ("q4k_gemv",                1,     0, ["subgroupShuffleDown", "uvec4"]),
+    ("q4k_gemv3p",              1,     0, ["subgroupShuffleDown", "uvec4"]),
+    ("q6k_gemv",                1,     0, ["subgroupShuffleDown"]),
+    ("q6k_gemvw",               1,     0, ["subgroupShuffleDown"]),
     ("q5k_gemv",                1,     0, ["subgroupShuffleDown"]),
 ]
 
