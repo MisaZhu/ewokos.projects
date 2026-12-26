@@ -107,7 +107,17 @@ public:
 	virtual bool styleSelected() const { return false; }
 	virtual bool styleExpanded() const { return false; }
 	virtual bool stylePressed() const { return false; }
-	unsigned computedState();
+	virtual bool styleOpen() const { return false; }
+	virtual bool styleInvalid() const { return false; }
+	virtual bool styleRequired() const { return false; }
+	virtual bool styleReadOnly() const { return false; }
+	virtual bool stylePlaceholderShown() const { return false; }
+	virtual bool styleVisited() const { return false; }
+	virtual bool styleTarget() const { return false; }
+	virtual bool styleAutofill() const { return false; }
+	virtual bool styleUserValid() const { return false; }
+	virtual bool styleUserInvalid() const { return false; }
+	uint64_t computedState();
 	Style resolveStyle(const char* classes);
 
 	inline bool isContainer() { return beContainer; }
@@ -141,6 +151,7 @@ public:
 
 	bool isFixed() { return fixed; }
 	bool isVisible() { return visible; }
+	grect_t getArea() { return area; }
 	Widget* getNext() { return next; }
 	Widget* getPrev() { return prev; }
 	Container* getRootContainer(void);
@@ -155,6 +166,7 @@ public:
 	Container* getFather() { return father; }
 
 	virtual gsize_t getMinSize(void);
+	virtual gsize_t getPreferredSize(void);
 	virtual void update();
 	/* Damage only a sub-rect of the widget (widget-local coordinates) in
 	 * partial-repaint mode; falls back to a full update otherwise. */

@@ -18,6 +18,7 @@ public:
 
 	bool loadImage(const char* fname);
 	gsize_t getMinSize(void);
+	gsize_t getPreferredSize(void) override { return getMinSize(); }
 };
 
 }

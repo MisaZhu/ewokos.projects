@@ -263,7 +263,7 @@ static Element previewSwitch() {
 
 static Element previewSlider() {
 	Slider* s = new Slider(true);
-	s->fix(260, 28);
+	s->fix(X::hidpiSize(260), X::hidpiSize(28));
 	s->setClass("h-7");
 	s->setRange(100);
 	s->setValue(38);
@@ -855,7 +855,7 @@ group.widgetAs<RadioGroup>()->setOnChange(
 
 	{"Slider", "Drag to choose a value",
 R"CPP(Slider* s = new Slider(true);
-s->fix(260, 28);
+s->fix(X::hidpiSize(260), X::hidpiSize(28));
 s->setRange(100);
 s->setValue(38);
 s->setScrollable(container);)CPP",

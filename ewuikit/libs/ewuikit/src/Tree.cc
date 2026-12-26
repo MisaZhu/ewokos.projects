@@ -1,4 +1,5 @@
 #include <ewui/Tree.h>
+#include <x++/X.h>
 #include <ewoksys/basic_math.h>
 #include <ewoksys/keydef.h>
 
@@ -29,8 +30,8 @@ static void tree_append(std::vector<TreeNode*>& items, TreeNode* node) {
 Tree::Tree() {
 	rootNode = new TreeRootNode();
 	rootNode->expanded = true;
-	rowH = 20;
-	indent = 16;
+	rowH = X::hidpiSize(20);
+	indent = X::hidpiSize(16);
 	itemStart = 0;
 	pixelOffset = 0;
 	selectedNode = NULL;
@@ -282,7 +283,7 @@ void Tree::drawItem(graph_t* g, XTheme* theme, TreeNode* node, const grect_t& r)
 	int32_t x = r.x + (int32_t)(node->depth * indent);
 	int32_t cx = x + (int32_t)(indent / 2);
 	int32_t cy = r.y + (int32_t)(rowH / 2);
-	int32_t half = (int32_t)(indent / 2) - 2;
+	int32_t half = (int32_t)(indent / 2) - X::hidpiSize(2);
 	if(half < 2)
 		half = 2;
 

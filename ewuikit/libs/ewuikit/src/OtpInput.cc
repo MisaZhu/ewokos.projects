@@ -1,4 +1,5 @@
 #include <ewui/OtpInput.h>
+#include <x++/X.h>
 #include <ewui/ControlUtil.h>
 #include <ewui/RootWidget.h>
 #include <ewoksys/keydef.h>
@@ -76,13 +77,13 @@ void OtpInput::onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
 	int h = r.h - top - bottom;
 	if(w <= 0 || h <= 0 || count <= 0)
 		return;
-	int gap = (s != NULL && s->gap > 0) ? s->gap : 8;
+	int gap = (s != NULL && s->gap > 0) ? s->gap : X::hidpiSize(8);
 	int bw = (w - gap * (count - 1)) / count;
-	if(bw > 48) bw = 48;
-	if(bw < 8) bw = 8;
+	if(bw > X::hidpiSize(48)) bw = X::hidpiSize(48);
+	if(bw < X::hidpiSize(8)) bw = X::hidpiSize(8);
 	int total = bw * count + gap * (count - 1);
 	int x0 = r.x + left + (w - total) / 2;
-	int boxH = h > 56 ? 56 : h;
+	int boxH = h > X::hidpiSize(56) ? X::hidpiSize(56) : h;
 	int y = r.y + top + (h - boxH) / 2;
 	RootWidget* root = getRoot();
 	uint32_t accent = root != NULL ? root->styleTheme()->accent : 0xff0a84ff;
@@ -90,7 +91,7 @@ void OtpInput::onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
 		(theme != NULL ? theme->basic.fgColor : 0xff888888);
 	uint32_t ink = ControlUtil::textColor(s, theme, disabled);
 	uint32_t fill = theme != NULL ? theme->basic.bgColor : 0xffffffff;
-	int radius = (s != NULL && s->radius > 0) ? s->radius : 6;
+	int radius = (s != NULL && s->radius > 0) ? s->radius : X::hidpiSize(6);
 	if(radius > bw / 2) radius = bw / 2;
 	int active = focused() ? (int)value.size() : -1;
 	Style tmp{}; if(s != NULL) tmp = *s;
@@ -100,7 +101,7 @@ void OtpInput::onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
 	for(int i = 0; i < count; i++) {
 		int x = x0 + i * (bw + gap);
 		ControlUtil::fillRound(g, x, y, bw, boxH, radius, fill);
-		ControlUtil::contourRound(g, x, y, bw, boxH, radius, i == active ? 2 : 1,
+		ControlUtil::contourRound(g, x, y, bw, boxH, radius, X::hidpiSize(i == active ? 2 : 1),
 				i == active ? accent : edge);
 		if(i < (int)value.size()) {
 			char ch[2] = {value[i], 0};

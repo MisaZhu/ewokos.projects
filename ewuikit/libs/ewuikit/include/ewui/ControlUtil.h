@@ -4,6 +4,7 @@
 /* Shared drawing helpers for the higher-level Widget++ controls. */
 #include <ewui/Style.h>
 #include <ewui/Widget.h>
+#include <ewui/TextDraw.h>
 #include <x++/XTheme.h>
 
 namespace Ewok {
@@ -55,11 +56,10 @@ inline void drawText(graph_t* g, XTheme* theme, const grect_t& area,
 		const char* text, const Style* s, int align, bool disabled = false) {
 	if(g == NULL || theme == NULL || text == NULL)
 		return;
-	font_t* font = theme->getFont();
-	if(font == NULL || area.w <= 0 || area.h <= 0)
+	if(area.w <= 0 || area.h <= 0)
 		return;
-	graph_draw_text_font_align(g, area.x, area.y, area.w, area.h, text, font,
-			fontSize(s, theme), textColor(s, theme, disabled), align);
+	drawStyledText(g, theme, area, text, s, (uint32_t)align,
+			textColor(s, theme, disabled), disabled);
 }
 
 inline void fillRound(graph_t* g, int x, int y, int w, int h, int radius, uint32_t color) {

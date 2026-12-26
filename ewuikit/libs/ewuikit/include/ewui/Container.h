@@ -13,7 +13,7 @@ class Container: public Blank {
 	void layoutO();
 	void repaintChild(graph_t* g, XTheme* theme, Widget* wd,
 			const grect_t& r, const grect_t& clip, bool partial,
-			const grect_t& bounds);
+			const grect_t& bounds, bool clipKids);
 protected:
 	friend class Widget;
 	friend class RootWidget;
@@ -53,11 +53,13 @@ public:
 	/* unlink an overlay without deleting it (the caller owns it) */
 	void removeOverlay(Widget* child);
 	Widget* getChild(uint32_t id);
+	Widget* getChildren() { return children; }
 	Widget* getChild(const string& name);
 	bool has(Widget* wd);
 	void setType(uint8_t type);
 	uint8_t  getType() { return type; }
 	void clear();
+	gsize_t getPreferredSize(void) override;
 
 	Container();
 	virtual ~Container();

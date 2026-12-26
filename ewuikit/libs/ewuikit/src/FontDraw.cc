@@ -1,8 +1,10 @@
 /* EWUI extended text drawing (bold / italic) on top of the public libfont API. */
 #include <ewui/FontDraw.h>
+#include <ewoksys/utf8unicode.h>
 #include <stdlib.h>
 #include <string.h>
 #include <map>
+#include <vector>
 
 using namespace std;
 
@@ -256,6 +258,194 @@ void graph_draw_unicode_font_ex(graph_t* g, int32_t x, int32_t y, uint32_t c,
 	}
 	if(w != NULL) *w = (uint32_t)cg->advance;
 	if(h != NULL) *h = (uint32_t)cg->height;
+}
+
+static void decodeStyledRun(const char* str, std::vector<uint32_t>& out) {
+	if(str == NULL)
+		return;
+	const unsigned char* p = (const unsigned char*)str;
+	while(*p) {
+		uint32_t c = *p++;
+		if(c < 0x80) {
+			out.push_back(c);
+			continue;
+		}
+		int extra = 0;
+		if((c & 0xe0) == 0xc0) { c &= 0x1f; extra = 1; }
+		else if((c & 0xf0) == 0xe0) { c &= 0x0f; extra = 2; }
+		else if((c & 0xf8) == 0xf0) { c &= 0x07; extra = 3; }
+		else { continue; }
+		bool ok = true;
+		for(int i = 0; i < extra; ++i) {
+			if((*p & 0xc0) != 0x80) { ok = false; break; }
+			c = (c << 6) | (*p++ & 0x3f);
+		}
+		if(ok)
+			out.push_back(c);
+	}
+}
+
+struct StyledRunMetrics {
+	int width;
+	int height;
+	int top;
+	int bottom;
+	bool ink;
+	StyledRunMetrics(): width(0), height(0), top(0), bottom(0), ink(false) {}
+};
+
+static int styledGlyphAdvance(font_t* font, uint32_t size, uint32_t c) {
+	const CachedGlyph* cg = glyphFor(font, size, c);
+	if(cg == NULL || !cg->valid)
+		return (int)(size / 2);
+	return cg->advance;
+}
+
+static StyledRunMetrics measureStyledRun(const std::vector<uint32_t>& cps,
+		font_t* font, uint32_t size) {
+	StyledRunMetrics m;
+	if(font == NULL || size == 0)
+		return m;
+	for(size_t i = 0; i < cps.size(); ++i) {
+		uint32_t c = cps[i];
+		const CachedGlyph* cg = glyphFor(font, size, c);
+		if(cg == NULL || !cg->valid) {
+			m.width += (int)(size / 2);
+			if(m.height < (int)size) m.height = (int)size;
+			continue;
+		}
+		m.width += cg->advance;
+		if(m.height < cg->height) m.height = cg->height;
+		if(c == ' ' || c == '\t' || c == 0x3000)
+			continue;
+		if(cg->rows <= 0)
+			continue;
+		int gt = cg->asc - cg->top;
+		int gb = gt + cg->rows;
+		if(!m.ink || gt < m.top) m.top = gt;
+		if(!m.ink || gb > m.bottom) m.bottom = gb;
+		m.ink = true;
+	}
+	if(m.height <= 0) m.height = (int)size;
+	return m;
+}
+
+void graph_measure_text_font_styled(const char* str, font_t* font,
+		uint32_t size, int weight, int* outW, int* outH) {
+	(void)weight;
+	std::vector<uint32_t> cps;
+	decodeStyledRun(str, cps);
+	StyledRunMetrics m = measureStyledRun(cps, font, size);
+	if(outW != NULL) *outW = m.width;
+	if(outH != NULL) *outH = m.height;
+}
+
+void graph_draw_text_font_styled(graph_t* g, int32_t x, int32_t y,
+		int32_t w, int32_t h, const char* str, font_t* font,
+		const FontTextStyle& st) {
+	if(g == NULL || str == NULL || str[0] == 0 || font == NULL || st.size == 0)
+		return;
+	std::vector<uint32_t> cps;
+	decodeStyledRun(str, cps);
+	if(cps.empty())
+		return;
+	StyledRunMetrics m = measureStyledRun(cps, font, st.size);
+	if(st.ellipsis && st.maxWidth > 0 && m.width > st.maxWidth) {
+		static const uint32_t ellipsisChar = 0x2026;
+		int ellW = styledGlyphAdvance(font, st.size, ellipsisChar);
+		const CachedGlyph* ecg = glyphFor(font, st.size, ellipsisChar);
+		std::vector<uint32_t> tail;
+		if(ecg != NULL && ecg->valid && ellW > 0)
+			tail.push_back(ellipsisChar);
+		else {
+			tail.push_back('.');
+			tail.push_back('.');
+			tail.push_back('.');
+			ellW = 3 * styledGlyphAdvance(font, st.size, '.');
+		}
+		int limit = st.maxWidth - ellW;
+		if(limit < 0) limit = 0;
+		int used = 0;
+		std::vector<uint32_t> cut;
+		for(size_t i = 0; i < cps.size(); ++i) {
+			int adv = styledGlyphAdvance(font, st.size, cps[i]);
+			if(used + adv > limit)
+				break;
+			cut.push_back(cps[i]);
+			used += adv;
+		}
+		cut.insert(cut.end(), tail.begin(), tail.end());
+		cps.swap(cut);
+		m = measureStyledRun(cps, font, st.size);
+	}
+	int32_t drawX = x;
+	if(st.align & FONT_ALIGN_H_CENTER)
+		drawX += (w - m.width) / 2;
+	else if(st.align & FONT_ALIGN_RIGHT)
+		drawX += w - m.width;
+	int32_t drawY = y;
+	if(st.align & (FONT_ALIGN_V_CENTER | FONT_ALIGN_TOP | FONT_ALIGN_BOTTOM)) {
+		if(st.align & FONT_ALIGN_V_CENTER) {
+			if(m.ink)
+				drawY = y + (h - m.top - m.bottom) / 2;
+			else {
+				face_info_t face;
+				if(font_get_face(font, st.size, &face) == 0 && face.ascender > 0) {
+					int32_t baseline = y + h / 2 + ((int32_t)st.size * 37 + 50) / 100;
+					drawY = baseline - face.ascender / 64;
+				}
+				else
+					drawY = y + (h - m.height) / 2;
+			}
+		}
+		else if(st.align & FONT_ALIGN_BOTTOM)
+			drawY = m.ink ? (y + h - m.bottom) : (y + h - m.height);
+		else if(m.ink)
+			drawY = y - m.top;
+	}
+	int dxMax = st.weight >= 800 ? 2 : (st.weight >= 600 ? 1 : 0);
+	int slant = st.italic ? (int)(st.size / 4) : 0;
+	if(slant < 1) slant = 0;
+	int32_t cx = drawX;
+	for(size_t i = 0; i < cps.size(); ++i) {
+		uint32_t c = cps[i];
+		const CachedGlyph* cg = glyphFor(font, st.size, c);
+		if(cg == NULL || !cg->valid) {
+			cx += (int32_t)(st.size / 2);
+			continue;
+		}
+		for(int dx = 0; dx <= dxMax; ++dx) {
+			int32_t gx = cx + cg->left + dx;
+			int32_t gy = drawY - cg->top + cg->asc;
+			if(slant > 0)
+				glyphBlitSlanted(g, gx, gy, cg, st.color, slant);
+			else
+				glyphBlit(g, gx, gy, cg, st.color);
+		}
+		cx += cg->advance;
+	}
+	if(st.decoration != 0 && m.width > 0) {
+		face_info_t face;
+		int asc = (int)(st.size * 4 / 5);
+		if(font_get_face(font, st.size, &face) == 0 && face.ascender > 0)
+			asc = face.ascender / 64;
+		int baseline = drawY + asc;
+		int thick = st.decorationThickness > 0 ? st.decorationThickness : 1;
+		uint32_t dc = st.hasDecorationColor ? st.decorationColor : st.color;
+		if(st.decoration & 1) {
+			int off = st.underlineOffset >= 0 ? st.underlineOffset : 1;
+			graph_fill_rect(g, drawX, baseline + off, m.width, thick, dc);
+		}
+		if(st.decoration & 2) {
+			int oy = drawY + (m.ink ? m.top : 0);
+			if(oy < drawY) oy = drawY;
+			graph_fill_rect(g, drawX, oy, m.width, thick, dc);
+		}
+		if(st.decoration & 4) {
+			int mid = baseline - (int)(st.size * 3 / 10);
+			graph_fill_rect(g, drawX, mid, m.width, thick, dc);
+		}
+	}
 }
 
 } /* namespace Ewok */

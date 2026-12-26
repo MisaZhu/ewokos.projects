@@ -221,9 +221,10 @@ void kitDrawIcon(graph_t* g, KitIcon icon, int x, int y, int size, uint32_t colo
 
 Icon::Icon(KitIcon ic): icon(ic) { alpha = true; }
 void Icon::setIcon(KitIcon ic) { icon = ic; update(); }
-void Icon::onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
+void Icon::onRepaint(graph_t* g, XTheme* theme, const grect_t& rDev) {
+	grect_t r = kitLogicalRect(rDev);
 	if(hasStyle())
-		paintStyle(g, theme, r, false);
+		paintStyle(g, theme, rDev, false);
 	const Style* s = computedStyle();
 	uint32_t c = styleTextColor(s, C_BODY);
 	int pad = ControlUtil::insetLeft(s);
@@ -238,14 +239,15 @@ void Icon::onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
 /* ------------------------------------------------------------------ */
 Badge::Badge(const string& t, bool withDot): text(t), dot(withDot) {}
 void Badge::setText(const string& t) { text = t; update(); }
-void Badge::onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
+void Badge::onRepaint(graph_t* g, XTheme* theme, const grect_t& rDev) {
+	grect_t r = kitLogicalRect(rDev);
 	bool styled = hasStyle();
 	if(styled)
-		paintStyle(g, theme, r, false);
+		paintStyle(g, theme, rDev, false);
 	const Style* s = computedStyle();
 	uint32_t fg = styleTextColor(s, 0xffffffff);
 	uint32_t bg = (s != NULL && s->hasBackground) ? s->background : C_INDIGO;
-	int fs = (s != NULL && s->fontSize > 0) ? s->fontSize : 11;
+	int fs = kitFontSize(s, 11);
 	int pad = 8;
 	int dotW = dot ? 10 : 0;
 	int tw = textW(text, fs) + pad * 2 + dotW;
@@ -263,13 +265,14 @@ void Badge::onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
 
 /* ------------------------------------------------------------------ */
 Tag::Tag(const string& t, bool closeable): text(t), closable(closeable) { alpha = true; }
-void Tag::onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
+void Tag::onRepaint(graph_t* g, XTheme* theme, const grect_t& rDev) {
+	grect_t r = kitLogicalRect(rDev);
 	if(hasStyle())
-		paintStyle(g, theme, r, false);
+		paintStyle(g, theme, rDev, false);
 	const Style* s = computedStyle();
 	uint32_t fg = styleTextColor(s, 0xff334155);
 	uint32_t bg = (s != NULL && s->hasBackground) ? s->background : C_SOFT;
-	int fs = (s != NULL && s->fontSize > 0) ? s->fontSize : 12;
+	int fs = kitFontSize(s, 12);
 	if(s == NULL || !s->hasBackground)
 		fillR(g, r.x, r.y, r.w, r.h, 6, bg);
 	Metrics m = fontMetrics(font(), fs);
@@ -284,8 +287,8 @@ void Tag::onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
 }
 bool Tag::onMouse(xevent_t* ev) {
 	if(ev->state == MOUSE_STATE_CLICK && closable) {
-		gpos_t p = getInsidePos(ev->value.mouse.x, ev->value.mouse.y);
-		if(p.x >= area.w - 22 && onClose)
+		gpos_t p = kitInsidePos(this, ev);
+		if(p.x >= kitLogical(area.w) - 22 && onClose)
 			onClose();
 		return true;
 	}
@@ -294,16 +297,17 @@ bool Tag::onMouse(xevent_t* ev) {
 
 /* ------------------------------------------------------------------ */
 Kbd::Kbd(const string& t): text(t) { alpha = true; }
-void Kbd::onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
+void Kbd::onRepaint(graph_t* g, XTheme* theme, const grect_t& rDev) {
+	grect_t r = kitLogicalRect(rDev);
 	if(hasStyle())
-		paintStyle(g, theme, r, false);
+		paintStyle(g, theme, rDev, false);
 	const Style* s = computedStyle();
 	uint32_t fg = styleTextColor(s, 0xff334155);
 	if(s == NULL || !s->hasBackground)
 		fillR(g, r.x, r.y, r.w, r.h, 5, C_SOFT);
 	if(s == NULL || s->borderWidth <= 0)
 		strokeR(g, r.x, r.y, r.w, r.h, 5, 1, 0xffcbd5e1);
-	int fs = (s != NULL && s->fontSize > 0) ? s->fontSize : 11;
+	int fs = kitFontSize(s, 11);
 	Metrics m = fontMetrics(font(), fs);
 	int tw = textW(text, fs);
 	Kit::text(g, text, r.x + (r.w - tw) / 2, r.y + (r.h - m.height) / 2, fs, fg, true);
@@ -312,7 +316,8 @@ void Kbd::onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
 /* ------------------------------------------------------------------ */
 Alert::Alert(const string& t, const string& m, KitAlertVariant v)
 	: title(t), message(m), variant(v), dismissible(false) {}
-void Alert::onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
+void Alert::onRepaint(graph_t* g, XTheme* theme, const grect_t& rDev) {
+	grect_t r = kitLogicalRect(rDev);
 	uint32_t fg, bg, accent;
 	switch(variant) {
 	case AlertSuccess: fg = C_EMERALD_D; bg = C_EMERALD_L; accent = C_EMERALD; break;
@@ -321,7 +326,7 @@ void Alert::onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
 	default: fg = C_INDIGO_D; bg = C_INDIGO_L; accent = C_INDIGO; break;
 	}
 	if(hasStyle())
-		paintStyle(g, theme, r, false);
+		paintStyle(g, theme, rDev, false);
 	const Style* s = computedStyle();
 	if(s == NULL || !s->hasBackground)
 		fillR(g, r.x, r.y, r.w, r.h, 10, bg);
@@ -349,8 +354,8 @@ void Alert::onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
 }
 bool Alert::onMouse(xevent_t* ev) {
 	if(ev->state == MOUSE_STATE_CLICK && dismissible) {
-		gpos_t p = getInsidePos(ev->value.mouse.x, ev->value.mouse.y);
-		if(p.x >= area.w - 28 && p.y <= 28 && onDismiss) onDismiss();
+		gpos_t p = kitInsidePos(this, ev);
+		if(p.x >= kitLogical(area.w) - 28 && p.y <= 28 && onDismiss) onDismiss();
 		return true;
 	}
 	return Widget::onMouse(ev);
@@ -363,9 +368,10 @@ void Spinner::doTimer(uint32_t fps, uint32_t steps) {
 	update();
 	Widget::doTimer(fps, steps);
 }
-void Spinner::onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
+void Spinner::onRepaint(graph_t* g, XTheme* theme, const grect_t& rDev) {
+	grect_t r = kitLogicalRect(rDev);
 	if(hasStyle())
-		paintStyle(g, theme, r, false);
+		paintStyle(g, theme, rDev, false);
 	const Style* s = computedStyle();
 	uint32_t c = styleTextColor(s, C_INDIGO);
 	int size = r.w < r.h ? r.w : r.h;
@@ -381,9 +387,10 @@ void Spinner::onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
 }
 
 Skeleton::Skeleton() { alpha = true; }
-void Skeleton::onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
+void Skeleton::onRepaint(graph_t* g, XTheme* theme, const grect_t& rDev) {
+	grect_t r = kitLogicalRect(rDev);
 	if(hasStyle())
-		paintStyle(g, theme, r, false);
+		paintStyle(g, theme, rDev, false);
 	const Style* s = computedStyle();
 	if(s == NULL || !s->hasBackground)
 		fillR(g, r.x, r.y, r.w, r.h, 8, 0xffe2e8f0);
@@ -395,9 +402,10 @@ void Shimmer::doTimer(uint32_t fps, uint32_t steps) {
 	update();
 	Widget::doTimer(fps, steps);
 }
-void Shimmer::onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
+void Shimmer::onRepaint(graph_t* g, XTheme* theme, const grect_t& rDev) {
+	grect_t r = kitLogicalRect(rDev);
 	if(hasStyle())
-		paintStyle(g, theme, r, false);
+		paintStyle(g, theme, rDev, false);
 	const Style* s = computedStyle();
 	if(s == NULL || !s->hasBackground)
 		fillR(g, r.x, r.y, r.w, r.h, 8, 0xffe2e8f0);
@@ -414,9 +422,10 @@ void Shimmer::onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
 
 /* ------------------------------------------------------------------ */
 Empty::Empty(const string& t, const string& d, KitIcon ic): title(t), description(d), icon(ic) { alpha = true; }
-void Empty::onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
+void Empty::onRepaint(graph_t* g, XTheme* theme, const grect_t& rDev) {
+	grect_t r = kitLogicalRect(rDev);
 	if(hasStyle())
-		paintStyle(g, theme, r, false);
+		paintStyle(g, theme, rDev, false);
 	int cx = r.x + r.w / 2;
 	int y = r.y + r.h / 2 - 34;
 	int circleR = 24;
@@ -437,9 +446,10 @@ void Empty::onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
 
 /* ------------------------------------------------------------------ */
 Marker::Marker(const string& t): text(t) { alpha = true; }
-void Marker::onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
+void Marker::onRepaint(graph_t* g, XTheme* theme, const grect_t& rDev) {
+	grect_t r = kitLogicalRect(rDev);
 	if(hasStyle())
-		paintStyle(g, theme, r, false);
+		paintStyle(g, theme, rDev, false);
 	int fs = 12;
 	Metrics m = fontMetrics(font(), fs);
 	int tw = textW(text, fs);
@@ -458,16 +468,17 @@ void Marker::onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
 
 /* ------------------------------------------------------------------ */
 Bubble::Bubble(const string& t, bool rightSide): text(t), rightAligned(rightSide) { alpha = true; }
-void Bubble::onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
+void Bubble::onRepaint(graph_t* g, XTheme* theme, const grect_t& rDev) {
+	grect_t r = kitLogicalRect(rDev);
 	if(hasStyle())
-		paintStyle(g, theme, r, false);
+		paintStyle(g, theme, rDev, false);
 	const Style* s = computedStyle();
 	uint32_t bg = (s != NULL && s->hasBackground) ? s->background :
 			(rightAligned ? C_INDIGO : C_SOFT);
 	uint32_t fg = styleTextColor(s, rightAligned ? 0xffffffff : C_BODY);
 	if(s == NULL || !s->hasBackground)
 		fillR(g, r.x, r.y, r.w, r.h, 12, bg);
-	int fs = (s != NULL && s->fontSize > 0) ? s->fontSize : 13;
+	int fs = kitFontSize(s, 13);
 	int tw = textW(text, fs);
 	int bw = tw + 24;
 	if(bw > r.w) bw = r.w;
@@ -478,9 +489,10 @@ void Bubble::onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
 
 /* ------------------------------------------------------------------ */
 Attachment::Attachment(const string& n, const string& sz): name(n), sizeText(sz), removable(true) { alpha = true; }
-void Attachment::onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
+void Attachment::onRepaint(graph_t* g, XTheme* theme, const grect_t& rDev) {
+	grect_t r = kitLogicalRect(rDev);
 	if(hasStyle())
-		paintStyle(g, theme, r, false);
+		paintStyle(g, theme, rDev, false);
 	const Style* s = computedStyle();
 	if(s == NULL || !s->hasBackground)
 		fillR(g, r.x, r.y, r.w, r.h, 10, C_SURFACE);
@@ -499,8 +511,8 @@ void Attachment::onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
 }
 bool Attachment::onMouse(xevent_t* ev) {
 	if(ev->state == MOUSE_STATE_CLICK && removable) {
-		gpos_t p = getInsidePos(ev->value.mouse.x, ev->value.mouse.y);
-		if(p.x >= area.w - 28 && onRemove) onRemove();
+		gpos_t p = kitInsidePos(this, ev);
+		if(p.x >= kitLogical(area.w) - 28 && onRemove) onRemove();
 		return true;
 	}
 	return Widget::onMouse(ev);
@@ -520,9 +532,10 @@ void Clipboard::doTimer(uint32_t fps, uint32_t steps) {
 	}
 	Widget::doTimer(fps, steps);
 }
-void Clipboard::onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
+void Clipboard::onRepaint(graph_t* g, XTheme* theme, const grect_t& rDev) {
+	grect_t r = kitLogicalRect(rDev);
 	if(hasStyle())
-		paintStyle(g, theme, r, false);
+		paintStyle(g, theme, rDev, false);
 	const Style* s = computedStyle();
 	uint32_t bg = (s != NULL && s->hasBackground) ? s->background :
 			(copied ? C_EMERALD : C_INDIGO);
@@ -553,9 +566,10 @@ GroupBox::GroupBox(const string& t): title(t) {
 	alpha = true;
 	setClass("w-full pt-3");
 }
-void GroupBox::onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
+void GroupBox::onRepaint(graph_t* g, XTheme* theme, const grect_t& rDev) {
+	grect_t r = kitLogicalRect(rDev);
 	if(hasStyle())
-		paintStyle(g, theme, r, false);
+		paintStyle(g, theme, rDev, false);
 	else
 		strokeR(g, r.x, r.y + 8, r.w, r.h - 8, 10, 1, C_LINE);
 	if(!title.empty()) {
@@ -575,9 +589,10 @@ void DescriptionList::addItem(const string& key, const string& value) {
 	update();
 }
 void DescriptionList::clear() { keys.clear(); values.clear(); update(); }
-void DescriptionList::onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
+void DescriptionList::onRepaint(graph_t* g, XTheme* theme, const grect_t& rDev) {
+	grect_t r = kitLogicalRect(rDev);
 	if(hasStyle())
-		paintStyle(g, theme, r, false);
+		paintStyle(g, theme, rDev, false);
 	int rowH = 30;
 	int y = r.y;
 	for(size_t i = 0; i < keys.size(); i++) {
@@ -595,9 +610,10 @@ void DescriptionList::onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
 
 /* ------------------------------------------------------------------ */
 DiffView::DiffView(): showNumbers(true) { alpha = true; }
-void DiffView::onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
+void DiffView::onRepaint(graph_t* g, XTheme* theme, const grect_t& rDev) {
+	grect_t r = kitLogicalRect(rDev);
 	if(hasStyle())
-		paintStyle(g, theme, r, false);
+		paintStyle(g, theme, rDev, false);
 	grect_t old = g->clip;
 	graph_set_clip(g, r.x, r.y, r.w, r.h);
 	int rowH = 20;
@@ -634,9 +650,10 @@ void Rating::setValue(int v, bool notify) {
 	update();
 	if(notify && onChange) onChange(value);
 }
-void Rating::onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
+void Rating::onRepaint(graph_t* g, XTheme* theme, const grect_t& rDev) {
+	grect_t r = kitLogicalRect(rDev);
 	if(hasStyle())
-		paintStyle(g, theme, r, false);
+		paintStyle(g, theme, rDev, false);
 	int size = r.h - 4;
 	if(size > 20) size = 20;
 	if(size < 8) size = 8;
@@ -649,8 +666,8 @@ void Rating::onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
 }
 bool Rating::onMouse(xevent_t* ev) {
 	if(ev->state == MOUSE_STATE_CLICK) {
-		gpos_t p = getInsidePos(ev->value.mouse.x, ev->value.mouse.y);
-		int size = area.h - 4;
+		gpos_t p = kitInsidePos(this, ev);
+		int size = kitLogical(area.h) - 4;
 		if(size > 20) size = 20;
 		int idx = (p.x - 2) / (size + 3) + 1;
 		if(idx < 0) idx = 0;
@@ -672,9 +689,10 @@ void Stepper::setActive(int i, bool notify) {
 	update();
 	if(notify && onChange) onChange(active);
 }
-void Stepper::onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
+void Stepper::onRepaint(graph_t* g, XTheme* theme, const grect_t& rDev) {
+	grect_t r = kitLogicalRect(rDev);
 	if(hasStyle())
-		paintStyle(g, theme, r, false);
+		paintStyle(g, theme, rDev, false);
 	int n = (int)steps.size();
 	if(n <= 0) return;
 	int cy = r.y + 14;
@@ -704,9 +722,9 @@ void Stepper::onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
 }
 bool Stepper::onMouse(xevent_t* ev) {
 	if(ev->state == MOUSE_STATE_CLICK && steps.size() > 0) {
-		gpos_t p = getInsidePos(ev->value.mouse.x, ev->value.mouse.y);
+		gpos_t p = kitInsidePos(this, ev);
 		int n = (int)steps.size();
-		int left = 16, right = area.w - 16;
+		int left = 16, right = kitLogical(area.w) - 16;
 		int span = n > 1 ? (right - left) / (n - 1) : 1;
 		int idx = span > 0 ? (p.x - left + span / 2) / span : 0;
 		setActive(idx, true);
@@ -718,9 +736,10 @@ bool Stepper::onMouse(xevent_t* ev) {
 /* ------------------------------------------------------------------ */
 StatusBar::StatusBar(const string& l, const string& c, const string& r)
 	: leftText(l), centerText(c), rightText(r) {}
-void StatusBar::onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
+void StatusBar::onRepaint(graph_t* g, XTheme* theme, const grect_t& rDev) {
+	grect_t r = kitLogicalRect(rDev);
 	if(hasStyle())
-		paintStyle(g, theme, r, false);
+		paintStyle(g, theme, rDev, false);
 	const Style* s = computedStyle();
 	if(s == NULL || !s->hasBackground)
 		graph_fill_rect(g, r.x, r.y, r.w, r.h, C_SOFT2);
@@ -754,9 +773,10 @@ void Sidebar::setSelected(int i, bool notify) {
 	update();
 	if(notify && onChange) onChange(selected);
 }
-void Sidebar::onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
+void Sidebar::onRepaint(graph_t* g, XTheme* theme, const grect_t& rDev) {
+	grect_t r = kitLogicalRect(rDev);
 	if(hasStyle())
-		paintStyle(g, theme, r, false);
+		paintStyle(g, theme, rDev, false);
 	int y = r.y + 4;
 	for(size_t i = 0; i < items.size(); i++) {
 		if(y + itemHeight > r.y + r.h)
@@ -778,7 +798,7 @@ void Sidebar::onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
 }
 bool Sidebar::onMouse(xevent_t* ev) {
 	if(ev->state == MOUSE_STATE_CLICK) {
-		gpos_t p = getInsidePos(ev->value.mouse.x, ev->value.mouse.y);
+		gpos_t p = kitInsidePos(this, ev);
 		int idx = (p.y - 4) / itemHeight;
 		if(idx >= 0 && idx < (int)items.size())
 			setSelected(idx, true);

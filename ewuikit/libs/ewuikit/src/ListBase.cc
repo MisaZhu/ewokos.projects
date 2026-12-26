@@ -1,4 +1,5 @@
 #include <ewui/ListBase.h>
+#include <x++/X.h>
 #include <ewoksys/basic_math.h>
 #include <ewoksys/keydef.h>
 
@@ -7,7 +8,7 @@ namespace Ewok {
 ListBase::ListBase() {
 	itemNum = 0;
 	itemStart = 0;
-	itemMargin = 2;
+	itemMargin = X::hidpiSize(2);
 	itemSelected = 0;
 	pixelOffset = 0;
 	wheelStep = 0;
@@ -52,8 +53,8 @@ bool ListBase::onMouse(xevent_t* ev) {
 			int32_t step = wheelStep;
 			if(step <= 0) {
 				step = getScrollUnit() / 3;
-				if(step < 8)
-					step = 8;
+				if(step < X::hidpiSize(8))
+					step = X::hidpiSize(8);
 			}
 			bool up = (ev->value.mouse.button == MOUSE_BUTTON_SCROLL_UP);
 			/*pixel pos grows towards the list end (same convention as the

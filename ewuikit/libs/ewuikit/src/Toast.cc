@@ -1,4 +1,5 @@
 #include <ewui/Toast.h>
+#include <x++/X.h>
 #include <ewui/ControlUtil.h>
 #include <ewui/RootWidget.h>
 using namespace Ewok;
@@ -42,7 +43,7 @@ void Toast::onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
 	}
 	uint32_t bg = theme != NULL ? theme->basic.selectBGColor : 0xff303030;
 	uint32_t fg = theme != NULL ? theme->basic.selectColor : 0xffffffff;
-	ControlUtil::fillRound(g, r.x, r.y, r.w, r.h, 6, bg);
+	ControlUtil::fillRound(g, r.x, r.y, r.w, r.h, X::hidpiSize(6), bg);
 	Style tmp{};
 	tmp.hasColor = true;
 	tmp.color = fg;

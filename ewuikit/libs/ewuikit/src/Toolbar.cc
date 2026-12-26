@@ -1,4 +1,5 @@
 #include <ewui/Toolbar.h>
+#include <x++/X.h>
 #include <ewui/ControlUtil.h>
 using namespace Ewok;
 
@@ -26,10 +27,12 @@ void ToolbarSeparator::onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
 	uint32_t c = theme->basic.fgDisableColor;
 	if(horizontal) {
 		int y = r.y + r.h / 2;
-		graph_fill_rect(g, r.x + 4, y, r.w - 8, 1, c);
+		int pad = X::hidpiSize(4);
+		graph_fill_rect(g, r.x + pad, y, r.w - pad * 2, X::hidpiSize(1), c);
 	}
 	else {
 		int x = r.x + r.w / 2;
-		graph_fill_rect(g, x, r.y + 4, 1, r.h - 8, c);
+		int pad = X::hidpiSize(4);
+		graph_fill_rect(g, x, r.y + pad, X::hidpiSize(1), r.h - pad * 2, c);
 	}
 }

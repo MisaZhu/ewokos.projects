@@ -4,7 +4,8 @@
 #   widgetLab      22 core controls interactive reference (preview/code/docs)
 #   markdownDemo   Markdown widget showcase
 #   ewuiKitDemo    EWUI Kit 59-component showcase (links libewuikit.a)
-DIRS = tailwindDemo widgetGallery widgetLab markdownDemo ewuiKitDemo
+#   webviewDemo    WebView HTML/CSS/JavaScript/Markdown showcase (links ewebview)
+DIRS = tailwindDemo widgetGallery widgetLab markdownDemo ewuiKitDemo webviewDemo
 
 all: $(DIRS)
 

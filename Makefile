@@ -140,6 +140,9 @@ SGLang: vLLM
 # that the system build stages before projs runs, and its Makefile rebuilds the
 # wolfssl/socket libs on demand; it needs no ordering edge against other projects.
 
+# ewuikit's WebView component links the shared ewebview engine built by browser.
+ewuikit: browser
+
 # kudacc is a HOST tool -- the in-house nvcc-compatible CUDA device compiler
 # (host clang/gcc; see projects/kudacc/Makefile, "not part of the EwokOS target
 # image").  It is deliberately kept OUT of DIRS so it never appears in the

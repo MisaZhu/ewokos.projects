@@ -1,4 +1,5 @@
 #include <ewui/Pagination.h>
+#include <x++/X.h>
 #include <ewui/ControlUtil.h>
 #include <ewui/RootWidget.h>
 #include <ewoksys/keydef.h>
@@ -81,7 +82,7 @@ bool Pagination::onMouse(xevent_t* ev) {
 	const Style* s = computedStyle();
 	int left = ControlUtil::insetLeft(s), right = ControlUtil::insetRight(s);
 	int x0 = left, w = area.w - left - right;
-	int gap = 4;
+	int gap = X::hidpiSize(4);
 	int n = (int)items.size();
 	if(n <= 0 || w <= 0)
 		return true;
@@ -134,7 +135,7 @@ void Pagination::onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
 	int n = (int)items.size();
 	if(w <= 0 || h <= 0 || n <= 0)
 		return;
-	int gap = 4;
+	int gap = X::hidpiSize(4);
 	int bw = (w - gap * (n - 1)) / n;
 	RootWidget* root = getRoot();
 	uint32_t accent = root != NULL ? root->styleTheme()->accent : 0xff0a84ff;
@@ -143,7 +144,7 @@ void Pagination::onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
 	if(s != NULL && s->opacity >= 0 && s->opacity < 100)
 		ink = ControlUtil::withOpacity(ink, s->opacity);
 	uint32_t edge = (s != NULL && s->hasBorderColor) ? s->borderColor : 0xffcbd5e1;
-	int radius = (s != NULL && s->radius > 0) ? s->radius : 6;
+	int radius = (s != NULL && s->radius > 0) ? s->radius : X::hidpiSize(6);
 	for(int i = 0; i < n; i++) {
 		int bx = x0 + i * (bw + gap);
 		bool selected = items[i].target == page && !items[i].gap;
@@ -156,7 +157,7 @@ void Pagination::onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
 		if(selected)
 			ControlUtil::fillRound(g, bx, r.y + top, bw, h, radius, accent);
 		else if(enabled)
-			ControlUtil::contourRound(g, bx, r.y + top, bw, h, radius, 1, edge);
+			ControlUtil::contourRound(g, bx, r.y + top, bw, h, radius, X::hidpiSize(1), edge);
 		if(items[i].gap) {
 			tmp.color = 0xff94a3b8;
 		}

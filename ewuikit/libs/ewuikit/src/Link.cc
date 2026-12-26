@@ -1,5 +1,7 @@
 #include <ewui/Link.h>
+#include <x++/X.h>
 #include <ewui/ControlUtil.h>
+#include <ewui/TextDraw.h>
 #include <ewui/RootWidget.h>
 #include <ewoksys/keydef.h>
 using namespace Ewok;
@@ -60,15 +62,24 @@ void Link::onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
 		ink = root != NULL ? root->styleTheme()->accent : 0xff2563eb;
 	}
 	if(theme != NULL && theme->getFont() != NULL && !text.empty()) {
-		int size = ControlUtil::fontSize(s, theme);
 		grect_t tr = {r.x + padL, r.y, r.w - 2 * padL, r.h};
-		graph_draw_text_font_align(g, tr.x, tr.y, tr.w, tr.h, text.c_str(), theme->getFont(),
-				size, ink, FONT_ALIGN_LEFT | FONT_ALIGN_V_CENTER);
-		if(underline || current) {
-			int tw = 0, th = 0;
-			font_text_size(text.c_str(), theme->getFont(), size, (uint32_t*)&tw, (uint32_t*)&th);
-			int lineY = r.y + (r.h + size) / 2 - 1;
-			graph_fill_rect(g, tr.x, lineY, tw, 1, ink);
+		if(s != NULL) {
+			Style ts = *s;
+			if(underline || current)
+				ts.textDecoration = (ts.textDecoration > 0 ? ts.textDecoration : 0) | 1;
+			drawStyledText(g, theme, tr, text.c_str(), &ts,
+					FONT_ALIGN_LEFT | FONT_ALIGN_V_CENTER, ink, disabled);
+		}
+		else {
+			int size = ControlUtil::fontSize(s, theme);
+			graph_draw_text_font_align(g, tr.x, tr.y, tr.w, tr.h, text.c_str(), theme->getFont(),
+					size, ink, FONT_ALIGN_LEFT | FONT_ALIGN_V_CENTER);
+			if(underline || current) {
+				int tw = 0, th = 0;
+				font_text_size(text.c_str(), theme->getFont(), size, (uint32_t*)&tw, (uint32_t*)&th);
+				int lineY = r.y + (r.h + size) / 2 - X::hidpiSize(1);
+				graph_fill_rect(g, tr.x, lineY, tw, X::hidpiSize(1), ink);
+			}
 		}
 	}
 }

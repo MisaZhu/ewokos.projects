@@ -20,6 +20,7 @@ public:
 
 	void setLabel(const string& str);
 	const string& getLabel() { return label; }
+	gsize_t getPreferredSize(void) override;
 };
 
 }

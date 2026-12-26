@@ -482,9 +482,10 @@ void ItemList::setSelected(int i, bool notify) {
 		onSelect(selected);
 }
 
-void ItemList::onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
+void ItemList::onRepaint(graph_t* g, XTheme* theme, const grect_t& rDev) {
+	grect_t r = kitLogicalRect(rDev);
 	if(hasStyle())
-		paintStyle(g, theme, r, false);
+		paintStyle(g, theme, rDev, false);
 	const Style* s = computedStyle();
 	if(s == NULL || !s->hasBackground)
 		fillR(g, r.x, r.y, r.w, r.h, 10, C_SURFACE);
@@ -528,7 +529,7 @@ bool ItemList::onMouse(xevent_t* ev) {
 		int b = ev->value.mouse.button;
 		if(b == MOUSE_BUTTON_SCROLL_UP || b == MOUSE_BUTTON_SCROLL_DOWN) {
 			int total = (int)items.size() * rh + 8;
-			int maxS = total - area.h;
+			int maxS = total - kitLogical(area.h);
 			if(maxS < 0) maxS = 0;
 			scrollY += (b == MOUSE_BUTTON_SCROLL_UP ? -rh : rh);
 			if(scrollY < 0) scrollY = 0;
@@ -539,7 +540,7 @@ bool ItemList::onMouse(xevent_t* ev) {
 		return Widget::onMouse(ev);
 	}
 	if(ev->state == MOUSE_STATE_CLICK) {
-		gpos_t p = getInsidePos(ev->value.mouse.x, ev->value.mouse.y);
+		gpos_t p = kitInsidePos(this, ev);
 		int idx = (p.y - 4 + scrollY) / rh;
 		if(p.y >= 4 && idx >= 0 && idx < (int)items.size())
 			setSelected(idx, true);
@@ -641,9 +642,10 @@ void Table::onHeaderClick(int col) {
 		onSort(col, sortAsc);
 }
 
-void Table::onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
+void Table::onRepaint(graph_t* g, XTheme* theme, const grect_t& rDev) {
+	grect_t r = kitLogicalRect(rDev);
 	if(hasStyle())
-		paintStyle(g, theme, r, false);
+		paintStyle(g, theme, rDev, false);
 	const Style* s = computedStyle();
 	if(s == NULL || !s->hasBackground)
 		fillR(g, r.x, r.y, r.w, r.h, 12, C_SURFACE);
@@ -699,8 +701,8 @@ void Table::onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
 bool Table::onMouse(xevent_t* ev) {
 	if(ev->state != MOUSE_STATE_CLICK)
 		return Widget::onMouse(ev);
-	computeColumns(area.w - 8);
-	gpos_t p = getInsidePos(ev->value.mouse.x, ev->value.mouse.y);
+	computeColumns(kitLogical(area.w) - 8);
+	gpos_t p = kitInsidePos(this, ev);
 	int x0 = 4, y0 = 4, headerH = 32;
 	if(p.y >= y0 && p.y < y0 + headerH) {
 		int cx = x0;
@@ -784,9 +786,10 @@ void TreeView::setSelected(int i, bool notify) {
 		onSelect(selected);
 }
 
-void TreeView::onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
+void TreeView::onRepaint(graph_t* g, XTheme* theme, const grect_t& rDev) {
+	grect_t r = kitLogicalRect(rDev);
 	if(hasStyle())
-		paintStyle(g, theme, r, false);
+		paintStyle(g, theme, rDev, false);
 	const Style* s = computedStyle();
 	if(s == NULL || !s->hasBackground)
 		fillR(g, r.x, r.y, r.w, r.h, 10, C_SURFACE);
@@ -828,7 +831,7 @@ void TreeView::onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
 bool TreeView::onMouse(xevent_t* ev) {
 	if(ev->state != MOUSE_STATE_CLICK)
 		return Widget::onMouse(ev);
-	gpos_t p = getInsidePos(ev->value.mouse.x, ev->value.mouse.y);
+	gpos_t p = kitInsidePos(this, ev);
 	int rh = rowHeight > 10 ? rowHeight : 24;
 	int y = 4;
 	for(size_t i = 0; i < nodes.size(); i++) {
@@ -847,7 +850,7 @@ bool TreeView::onMouse(xevent_t* ev) {
 			return true;
 		}
 		y += rh;
-		if(y > area.h)
+		if(y > kitLogical(area.h))
 			break;
 	}
 	return true;
@@ -869,9 +872,10 @@ void VirtualList::setSelected(int i, bool notify) {
 		onSelect(selected);
 }
 
-void VirtualList::onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
+void VirtualList::onRepaint(graph_t* g, XTheme* theme, const grect_t& rDev) {
+	grect_t r = kitLogicalRect(rDev);
 	if(hasStyle())
-		paintStyle(g, theme, r, false);
+		paintStyle(g, theme, rDev, false);
 	const Style* s = computedStyle();
 	if(s == NULL || !s->hasBackground)
 		fillR(g, r.x, r.y, r.w, r.h, 10, C_SURFACE);
@@ -921,7 +925,7 @@ bool VirtualList::onMouse(xevent_t* ev) {
 		int b = ev->value.mouse.button;
 		if(b == MOUSE_BUTTON_SCROLL_UP || b == MOUSE_BUTTON_SCROLL_DOWN) {
 			int total = (int)items.size() * rh;
-			int maxS = total - area.h;
+			int maxS = total - kitLogical(area.h);
 			if(maxS < 0) maxS = 0;
 			scrollY += (b == MOUSE_BUTTON_SCROLL_UP ? -rh : rh);
 			if(scrollY < 0) scrollY = 0;
@@ -932,7 +936,7 @@ bool VirtualList::onMouse(xevent_t* ev) {
 		return Widget::onMouse(ev);
 	}
 	if(ev->state == MOUSE_STATE_CLICK) {
-		gpos_t p = getInsidePos(ev->value.mouse.x, ev->value.mouse.y);
+		gpos_t p = kitInsidePos(this, ev);
 		int idx = (p.y + scrollY) / rh;
 		if(idx >= 0 && idx < (int)items.size())
 			setSelected(idx, true);
@@ -972,23 +976,26 @@ void Dock::setActive(int index, bool notify) {
 }
 
 void Dock::onLayout() {
-	if(area.w <= 0 || area.h <= 0)
+	int aw = kitLogical(area.w);
+	int ah = kitLogical(area.h);
+	if(aw <= 0 || ah <= 0)
 		return;
 	int top = headerH;
-	int ph = area.h - top;
+	int ph = ah - top;
 	if(ph < 0) ph = 0;
 	for(size_t i = 0; i < pages.size(); i++) {
 		Widget* p = pages[i];
 		if(p == NULL)
 			continue;
 		p->setVisible((int)i == active);
-		p->setArea(0, top, area.w, ph);
+		p->setArea(0, kitPx(top), kitPx(aw), kitPx(ph));
 	}
 }
 
-void Dock::onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
+void Dock::onRepaint(graph_t* g, XTheme* theme, const grect_t& rDev) {
+	grect_t r = kitLogicalRect(rDev);
 	if(hasStyle())
-		paintStyle(g, theme, r, false);
+		paintStyle(g, theme, rDev, false);
 	else
 		fillR(g, r.x, r.y, r.w, r.h, 10, C_SURFACE);
 	int hh = headerH;
@@ -1010,7 +1017,7 @@ void Dock::onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
 
 bool Dock::onEvent(xevent_t* ev) {
 	if(ev->type == XEVT_MOUSE && ev->state == MOUSE_STATE_CLICK) {
-		gpos_t p = getInsidePos(ev->value.mouse.x, ev->value.mouse.y);
+		gpos_t p = kitInsidePos(this, ev);
 		if(p.y >= 0 && p.y < headerH) {
 			int x = 6;
 			for(size_t i = 0; i < tabs.size(); i++) {
@@ -1036,7 +1043,9 @@ GridLayout::GridLayout(int columns, int gap): cols(columns > 0 ? columns : 1), g
 }
 
 void GridLayout::onLayout() {
-	if(area.w <= 0 || area.h <= 0)
+	int aw = kitLogical(area.w);
+	int ah = kitLogical(area.h);
+	if(aw <= 0 || ah <= 0)
 		return;
 	vector<Widget*> items;
 	for(Widget* wd = children; wd != NULL; wd = wd->getNext())
@@ -1047,14 +1056,15 @@ void GridLayout::onLayout() {
 		return;
 	int c = cols > 0 ? cols : 1;
 	int rows = (n + c - 1) / c;
-	int cellW = (area.w - gapPx * (c - 1)) / c;
-	int cellH = (area.h - gapPx * (rows - 1)) / rows;
+	int cellW = (aw - gapPx * (c - 1)) / c;
+	int cellH = (ah - gapPx * (rows - 1)) / rows;
 	if(cellW < 0) cellW = 0;
 	if(cellH < 0) cellH = 0;
 	for(int i = 0; i < n; i++) {
 		int row = i / c;
 		int col = i % c;
-		items[i]->setArea(col * (cellW + gapPx), row * (cellH + gapPx), cellW, cellH);
+		items[i]->setArea(kitPx(col * (cellW + gapPx)), kitPx(row * (cellH + gapPx)),
+				kitPx(cellW), kitPx(cellH));
 	}
 }
 
@@ -1087,22 +1097,25 @@ void Carousel::setCurrent(int index, bool notify) {
 }
 
 void Carousel::onLayout() {
-	if(area.w <= 0 || area.h <= 0)
+	int aw = kitLogical(area.w);
+	int ah = kitLogical(area.h);
+	if(aw <= 0 || ah <= 0)
 		return;
-	int ph = area.h - footerH;
+	int ph = ah - footerH;
 	if(ph < 0) ph = 0;
 	for(size_t i = 0; i < pages.size(); i++) {
 		Widget* p = pages[i];
 		if(p == NULL)
 			continue;
 		p->setVisible((int)i == current);
-		p->setArea(0, 0, area.w, ph);
+		p->setArea(0, 0, kitPx(aw), kitPx(ph));
 	}
 }
 
-void Carousel::onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
+void Carousel::onRepaint(graph_t* g, XTheme* theme, const grect_t& rDev) {
+	grect_t r = kitLogicalRect(rDev);
 	if(hasStyle())
-		paintStyle(g, theme, r, false);
+		paintStyle(g, theme, rDev, false);
 	else
 		fillR(g, r.x, r.y, r.w, r.h, 12, C_SURFACE);
 	int n = (int)pages.size();
@@ -1125,19 +1138,19 @@ void Carousel::onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
 
 bool Carousel::onEvent(xevent_t* ev) {
 	if(ev->type == XEVT_MOUSE && ev->state == MOUSE_STATE_CLICK) {
-		gpos_t p = getInsidePos(ev->value.mouse.x, ev->value.mouse.y);
-		if(p.y >= area.h - footerH && area.h >= footerH) {
+		gpos_t p = kitInsidePos(this, ev);
+		if(p.y >= kitLogical(area.h) - footerH && kitLogical(area.h) >= footerH) {
 			int n = (int)pages.size();
-			if(n > 1 && p.x >= area.w - 62 && p.x < area.w - 40) {
+			if(n > 1 && p.x >= kitLogical(area.w) - 62 && p.x < kitLogical(area.w) - 40) {
 				setCurrent((current - 1 + n) % n, true);
 				return true;
 			}
-			if(n > 1 && p.x >= area.w - 36 && p.x < area.w - 6) {
+			if(n > 1 && p.x >= kitLogical(area.w) - 36 && p.x < kitLogical(area.w) - 6) {
 				setCurrent((current + 1) % n, true);
 				return true;
 			}
 			int step = 16;
-			int startX = (area.w - n * step) / 2;
+			int startX = (kitLogical(area.w) - n * step) / 2;
 			for(int i = 0; i < n; i++) {
 				if(p.x >= startX + i * step && p.x < startX + (i + 1) * step) {
 					setCurrent(i, true);
@@ -1155,9 +1168,10 @@ bool Carousel::onEvent(xevent_t* ev) {
 /* ================================================================== */
 Chart::Chart(const string& t, int m): title(t), mode(m) { alpha = true; }
 
-void Chart::onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
+void Chart::onRepaint(graph_t* g, XTheme* theme, const grect_t& rDev) {
+	grect_t r = kitLogicalRect(rDev);
 	if(hasStyle())
-		paintStyle(g, theme, r, false);
+		paintStyle(g, theme, rDev, false);
 	const Style* s = computedStyle();
 	if(s == NULL || !s->hasBackground)
 		fillR(g, r.x, r.y, r.w, r.h, 12, C_SURFACE);
@@ -1251,9 +1265,10 @@ void Chart::onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
 /* ================================================================== */
 Plot::Plot(const string& t): title(t) { alpha = true; }
 
-void Plot::onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
+void Plot::onRepaint(graph_t* g, XTheme* theme, const grect_t& rDev) {
+	grect_t r = kitLogicalRect(rDev);
 	if(hasStyle())
-		paintStyle(g, theme, r, false);
+		paintStyle(g, theme, rDev, false);
 	const Style* s = computedStyle();
 	if(s == NULL || !s->hasBackground)
 		fillR(g, r.x, r.y, r.w, r.h, 12, C_SURFACE);
@@ -1347,30 +1362,33 @@ void Resizable::setPanels(Widget* a, Widget* b) {
 }
 
 void Resizable::onLayout() {
-	if(area.w <= 0 || area.h <= 0)
+	int aw = kitLogical(area.w);
+	int ah = kitLogical(area.h);
+	if(aw <= 0 || ah <= 0)
 		return;
 	int div = 6;
 	if(horizontal) {
-		int w1 = (area.w - div) * ratio / 100;
+		int w1 = (aw - div) * ratio / 100;
 		if(w1 < 0) w1 = 0;
 		if(first != NULL)
-			first->setArea(0, 0, w1, area.h);
+			first->setArea(0, 0, kitPx(w1), kitPx(ah));
 		if(second != NULL)
-			second->setArea(w1 + div, 0, area.w - w1 - div, area.h);
+			second->setArea(kitPx(w1 + div), 0, kitPx(aw - w1 - div), kitPx(ah));
 	}
 	else {
-		int h1 = (area.h - div) * ratio / 100;
+		int h1 = (ah - div) * ratio / 100;
 		if(h1 < 0) h1 = 0;
 		if(first != NULL)
-			first->setArea(0, 0, area.w, h1);
+			first->setArea(0, 0, kitPx(aw), kitPx(h1));
 		if(second != NULL)
-			second->setArea(0, h1 + div, area.w, area.h - h1 - div);
+			second->setArea(0, kitPx(h1 + div), kitPx(aw), kitPx(ah - h1 - div));
 	}
 }
 
-void Resizable::onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
+void Resizable::onRepaint(graph_t* g, XTheme* theme, const grect_t& rDev) {
+	grect_t r = kitLogicalRect(rDev);
 	if(hasStyle())
-		paintStyle(g, theme, r, false);
+		paintStyle(g, theme, rDev, false);
 	int div = 6;
 	if(horizontal) {
 		int splitX = r.x + (r.w - div) * ratio / 100;
@@ -1392,16 +1410,16 @@ void Resizable::onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
 
 bool Resizable::onEvent(xevent_t* ev) {
 	if(ev->type == XEVT_MOUSE) {
-		gpos_t p = getInsidePos(ev->value.mouse.x, ev->value.mouse.y);
+		gpos_t p = kitInsidePos(this, ev);
 		int div = 6;
 		if(ev->state == MOUSE_STATE_DOWN) {
 			bool near = false;
 			if(horizontal) {
-				int splitX = (area.w - div) * ratio / 100;
+				int splitX = (kitLogical(area.w) - div) * ratio / 100;
 				near = (p.x >= splitX - 4 && p.x <= splitX + div + 4);
 			}
 			else {
-				int splitY = (area.h - div) * ratio / 100;
+				int splitY = (kitLogical(area.h) - div) * ratio / 100;
 				near = (p.y >= splitY - 4 && p.y <= splitY + div + 4);
 			}
 			if(near) {
@@ -1415,12 +1433,12 @@ bool Resizable::onEvent(xevent_t* ev) {
 		else if(dragging && ev->state == MOUSE_STATE_DRAG) {
 			int rp = ratio;
 			if(horizontal) {
-				if(area.w - div > 0)
-					rp = p.x * 100 / (area.w - div);
+				if(kitLogical(area.w) - div > 0)
+					rp = p.x * 100 / (kitLogical(area.w) - div);
 			}
 			else {
-				if(area.h - div > 0)
-					rp = p.y * 100 / (area.h - div);
+				if(kitLogical(area.h) - div > 0)
+					rp = p.y * 100 / (kitLogical(area.h) - div);
 			}
 			ratio = clampI((int)rp, 10, 90);
 			layout();
@@ -1449,9 +1467,10 @@ void Message::setData(const MessageData& d) {
 	update();
 }
 
-void Message::onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
+void Message::onRepaint(graph_t* g, XTheme* theme, const grect_t& rDev) {
+	grect_t r = kitLogicalRect(rDev);
 	if(hasStyle())
-		paintStyle(g, theme, r, false);
+		paintStyle(g, theme, rDev, false);
 	MessageData d(name, timeText, text, own);
 	drawMessageBox(g, d, r.x, r.y, r.w);
 }
@@ -1459,8 +1478,8 @@ void Message::onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
 MessageScroller::MessageScroller(): scrollY(0), contentH(0) { alpha = true; }
 
 void MessageScroller::scrollToEnd() {
-	if(area.w > 0) {
-		int width = area.w - 24;
+	if(kitLogical(area.w) > 0) {
+		int width = kitLogical(area.w) - 24;
 		int total = 8;
 		for(size_t i = 0; i < messages.size(); i++) {
 			int bw = 0, bh = 0, th = 0;
@@ -1470,15 +1489,16 @@ void MessageScroller::scrollToEnd() {
 		}
 		contentH = total;
 	}
-	int maxS = contentH - area.h;
+	int maxS = contentH - kitLogical(area.h);
 	if(maxS < 0) maxS = 0;
 	scrollY = maxS;
 	update();
 }
 
-void MessageScroller::onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
+void MessageScroller::onRepaint(graph_t* g, XTheme* theme, const grect_t& rDev) {
+	grect_t r = kitLogicalRect(rDev);
 	if(hasStyle())
-		paintStyle(g, theme, r, false);
+		paintStyle(g, theme, rDev, false);
 	const Style* s = computedStyle();
 	if(s == NULL || !s->hasBackground)
 		fillR(g, r.x, r.y, r.w, r.h, 12, C_SOFT2);
@@ -1525,7 +1545,7 @@ bool MessageScroller::onMouse(xevent_t* ev) {
 	if(ev->state == MOUSE_STATE_MOVE) {
 		int b = ev->value.mouse.button;
 		if(b == MOUSE_BUTTON_SCROLL_UP || b == MOUSE_BUTTON_SCROLL_DOWN) {
-			int maxS = contentH - area.h;
+			int maxS = contentH - kitLogical(area.h);
 			if(maxS < 0) maxS = 0;
 			scrollY += (b == MOUSE_BUTTON_SCROLL_UP ? -48 : 48);
 			if(scrollY < 0) scrollY = 0;
@@ -1544,9 +1564,10 @@ bool MessageScroller::onMouse(xevent_t* ev) {
 Notification::Notification(const string& t, const string& b, KitAlertVariant v)
 	: title(t), body(b), variant(v) { alpha = true; }
 
-void Notification::onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
+void Notification::onRepaint(graph_t* g, XTheme* theme, const grect_t& rDev) {
+	grect_t r = kitLogicalRect(rDev);
 	if(hasStyle())
-		paintStyle(g, theme, r, false);
+		paintStyle(g, theme, rDev, false);
 	const Style* s = computedStyle();
 	if(s == NULL || !s->hasBackground) {
 		fillR(g, r.x + 1, r.y + 2, r.w, r.h, 12, 0xffe2e8f0);
@@ -1583,8 +1604,8 @@ void Notification::onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
 
 bool Notification::onMouse(xevent_t* ev) {
 	if(ev->state == MOUSE_STATE_CLICK) {
-		gpos_t p = getInsidePos(ev->value.mouse.x, ev->value.mouse.y);
-		if(p.x >= area.w - 32 && p.y < 34) {
+		gpos_t p = kitInsidePos(this, ev);
+		if(p.x >= kitLogical(area.w) - 32 && p.y < 34) {
 			if(onDismiss)
 				onDismiss();
 		}
@@ -1644,15 +1665,16 @@ void DialogBox::close() {
 	closeDialog();
 }
 
-void DialogBox::onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
+void DialogBox::onRepaint(graph_t* g, XTheme* theme, const grect_t& rDev) {
+	grect_t r = kitLogicalRect(rDev);
 	drawDialogCard(g, r, title, message, confirmText, cancelText, showCancel,
 			icon(), C_INDIGO, C_INDIGO_L);
 }
 
 bool DialogBox::onMouse(xevent_t* ev) {
 	if(ev->state == MOUSE_STATE_CLICK) {
-		gpos_t p = getInsidePos(ev->value.mouse.x, ev->value.mouse.y);
-		grect_t rr = { 0, 0, area.w, area.h };
+		gpos_t p = kitInsidePos(this, ev);
+		grect_t rr = { 0, 0, kitLogical(area.w), kitLogical(area.h) };
 		DialogGeom gm = dialogGeom(rr, title, message, confirmText, cancelText,
 				showCancel, icon() != IconNone);
 		if(p.x >= gm.confirmX && p.x < gm.confirmX + gm.confirmW &&
@@ -1699,7 +1721,8 @@ bool DialogBox::onIM(xevent_t* ev) {
 AlertDialogBox::AlertDialogBox(const string& t, const string& m, KitAlertVariant v)
 	: DialogBox(t, m), variant(v) {}
 
-void AlertDialogBox::onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
+void AlertDialogBox::onRepaint(graph_t* g, XTheme* theme, const grect_t& rDev) {
+	grect_t r = kitLogicalRect(rDev);
 	uint32_t fg, bg, accent;
 	KitIcon ic;
 	variantColors(variant, fg, bg, accent, ic);
@@ -1762,7 +1785,8 @@ void Sheet::close() {
 	hide();
 }
 
-void Sheet::onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
+void Sheet::onRepaint(graph_t* g, XTheme* theme, const grect_t& rDev) {
+	grect_t r = kitLogicalRect(rDev);
 	drawDim(g, r);
 	int pw = r.w * 42 / 100;
 	if(pw > 380) pw = 380;
@@ -1789,14 +1813,14 @@ void Sheet::onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
 
 bool Sheet::onMouse(xevent_t* ev) {
 	if(ev->state == MOUSE_STATE_CLICK) {
-		gpos_t p = getInsidePos(ev->value.mouse.x, ev->value.mouse.y);
-		int pw = area.w * 42 / 100;
+		gpos_t p = kitInsidePos(this, ev);
+		int pw = kitLogical(area.w) * 42 / 100;
 		if(pw > 380) pw = 380;
-		if(pw < 220) pw = area.w - 20 < 220 ? area.w : 220;
-		int px = area.w - pw;
+		if(pw < 220) pw = kitLogical(area.w) - 20 < 220 ? kitLogical(area.w) : 220;
+		int px = kitLogical(area.w) - pw;
 		if(p.x < px)
 			closeSheet();
-		else if(p.x >= area.w - 34 && p.y < 44)
+		else if(p.x >= kitLogical(area.w) - 34 && p.y < 44)
 			closeSheet();
 		return true;
 	}
@@ -1814,9 +1838,10 @@ bool Sheet::onIM(xevent_t* ev) {
 /* ================================================================== */
 MenuList::MenuList(): hover(-1) { alpha = true; }
 
-void MenuList::onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
+void MenuList::onRepaint(graph_t* g, XTheme* theme, const grect_t& rDev) {
+	grect_t r = kitLogicalRect(rDev);
 	if(hasStyle())
-		paintStyle(g, theme, r, false);
+		paintStyle(g, theme, rDev, false);
 	const Style* s = computedStyle();
 	if(s == NULL || !s->hasBackground) {
 		fillR(g, r.x + 1, r.y + 2, r.w, r.h, 10, 0xffe2e8f0);
@@ -1842,7 +1867,7 @@ void MenuList::onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
 }
 
 bool MenuList::onMouse(xevent_t* ev) {
-	gpos_t p = getInsidePos(ev->value.mouse.x, ev->value.mouse.y);
+	gpos_t p = kitInsidePos(this, ev);
 	int rh = 30;
 	int idx = (p.y - 4) / rh;
 	if(idx < 0 || idx >= (int)items.size())
@@ -1867,14 +1892,15 @@ bool MenuList::onMouse(xevent_t* ev) {
 /* ================================================================== */
 DropdownButton::DropdownButton(const string& text): label(text) { alpha = true; }
 
-void DropdownButton::onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
+void DropdownButton::onRepaint(graph_t* g, XTheme* theme, const grect_t& rDev) {
+	grect_t r = kitLogicalRect(rDev);
 	if(hasStyle())
-		paintStyle(g, theme, r, false);
+		paintStyle(g, theme, rDev, false);
 	const Style* s = computedStyle();
 	if(s == NULL || !s->hasBackground)
 		fillR(g, r.x, r.y, r.w, r.h, 8, C_INDIGO);
 	uint32_t fg = styleTextColor(s, 0xffffffff);
-	int fs = (s != NULL && s->fontSize > 0) ? s->fontSize : 13;
+	int fs = kitFontSize(s, 13);
 	Metrics m = fontMetrics(font(), fs);
 	text(g, label, r.x + 14, r.y + (r.h - m.height) / 2, fs, fg, true);
 	kitDrawIcon(g, IconChevronDown, r.x + r.w - 24, r.y + (r.h - 14) / 2, 14, fg);
@@ -1923,9 +1949,10 @@ static void paletteFilter(const vector<string>& commands, const string& query, v
 	}
 }
 
-void CommandPalette::onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
+void CommandPalette::onRepaint(graph_t* g, XTheme* theme, const grect_t& rDev) {
+	grect_t r = kitLogicalRect(rDev);
 	if(hasStyle())
-		paintStyle(g, theme, r, false);
+		paintStyle(g, theme, rDev, false);
 	const Style* s = computedStyle();
 	if(s == NULL || !s->hasBackground) {
 		fillR(g, r.x + 2, r.y + 4, r.w, r.h, 14, 0xffe2e8f0);
@@ -1974,7 +2001,7 @@ void CommandPalette::onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
 bool CommandPalette::onMouse(xevent_t* ev) {
 	if(ev->state != MOUSE_STATE_CLICK)
 		return Widget::onMouse(ev);
-	gpos_t p = getInsidePos(ev->value.mouse.x, ev->value.mouse.y);
+	gpos_t p = kitInsidePos(this, ev);
 	if(p.y < 42) {
 		RootWidget* root = getRoot();
 		if(root != NULL)
@@ -2075,24 +2102,27 @@ static void drawPopoverCard(graph_t* g, const grect_t& r, const string& title,
 }
 
 Popover::Popover(const string& t, const string& b): title(t), text(b) { alpha = true; }
-void Popover::onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
+void Popover::onRepaint(graph_t* g, XTheme* theme, const grect_t& rDev) {
+	grect_t r = kitLogicalRect(rDev);
 	if(hasStyle()) {
-		paintStyle(g, theme, r, false);
+		paintStyle(g, theme, rDev, false);
 		return;
 	}
 	drawPopoverCard(g, r, title, text, C_SURFACE, C_LINE, C_TEXT);
 }
 
-void HoverCard::onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
+void HoverCard::onRepaint(graph_t* g, XTheme* theme, const grect_t& rDev) {
+	grect_t r = kitLogicalRect(rDev);
 	if(hasStyle())
-		paintStyle(g, theme, r, false);
+		paintStyle(g, theme, rDev, false);
 	drawPopoverCard(g, r, title, text, 0xffffffff, 0xffc7d2fe, C_INDIGO_D);
 }
 
 Tooltip::Tooltip(const string& t): text(t) { alpha = true; }
-void Tooltip::onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
+void Tooltip::onRepaint(graph_t* g, XTheme* theme, const grect_t& rDev) {
+	grect_t r = kitLogicalRect(rDev);
 	if(hasStyle())
-		paintStyle(g, theme, r, false);
+		paintStyle(g, theme, rDev, false);
 	else
 		fillR(g, r.x, r.y, r.w, r.h, 6, 0xff0f172a);
 	int fs = 11;
@@ -2146,9 +2176,10 @@ bool FocusTrap::onEvent(xevent_t* ev) {
 /* ================================================================== */
 ThemeSwitcher::ThemeSwitcher(const string& text): label(text) { alpha = true; }
 
-void ThemeSwitcher::onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
+void ThemeSwitcher::onRepaint(graph_t* g, XTheme* theme, const grect_t& rDev) {
+	grect_t r = kitLogicalRect(rDev);
 	if(hasStyle())
-		paintStyle(g, theme, r, false);
+		paintStyle(g, theme, rDev, false);
 	RootWidget* root = getRoot();
 	bool dark = root != NULL ? root->isStyleDark() : false;
 	const Style* s = computedStyle();
@@ -2199,9 +2230,10 @@ void Editor::setText(const string& code) {
 	update();
 }
 
-void Editor::onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
+void Editor::onRepaint(graph_t* g, XTheme* theme, const grect_t& rDev) {
+	grect_t r = kitLogicalRect(rDev);
 	if(hasStyle())
-		paintStyle(g, theme, r, false);
+		paintStyle(g, theme, rDev, false);
 	else
 		fillR(g, r.x, r.y, r.w, r.h, 12, 0xff0f172a);
 	int headerH = 28;
@@ -2259,7 +2291,7 @@ bool Editor::onMouse(xevent_t* ev) {
 			int fs = 12;
 			Metrics m = fontMetrics(font(), fs);
 			int lineH = m.height + 4;
-			int viewH = area.h - 28;
+			int viewH = kitLogical(area.h) - 28;
 			int totalH = (int)lines.size() * lineH + 8;
 			int maxS = totalH - viewH;
 			if(maxS < 0) maxS = 0;

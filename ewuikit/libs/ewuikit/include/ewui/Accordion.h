@@ -3,6 +3,7 @@
 
 #include <ewui/Container.h>
 #include <ewui/LabelButton.h>
+#include <x++/X.h>
 #include <functional>
 #include <string>
 #include <vector>
@@ -40,8 +41,9 @@ public:
 	const string& getValue() const { return value; }
 	void setExpanded(bool value);
 	bool isExpanded() const { return expandedFlag; }
-	void setHeaderHeight(int h) { headerHeight = h > 0 ? h : 1; sync(); }
-	void setContentHeight(int h) { contentHeight = h > 0 ? h : 0; sync(); }
+	/* Heights are given in logical pixels and scaled for HiDPI. */
+	void setHeaderHeight(int h) { headerHeight = X::hidpiSize(h > 0 ? h : 1); sync(); }
+	void setContentHeight(int h) { contentHeight = h > 0 ? X::hidpiSize(h) : 0; sync(); }
 	Widget* getHeaderButton() const { return headerButton; }
 	Container* getBody() const { return body; }
 };

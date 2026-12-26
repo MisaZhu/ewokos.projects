@@ -1,4 +1,6 @@
 #include <ewui/Text.h>
+#include <ewui/TextDraw.h>
+#include <ewui/FontDraw.h>
 #include <ewoksys/utf8unicode.h>
 #include <ewoksys/keydef.h>
 
@@ -13,6 +15,23 @@ void Text::onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
 		return;
 	if(fontSize == 0)
 		fontSize = theme->basic.fontSize;
+	const Style* st = computedStyle();
+	font_t* drawFont = ft;
+	int drawSize = (int)fontSize;
+	int lineStep = drawSize;
+	uint32_t fg = theme->basic.docFGColor;
+	bool bold = false, italic = false;
+	if(st != NULL) {
+		if(st->fontFamily >= 0)
+			drawFont = styleTextFont(theme, st);
+		if(st->fontSize > 0)
+			drawSize = st->fontSize;
+		lineStep = styleLineHeight(st, drawSize);
+		if(st->hasColor)
+			fg = st->color;
+		bold = st->fontWeight >= 600 || st->bold > 0;
+		italic = st->italic > 0;
+	}
 
 	graph_fill_rect(g, r.x, r.y, r.w, r.h, theme->basic.docBGColor);
 
@@ -22,17 +41,22 @@ void Text::onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
 		uint16_t c = content[i];
 		uint32_t w, h;
 
-		font_char_size(c, ft, fontSize, &w, NULL);
-		h = fontSize;
+		font_char_size(c, drawFont, drawSize, &w, NULL);
+		h = drawSize;
 		if((x+w) >= r.w || c == '\r' || c == '\n') {
 			x = 0;
-			y += h;
+			y += lineStep;
 			if(y >= r.h)
 				break;
 		}
 
 		if(c != '\r' && c != '\n') {
-			graph_draw_unicode_font(g, r.x+x, r.y+y, c, ft, fontSize, theme->basic.docFGColor, &w, &h);
+			if(st != NULL)
+				graph_draw_unicode_font_ex(g, r.x+x, r.y+y, c, drawFont, drawSize,
+						fg, bold ? 1 : 0, italic ? 1 : 0, &w, &h);
+			else
+				graph_draw_unicode_font(g, r.x+x, r.y+y, c, ft, fontSize,
+						theme->basic.docFGColor, &w, &h);
 			x += w;
 		}
 	}

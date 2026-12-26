@@ -25,6 +25,7 @@ public:
 	}
 
 	void setLabel(const string& label);
+	gsize_t getPreferredSize(void) override;
 };
 
 }
