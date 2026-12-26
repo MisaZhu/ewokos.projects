@@ -5,8 +5,9 @@ dispatch to KUDA, everything else runs in portable C.  See
 projects/PyTorch/README.md for the full promise/deviation table.
 
 Deviations from upstream torch worth knowing up front:
-- dtype: float32 and int64 compute; weights-only q4_k/q6_k quantized blobs
-  (linear + dequantize only); no dtype inference (default float32).
+- dtype: float32 and int64 compute; weights-only q4_k/q5_k/q6_k/q8_0/q4_0
+  quantized blobs (linear + dequantize only); no dtype inference (default
+  float32).
 - device: "cpu" and "kuda" ("cuda" is an alias for kuda).
 - no autograd: backward() raises RuntimeError.
 - single-threaded; set_num_threads() is accepted but ignored.
@@ -25,10 +26,14 @@ float32 = _torch.float32
 float = float32          # alias; float64 is NOT supported
 int64 = _torch.int64
 long = int64
-# weights-only quantized dtypes (raw ggml Q4_K / Q6_K super-blocks); opaque
-# to elementwise ops, consumed by linear() and expanded by dequantize().
+# weights-only quantized dtypes (raw ggml Q4_K / Q5_K / Q6_K / Q8_0 / Q4_0
+# blocks); opaque to elementwise ops, consumed by linear() and expanded by
+# dequantize().
 q4_k = _torch.q4_k
+q5_k = _torch.q5_k
 q6_k = _torch.q6_k
+q8_0 = _torch.q8_0
+q4_0 = _torch.q4_0
 
 device = _torch.device
 
@@ -167,6 +172,9 @@ def argmax(input, dim=None, keepdim=False):
 
 def softmax(input, dim=-1):
     return _torch.softmax(input, dim)
+
+
+attention_decode_gqa = _torch.attention_decode_gqa
 
 
 def exp(input):

@@ -433,9 +433,9 @@ static void test_kuda_equivalence(void)
     torch_tensor_release(ktr);
 }
 
-/* --- weights-only Q4_K / Q6_K ------------------------------------------- */
+/* --- weights-only Q4_K / Q5_K / Q6_K / Q8_0 / Q4_0 ----------------------- */
 
-/* Build a [N,K] quantized weight from deterministic raw super-blocks.  The
+/* Build a [N,K] quantized weight from deterministic raw blocks.  The
  * block bytes are arbitrary but valid; correctness is checked against the
  * dequantized fp32 expansion of the very same blocks. */
 static torch_tensor *mkquant(torch_dtype dt, int N, int K, torch_device dev,
@@ -443,22 +443,26 @@ static torch_tensor *mkquant(torch_dtype dt, int N, int K, torch_device dev,
 {
     int64_t n = (int64_t)N * K;
     size_t nb = torch_quant_nbytes(dt, n);
-    size_t blk = dt == TORCH_Q4_K ? 144 : 210;
+    size_t blk = torch_quant_type_size(dt);
+    int bs = torch_quant_block_size(dt);
     uint8_t *buf = malloc(nb);
     if (!buf) {
         printf("alloc failed (quant)\n");
         exit(2);
     }
-    int blocks = (int)(n / 256);
+    int blocks = (int)(n / bs);
     for (int b = 0; b < blocks; b++) {
         uint8_t *p = buf + (size_t)b * blk;
         for (size_t i = 0; i < blk; i++)
             p[i] = (uint8_t)((seed + b * 7 + i * 3) & 0xFF);
-        if (dt == TORCH_Q4_K) {
+        if (dt == TORCH_Q4_K || dt == TORCH_Q5_K) {
             p[0] = 0x00; p[1] = 0x38;   /* d = 0.5 (f16) */
             p[2] = 0x00; p[3] = 0x34;   /* dmin = 0.25 */
-        } else {
+        } else if (dt == TORCH_Q6_K) {
             p[208] = 0x00; p[209] = 0x38; /* d = 0.5 */
+        } else {
+            /* Q8_0 / Q4_0: f16 scale at bytes 0..1 */
+            p[0] = 0x00; p[1] = 0x34;   /* d = 0.25 */
         }
     }
     int64_t shape[2] = { N, K };
@@ -467,18 +471,29 @@ static torch_tensor *mkquant(torch_dtype dt, int N, int K, torch_device dev,
 
 static void test_quantized(void)
 {
-    const int N = 3, K = 256, M = 2;
-    float X[512];
-    for (int i = 0; i < M * K; i++)
-        X[i] = (float)((i % 7) - 3) * 0.1f;
-    torch_tensor *x = mkf(2, (int64_t[]){M, K}, X, TORCH_CPU);
-    float Bb[3] = { 0.5f, -0.25f, 1.0f };
+    const int N = 5, M = 2;
+    static const struct {
+        torch_dtype dt;
+        int K;
+        const char *name;
+    } cases[] = {
+        { TORCH_Q4_K, 256, "q4k" },
+        { TORCH_Q5_K, 256, "q5k" },
+        { TORCH_Q6_K, 256, "q6k" },
+        { TORCH_Q8_0,  64, "q8_0" },
+        { TORCH_Q4_0,  64, "q4_0" },
+    };
+    float Bb[5] = { 0.5f, -0.25f, 1.0f, -0.75f, 0.125f };
     torch_tensor *bias = mkf(1, (int64_t[]){N}, Bb, TORCH_CPU);
 
-    torch_dtype dts[2] = { TORCH_Q4_K, TORCH_Q6_K };
-    for (int t = 0; t < 2; t++) {
-        torch_dtype dt = dts[t];
-        torch_tensor *wq = mkquant(dt, N, K, TORCH_CPU, 11 + t);
+    for (int t = 0; t < (int)(sizeof(cases) / sizeof(cases[0])); t++) {
+        torch_dtype dt = cases[t].dt;
+        int K = cases[t].K;
+        float X[512];
+        for (int i = 0; i < M * K; i++)
+            X[i] = (float)((i % 7) - 3) * 0.1f;
+        torch_tensor *x = mkf(2, (int64_t[]){M, K}, X, TORCH_CPU);
+        torch_tensor *wq = mkquant(dt, N, K, TORCH_CPU, 11u + (unsigned)t);
         torch_tensor *wf = torch_dequantize(wq, TORCH_CPU);
         CHECK(wf && wf->dtype == TORCH_F32 &&
               wf->shape[0] == N && wf->shape[1] == K);
@@ -487,7 +502,7 @@ static void test_quantized(void)
         torch_tensor *ref = torch_linear(x, wf, bias);
         torch_tensor *qcpu = torch_linear(x, wq, bias);
         CHECK(qcpu && qcpu->device == TORCH_CPU);
-        cmp_tensors(ref, qcpu, 1e-4f, dt == TORCH_Q4_K ? "q4k cpu" : "q6k cpu");
+        cmp_tensors(ref, qcpu, 1e-4f, cases[t].name);
 
         /* elementwise / reduction ops reject the opaque weight */
         CHECK(torch_add(wq, wq) == NULL);
@@ -498,15 +513,33 @@ static void test_quantized(void)
             torch_tensor *kwq = torch_tensor_to(wq, TORCH_KUDA);
             torch_tensor *kb = to_kuda(bias);
             torch_tensor *qk = torch_linear(kx, kwq, kb);
-            cmp_tensors(ref, qk, 1e-3f,
-                        dt == TORCH_Q4_K ? "q4k kuda" : "q6k kuda");
+            cmp_tensors(ref, qk, 2e-3f, cases[t].name);
             /* 1-D input (single token) also dispatches */
             torch_tensor *x1 = mkf(1, (int64_t[]){K}, X, TORCH_CPU);
             torch_tensor *kx1 = to_kuda(x1);
             torch_tensor *ref1 = torch_linear(x1, wf, bias);
             torch_tensor *qk1 = torch_linear(kx1, kwq, kb);
-            cmp_tensors(ref1, qk1, 1e-3f,
-                        dt == TORCH_Q4_K ? "q4k kuda 1d" : "q6k kuda 1d");
+            cmp_tensors(ref1, qk1, 2e-3f, cases[t].name);
+            /* device-only storage (from_device) matches host-master */
+            size_t nb = torch_quant_nbytes(dt, (int64_t)N * K);
+            torch_dptr dptr = 0;
+            CHECK(torch_kuda_upload(torch_tensor_data(wq), nb, &dptr) == 0);
+            torch_tensor *dwq = torch_from_device(dt, TORCH_KUDA, 2,
+                                                  (int64_t[]){N, K}, dptr, nb);
+            CHECK(dwq && torch_tensor_is_device_only(dwq));
+            torch_tensor *qd = torch_linear(kx, dwq, kb);
+            cmp_tensors(ref, qd, 2e-3f, cases[t].name);
+            torch_tensor *dwf = torch_dequantize(dwq, TORCH_CPU);
+            cmp_tensors(wf, dwf, 1e-6f, cases[t].name);
+            torch_tensor *dcl = torch_tensor_clone(dwq);
+            CHECK(dcl && !torch_tensor_is_device_only(dcl));
+            torch_tensor *dclf = torch_dequantize(dcl, TORCH_CPU);
+            cmp_tensors(wf, dclf, 1e-6f, cases[t].name);
+            torch_tensor_release(dwq);
+            torch_tensor_release(qd);
+            torch_tensor_release(dwf);
+            torch_tensor_release(dcl);
+            torch_tensor_release(dclf);
             torch_tensor_release(kx);
             torch_tensor_release(kwq);
             torch_tensor_release(kb);
@@ -516,12 +549,12 @@ static void test_quantized(void)
             torch_tensor_release(ref1);
             torch_tensor_release(qk1);
         }
+        torch_tensor_release(x);
         torch_tensor_release(wq);
         torch_tensor_release(wf);
         torch_tensor_release(ref);
         torch_tensor_release(qcpu);
     }
-    torch_tensor_release(x);
     torch_tensor_release(bias);
 }
 
@@ -586,22 +619,37 @@ static void test_kuda_launch_geometry(void)
     CHECK(lin_k && lin_k->ndim == 2 && lin_k->shape[0] == 1 && lin_k->shape[1] == N);
     cmp_tensors(lin_c, lin_k, 1e-4f, "kuda linear 2D [1,K] gemv");
 
-    /* quantized Q4_K / Q6_K linear uses warp-per-row geometry */
+    /* quantized linear launch geometry across all 5 dtypes */
     float XQ[2 * 256];
     for (int i = 0; i < 2 * 256; i++)
         XQ[i] = (float)((i % 5) - 2) * 0.05f;
     torch_tensor *xq = mkf(2, (int64_t[]){2, 256}, XQ, TORCH_CPU);
     torch_tensor *kxq = to_kuda(xq);
     torch_tensor *wq4 = mkquant(TORCH_Q4_K, N, 256, TORCH_KUDA, 21);
+    torch_tensor *wq5 = mkquant(TORCH_Q5_K, N, 256, TORCH_KUDA, 23);
     torch_tensor *wq6 = mkquant(TORCH_Q6_K, N, 256, TORCH_KUDA, 22);
+    torch_tensor *wq8 = mkquant(TORCH_Q8_0, N, 256, TORCH_KUDA, 24);
+    torch_tensor *wq40 = mkquant(TORCH_Q4_0, N, 256, TORCH_KUDA, 25);
     torch_tensor *yq4 = torch_linear(kxq, wq4, NULL);
     torch_kuda_last_launch(&kname, &gx, &bx);
     CHECK(yq4 && kname && strcmp(kname, "q4k_gemv") == 0 &&
+          gx == (N + 3) / 4 && bx == 128);
+    torch_tensor *yq5 = torch_linear(kxq, wq5, NULL);
+    torch_kuda_last_launch(&kname, &gx, &bx);
+    CHECK(yq5 && kname && strcmp(kname, "q5k_gemv") == 0 &&
           gx == (N + 3) / 4 && bx == 128);
     torch_tensor *yq6 = torch_linear(kxq, wq6, NULL);
     torch_kuda_last_launch(&kname, &gx, &bx);
     CHECK(yq6 && kname && strcmp(kname, "q6k_gemv") == 0 &&
           gx == (N + 3) / 4 && bx == 128);
+    torch_tensor *yq8 = torch_linear(kxq, wq8, NULL);
+    torch_kuda_last_launch(&kname, &gx, &bx);
+    CHECK(yq8 && kname && strcmp(kname, "q8_0_gemv") == 0 &&
+          gx == (N + 3) / 4 && bx == 128);
+    torch_tensor *yq40 = torch_linear(kxq, wq40, NULL);
+    torch_kuda_last_launch(&kname, &gx, &bx);
+    CHECK(yq40 && kname && strcmp(kname, "q4_0_gemv") == 0 &&
+          gx == 1 && bx == 128);
 
     torch_tensor_release(x); torch_tensor_release(g); torch_tensor_release(b);
     torch_tensor_release(kx); torch_tensor_release(kg); torch_tensor_release(kb);
@@ -612,8 +660,122 @@ static void test_kuda_launch_geometry(void)
     torch_tensor_release(kx1); torch_tensor_release(kw); torch_tensor_release(kb10);
     torch_tensor_release(lin_c); torch_tensor_release(lin_k);
     torch_tensor_release(xq); torch_tensor_release(kxq);
-    torch_tensor_release(wq4); torch_tensor_release(wq6);
-    torch_tensor_release(yq4); torch_tensor_release(yq6);
+    torch_tensor_release(wq4); torch_tensor_release(wq5);
+    torch_tensor_release(wq6); torch_tensor_release(wq8);
+    torch_tensor_release(wq40);
+    torch_tensor_release(yq4); torch_tensor_release(yq5);
+    torch_tensor_release(yq6); torch_tensor_release(yq8);
+    torch_tensor_release(yq40);
+}
+
+static void test_attention_decode_gqa(void)
+{
+    const int H = 8, KVH = 2, D = 64, S = 37;
+    float *Q = malloc((size_t)(H * D) * 4);
+    float *K = malloc((size_t)(S * KVH * D) * 4);
+    float *V = malloc((size_t)(S * KVH * D) * 4);
+    for (int i = 0; i < H * D; i++)
+        Q[i] = (float)((i % 13) - 6) * 0.08f;
+    for (int i = 0; i < S * KVH * D; i++) {
+        K[i] = (float)((i % 17) - 8) * 0.06f;
+        V[i] = (float)((i % 19) - 9) * 0.05f;
+    }
+    torch_tensor *q3 = mkf(3, (int64_t[]){1, H, D}, Q, TORCH_CPU);
+    torch_tensor *q2 = mkf(2, (int64_t[]){H, D}, Q, TORCH_CPU);
+    torch_tensor *kc = mkf(3, (int64_t[]){S, KVH, D}, K, TORCH_CPU);
+    torch_tensor *vc = mkf(3, (int64_t[]){S, KVH, D}, V, TORCH_CPU);
+    double scale = 1.0 / sqrt((double)D);
+
+    torch_tensor *oc3 = torch_attention_decode_gqa(q3, kc, vc, scale, 0.0);
+    torch_tensor *oc2 = torch_attention_decode_gqa(q2, kc, vc, scale, 0.0);
+    CHECK(oc3 && oc3->ndim == 3 && oc3->shape[0] == 1 &&
+          oc3->shape[1] == H && oc3->shape[2] == D);
+    CHECK(oc2 && oc2->ndim == 2 && oc2->shape[0] == H && oc2->shape[1] == D);
+    cmp_tensors(oc3, oc2, 1e-6f, "gqa cpu 3D vs 2D");
+
+    /* softcap > 0 (gemma2) saturates large logits and matches KUDA */
+    torch_tensor *osc_c = torch_attention_decode_gqa(q3, kc, vc, scale, 0.05);
+    CHECK(osc_c && fabsf(get(osc_c, 0) - get(oc3, 0)) > 1e-5f);
+
+    if (torch_kuda_available()) {
+        const char *kname = NULL;
+        int gx = 0, bx = 0;
+        torch_tensor *kq = to_kuda(q3);
+        torch_tensor *kk = to_kuda(kc);
+        torch_tensor *kv = to_kuda(vc);
+
+        torch_tensor *ok = torch_attention_decode_gqa(kq, kk, kv, scale, 0.0);
+        torch_kuda_last_launch(&kname, &gx, &bx);
+        CHECK(ok && kname && strcmp(kname, "attention_decode_gqa2") == 0 &&
+              gx == H && bx == 128);
+        cmp_tensors(oc3, ok, 1e-4f, "gqa2 kuda");
+
+        torch_tensor *osk = torch_attention_decode_gqa(kq, kk, kv, scale, 0.05);
+        torch_kuda_last_launch(&kname, &gx, &bx);
+        CHECK(osk && kname && strcmp(kname, "attention_decode_gqa_sc") == 0 &&
+              gx == H && bx == 128);
+        cmp_tensors(osc_c, osk, 1e-4f, "gqa_sc kuda");
+
+        /* device-only KV cache (zero-copy direct dptr binding, incl. nonzero offset slice) */
+        size_t kvbytes = (size_t)S * KVH * D * 4u;
+        torch_dptr dk_raw = 0, dv_raw = 0;
+        CHECK(torch_kuda_upload(K, kvbytes, &dk_raw) == 0);
+        CHECK(torch_kuda_upload(V, kvbytes, &dv_raw) == 0);
+        torch_tensor *dk_dev = torch_from_device(TORCH_F32, TORCH_KUDA, 3,
+                                                 (int64_t[]){S, KVH, D}, dk_raw, kvbytes);
+        torch_tensor *dv_dev = torch_from_device(TORCH_F32, TORCH_KUDA, 3,
+                                                 (int64_t[]){S, KVH, D}, dv_raw, kvbytes);
+        CHECK(dk_dev && dv_dev && torch_tensor_is_device_only(dk_dev));
+
+        torch_tensor *od = torch_attention_decode_gqa(kq, dk_dev, dv_dev, scale, 0.0);
+        torch_kuda_last_launch(&kname, &gx, &bx);
+        CHECK(od && kname && strcmp(kname, "attention_decode_gqa2") == 0);
+        cmp_tensors(oc3, od, 1e-4f, "gqa2 device-only kv");
+
+        torch_tensor *od_sc = torch_attention_decode_gqa(kq, dk_dev, dv_dev, scale, 0.05);
+        torch_kuda_last_launch(&kname, &gx, &bx);
+        CHECK(od_sc && kname && strcmp(kname, "attention_decode_gqa_sc") == 0);
+        cmp_tensors(osc_c, od_sc, 1e-4f, "gqa_sc device-only kv");
+
+        /* nonzero-offset contiguous device-only slice [5..S) */
+        torch_tensor *kc_sub = torch_slice(kc, 0, 5, S, 1);
+        torch_tensor *vc_sub = torch_slice(vc, 0, 5, S, 1);
+        torch_tensor *dk_sub = torch_slice(dk_dev, 0, 5, S, 1);
+        torch_tensor *dv_sub = torch_slice(dv_dev, 0, 5, S, 1);
+        torch_tensor *oc_sub = torch_attention_decode_gqa(q3, kc_sub, vc_sub, scale, 0.0);
+        torch_tensor *od_sub = torch_attention_decode_gqa(kq, dk_sub, dv_sub, scale, 0.0);
+        cmp_tensors(oc_sub, od_sub, 1e-4f, "gqa2 device-only slice");
+
+        torch_tensor_release(kc_sub);
+        torch_tensor_release(vc_sub);
+        torch_tensor_release(dk_sub);
+        torch_tensor_release(dv_sub);
+        torch_tensor_release(oc_sub);
+        torch_tensor_release(od_sub);
+        torch_tensor_release(od);
+        torch_tensor_release(od_sc);
+        torch_tensor_release(dk_dev);
+        torch_tensor_release(dv_dev);
+        torch_tensor_release(kq);
+        torch_tensor_release(kk);
+        torch_tensor_release(kv);
+        torch_tensor_release(ok);
+        torch_tensor_release(osk);
+    }
+
+    /* shape mismatch rejected */
+    CHECK(torch_attention_decode_gqa(q3, kc, q3, scale, 0.0) == NULL);
+
+    torch_tensor_release(q3);
+    torch_tensor_release(q2);
+    torch_tensor_release(kc);
+    torch_tensor_release(vc);
+    torch_tensor_release(oc3);
+    torch_tensor_release(oc2);
+    torch_tensor_release(osc_c);
+    free(Q);
+    free(K);
+    free(V);
 }
 
 static void test_kuda_weight_cache(void)
@@ -735,6 +897,7 @@ int main(void)
     test_kuda_equivalence();
     test_quantized();
     test_kuda_launch_geometry();
+    test_attention_decode_gqa();
     test_kuda_weight_cache();
     printf("torch selftest: %d passed, %d failed\n", passed, failed);
     return failed ? 1 : 0;

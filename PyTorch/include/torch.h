@@ -7,12 +7,14 @@
  * gelu/silu/argmax_f32).  Anything else on a KUDA tensor runs on the CPU
  * against the host master copy (documented hybrid, never silent).
  *
- * Weights-only quantized dtypes TORCH_Q4_K / TORCH_Q6_K hold raw ggml
- * super-blocks (256 weights per 144 / 210 bytes) in row-major [N, K]
- * shape.  They are opaque: only torch_linear (KUDA q4k_gemv / q6k_gemv,
- * K must be a multiple of 256) and torch_dequantize consume them; every
- * elementwise / reduction / in-place op rejects them.  .to(device) only
- * retags the host blob, .to(float32) / torch_dequantize expands to fp32.
+ * Weights-only quantized dtypes TORCH_Q4_K / TORCH_Q5_K / TORCH_Q6_K /
+ * TORCH_Q8_0 / TORCH_Q4_0 hold raw ggml blocks (256 weights per 144 / 176 /
+ * 210 bytes for K-quants, 32 weights per 34 / 18 bytes for Q8_0 / Q4_0) in
+ * row-major [N, K] shape.  They are opaque: only torch_linear (KUDA
+ * q4k/q5k/q6k/q8_0/q4_0_gemv, K divisible by the format's block size) and
+ * torch_dequantize consume them; every elementwise / reduction / in-place
+ * op rejects them.  .to(device) only retags the host blob, .to(float32) /
+ * torch_dequantize expands to fp32.
  *
  * Storage model: by default every tensor keeps its data in host memory
  * (host master); `device` selects where ops execute.  A KUDA op uploads
@@ -39,7 +41,8 @@ extern "C" {
 #define TORCH_MAX_DIMS 8
 
 typedef enum {
-    TORCH_F32 = 0, TORCH_I64 = 1, TORCH_Q4_K = 2, TORCH_Q6_K = 3
+    TORCH_F32 = 0, TORCH_I64 = 1, TORCH_Q4_K = 2, TORCH_Q6_K = 3,
+    TORCH_Q8_0 = 4, TORCH_Q5_K = 5, TORCH_Q4_0 = 6
 } torch_dtype;
 typedef enum { TORCH_CPU = 0, TORCH_KUDA = 1 } torch_device;
 
@@ -72,8 +75,10 @@ size_t torch_dtype_size(torch_dtype dt);
 
 /* weights-only quantized dtypes (raw ggml blocks, opaque to element ops) */
 int torch_dtype_is_quant(torch_dtype dt);
+int torch_quant_block_size(torch_dtype dt);          /* weights per block */
+size_t torch_quant_type_size(torch_dtype dt);        /* bytes per block */
 size_t torch_quant_nbytes(torch_dtype dt, int64_t n); /* raw block bytes */
-/* dequantize one row (cols elements, cols%256==0) from raw blocks to fp32 */
+/* dequantize one row (cols divisible by block size) from raw blocks to fp32 */
 void torch_quant_dequantize_row(torch_dtype dt, const uint8_t *raw,
                                 float *out, int64_t cols);
 /* expand a quantized weight to a fresh fp32 tensor on dev (same shape) */
@@ -179,6 +184,13 @@ torch_tensor *torch_layer_norm(const torch_tensor *t, int64_t cols,
                                const torch_tensor *beta, double eps);
 torch_tensor *torch_rms_norm(const torch_tensor *t, const torch_tensor *gamma,
                              double eps);
+/* single-token grouped-query decode attention: q [1,H,D] or [H,D],
+ * k/v [S,KVH,D] (H % KVH == 0) -> same shape as q; softcap > 0 caps
+ * scaled scores via softcap * tanh(score / softcap) before softmax */
+torch_tensor *torch_attention_decode_gqa(const torch_tensor *q,
+                                         const torch_tensor *k,
+                                         const torch_tensor *v,
+                                         double scale, double softcap);
 
 /* in-place */
 int torch_fill_(torch_tensor *t, double value);

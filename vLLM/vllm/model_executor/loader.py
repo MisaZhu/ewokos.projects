@@ -118,20 +118,34 @@ def _gguf_name_map(name):
     return table.get(tail)
 
 
-# ggml quantized type ids the torch subset can keep as raw blocks
+# ggml quantized type ids the torch subset can keep as raw blocks:
+#   type_id -> (torch dtype name, weights per block, bytes per block)
+_GGML_Q4_0 = 2
+_GGML_Q8_0 = 8
 _GGML_Q4_K = 12
+_GGML_Q5_K = 13
 _GGML_Q6_K = 14
-_QUANT_DTYPE = {_GGML_Q4_K: "q4_k", _GGML_Q6_K: "q6_k"}
+_QUANT_INFO = {
+    _GGML_Q4_0: ("q4_0", 32, 18),
+    _GGML_Q8_0: ("q8_0", 32, 34),
+    _GGML_Q4_K: ("q4_k", 256, 144),
+    _GGML_Q5_K: ("q5_k", 256, 176),
+    _GGML_Q6_K: ("q6_k", 256, 210),
+}
+_QUANT_DTYPE = {k: v[0] for k, v in _QUANT_INFO.items()}
 
 
 def _keep_quantized(canon, shape, ttype):
     """Quantized convergence: layer projection weights whose row length is
-    a multiple of 256 stay as raw Q4_K/Q6_K blocks (linear dispatches to the
-    q4k/q6k gemv kernels).  Norms, embeddings and lm_head expand to fp32."""
-    if ttype not in _QUANT_DTYPE:
+    divisible by the format's block size (32 for Q4_0/Q8_0, 256 for
+    Q4_K/Q5_K/Q6_K) stay as raw blocks (linear dispatches to the matching
+    KUDA gemv kernel).  Norms, embeddings and lm_head expand to fp32."""
+    info = _QUANT_INFO.get(ttype)
+    if info is None:
         return False
+    _, bs, _ = info
     return (canon.startswith("layers.") and canon.endswith(".weight")
-            and len(shape) == 2 and shape[1] % 256 == 0)
+            and len(shape) == 2 and shape[1] > 0 and shape[1] % bs == 0)
 
 
 def _is_kuda(device):
@@ -144,9 +158,11 @@ def _keep_quant_device(canon, shape, ttype):
     """KUDA load: keep every large 2-D weight (projections AND the embedding
     / lm_head tables) as raw quantized blocks uploaded device-resident, so
     the host heap never holds the model.  Norms stay fp32 host (tiny)."""
-    if ttype not in _QUANT_DTYPE:
+    info = _QUANT_INFO.get(ttype)
+    if info is None:
         return False
-    if len(shape) != 2 or shape[1] % 256 != 0:
+    _, bs, _ = info
+    if len(shape) != 2 or shape[1] <= 0 or shape[1] % bs != 0:
         return False
     if canon.startswith("layers.") and canon.endswith(".weight"):
         return True
@@ -181,11 +197,11 @@ def _device_quant(g, src_name, shape, ttype, row0=0):
 
 
 def _row_bytes(ttype, cols):
-    """Bytes per row: raw Q4_K/Q6_K super-blocks, else dequantized fp32."""
-    if ttype == _GGML_Q4_K:
-        return (cols // 256) * 144
-    if ttype == _GGML_Q6_K:
-        return (cols // 256) * 210
+    """Bytes per row: raw quantized blocks, else dequantized fp32."""
+    info = _QUANT_INFO.get(ttype)
+    if info is not None:
+        _, bs, blk = info
+        return (cols // bs) * blk
     return cols * 4
 
 

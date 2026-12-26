@@ -47,3 +47,7 @@ def rms_norm(input, normalized_shape, weight=None, eps=1e-5):
 
 def linear(input, weight, bias=None):
     return _torch.linear(input, weight, bias)
+
+
+def attention_decode_gqa(q, k, v, scale, softcap=0.0):
+    return _torch.attention_decode_gqa(q, k, v, scale, softcap)

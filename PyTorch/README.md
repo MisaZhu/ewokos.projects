@@ -19,7 +19,7 @@ serving engine on top of this subset.
   `matmul/mm/@/dot` (2D, matvec, batched broadcast), `sum/mean/max/min/
   argmax` (whole-tensor or per-dim, keepdim), `exp/log/sqrt/abs/neg/
   tanh/sigmoid/relu/gelu/silu`, `softmax`, `layer_norm`, `rms_norm`,
-  `linear`.
+  `linear`, `attention_decode_gqa`.
 - **nn**: `Module/Linear/ReLU/GELU/SiLU/LayerNorm/RMSNorm/Sequential/
   Flatten`, `state_dict/load_state_dict`, `to/cpu/cuda/eval/train`,
   `torch.nn.functional` mirrors the free functions.
@@ -31,10 +31,12 @@ serving engine on top of this subset.
   pointer) — the vLLM/SGLang loader uses them for device-resident weights,
   KV caches and rope tables, so model size is bounded by device memory
   rather than the process heap.
-- **Quantized weights**: `torch.q4_k` / `torch.q6_k` weights-only dtypes —
-  raw ggml Q4_K/Q6_K super-blocks wrapped via `frombuffer(raw, dtype=...)`,
-  opaque to elementwise ops; `linear` consumes them (KUDA
-  `q4k_gemv`/`q6k_gemv`), `t.dequantize()` expands them to fp32.
+- **Quantized weights**: `torch.q4_k` / `torch.q5_k` / `torch.q6_k` /
+  `torch.q8_0` / `torch.q4_0` weights-only dtypes — raw ggml blocks wrapped
+  via `frombuffer(raw, dtype=...)` (or streamed into device-only storage via
+  `from_device`), opaque to elementwise ops; `linear` consumes them (KUDA
+  `q4k_gemv`/`q5k_gemv`/`q6k_gemv`/`q8_0_gemv`/`q4_0_gemv`),
+  `t.dequantize()` expands them to fp32.
 - **Persistence**: `torch.save/torch.load` round-trip tensors and
   `state_dict`s (see deviations).
 
@@ -43,7 +45,7 @@ serving engine on top of this subset.
 | Area | Upstream | This subset |
 |---|---|---|
 | autograd | full tape | none: `requires_grad` is a settable flag, `backward()` raises `RuntimeError`, `grad` is `None`, `no_grad()` is a no-op |
-| dtype | many | float32 + int64 compute, plus weights-only q4_k/q6_k blobs (linear + dequantize only); no dtype inference (`tensor([1,2])` is float32); int64 supports creation/item/tolist/comparison, no arithmetic |
+| dtype | many | float32 + int64 compute, plus weights-only q4_k/q5_k/q6_k/q8_0/q4_0 blobs (linear + dequantize only); no dtype inference (`tensor([1,2])` is float32); int64 supports creation/item/tolist/comparison, no arithmetic |
 | device | CUDA/... | `"cpu"`/`"kuda"` (`"cuda"` aliases kuda); tensors default to a host master copy (`.to(device)` retags + clones); opt-in device-only storages keep bytes resident in KUDA device memory (`from_device`, used by the vLLM/SGLang loader) |
 | save/load | pickle zip | **npz subset** (uncompressed zip of `.npy`, `<f4`/`<i8`, C order, no numpy needed); upstream pickle files are NOT readable |
 | RNG | MT19937/Philox | xorshift64* + Box-Muller; `manual_seed` reproducible within this subset only |
@@ -70,7 +72,8 @@ demand. Covered ops map to the built-in
 | matmul 2D×2D | `gemm` |
 | matmul 2D×1D | `gemv` |
 | linear (1D/2D input) | `gemv` / `gemm` (+bias) |
-| linear (q4_k/q6_k weight) | `q4k_gemv` / `q6k_gemv` |
+| linear (q4_k/q5_k/q6_k/q8_0/q4_0 weight) | `q4k_gemv` / `q5k_gemv` / `q6k_gemv` / `q8_0_gemv` / `q4_0_gemv` |
+| attention_decode_gqa | `attention_decode_gqa2` / `attention_decode_gqa` / `attention_decode_gqa_sc` |
 | softmax (last dim) | `softmax` |
 | layer_norm | `layernorm` |
 | rms_norm | `rmsnorm` |
@@ -99,7 +102,7 @@ a weak empty descriptor, so libtorch.a compiles the ops C twins
 | `libs/torch` | libtorch.a: `tensor.c` (lifecycle/views), `cpu_ops.c` (portable ops), `kuda_dev.c` (ctx/module/memory), `dispatch.c` (op→kernel table) |
 | `module/torchmodule.c` | `_torch` CPython extension (static builtin) |
 | `torch/` | pure-Python package: `__init__.py`, `functional.py`, `nn.py`, `_io.py` (npz) |
-| `tests/test_torch.c` | 109-assertion known-value C selftest incl. CPU↔KUDA + quantized-linear equivalence + device-only storage checks |
+| `tests/test_torch.c` | 180-assertion known-value C selftest incl. CPU↔KUDA + quantized-linear equivalence + fused GQA decode + device-only storage checks |
 | `scripts/run_host_selftest.sh` | host selftest through the KUDA CPU sim |
 | `examples/mlp.py` | fixed-weight MLP + LayerNorm vs hand-computed reference |
 | `../data/test/pytorch/` | guest Python test suite (`test_torch.py`, 23 tests) + `run_all.py` |

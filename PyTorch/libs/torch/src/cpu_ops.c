@@ -645,3 +645,81 @@ torch_tensor *torch_cpu_rms_norm(const torch_tensor *t,
     torch_tensor_release(gc);
     return out;
 }
+
+torch_tensor *torch_cpu_attention_decode_gqa(const torch_tensor *q,
+                                             const torch_tensor *k,
+                                             const torch_tensor *v,
+                                             double scale, double softcap)
+{
+    int q3 = (q->ndim == 3);
+    int64_t H = q3 ? q->shape[1] : q->shape[0];
+    int64_t D = q3 ? q->shape[2] : q->shape[1];
+    int64_t S = k->shape[0];
+    int64_t KVH = k->shape[1];
+    torch_tensor *qc = torch_tensor_contiguous(q);
+    torch_tensor *kc = torch_tensor_contiguous(k);
+    torch_tensor *vc = torch_tensor_contiguous(v);
+    if (!qc || !kc || !vc) {
+        torch_tensor_release(qc);
+        torch_tensor_release(kc);
+        torch_tensor_release(vc);
+        return NULL;
+    }
+    torch_device dev = promote(promote(q->device, k->device), v->device);
+    torch_tensor *out = torch_tensor_new(TORCH_F32, dev, q->ndim, q->shape);
+    float *scores = malloc((size_t)(S > 0 ? S : 1) * sizeof(float));
+    if (!out || !scores) {
+        free(scores);
+        torch_tensor_release(out);
+        torch_tensor_release(qc);
+        torch_tensor_release(kc);
+        torch_tensor_release(vc);
+        if (!scores)
+            torch_set_error("out of memory (attention_decode_gqa)");
+        return NULL;
+    }
+    const float *Q = torch_tensor_data(qc);
+    const float *K = torch_tensor_data(kc);
+    const float *V = torch_tensor_data(vc);
+    float *O = torch_tensor_data(out);
+    float fscale = (float)scale;
+    float fcap = (float)softcap;
+    for (int64_t h = 0; h < H; h++) {
+        int64_t kvh = (h * KVH) / H;
+        const float *qh = Q + h * D;
+        float m = -3.402823466e38f;
+        for (int64_t p = 0; p < S; p++) {
+            const float *kp = K + (p * KVH + kvh) * D;
+            double dot = 0.0;
+            for (int64_t d = 0; d < D; d++)
+                dot += (double)kp[d] * qh[d];
+            float s = (float)dot * fscale;
+            if (fcap > 0.0f)
+                s = fcap * tanhf(s / fcap);
+            scores[p] = s;
+            if (s > m)
+                m = s;
+        }
+        double sum = 0.0;
+        for (int64_t p = 0; p < S; p++) {
+            float e = expf(scores[p] - m);
+            scores[p] = e;
+            sum += e;
+        }
+        float inv = (float)(1.0 / sum);
+        float *oh = O + h * D;
+        for (int64_t d = 0; d < D; d++) {
+            double acc = 0.0;
+            for (int64_t p = 0; p < S; p++) {
+                const float *vp = V + (p * KVH + kvh) * D;
+                acc += (double)(scores[p] * inv) * vp[d];
+            }
+            oh[d] = (float)acc;
+        }
+    }
+    free(scores);
+    torch_tensor_release(qc);
+    torch_tensor_release(kc);
+    torch_tensor_release(vc);
+    return out;
+}
