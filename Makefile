@@ -37,6 +37,7 @@ DIRS = sdl2 \
 	vLLM \
 	SGLang \
 	ewuikit \
+	clitools \
 	nshdesk
 
 # qt needs the Qt tree that projects/qt/build.sh produces; if it is missing for
