@@ -161,8 +161,25 @@ kudacc:
 # against other projects.  It skips gracefully if the submodule is uninitialized,
 # on non-aarch64 targets, or on hosts without Rust >= 1.97 + aarch64-unknown-linux-musl.
 
+# Paths of all git submodules registered in projects/.gitmodules (both the
+# DIRS entries that are submodules themselves, e.g. nshdesk, and nested ones
+# inside a project dir, e.g. bash/upstream, git/upstream, lighttpd/upstream,
+# Python/3.12/upstream, browser/libs/ewebview).
+SUBMODULES := $(shell git -C $(EWOKOS_ROOT_DIR)/projects config -f .gitmodules --get-regexp '^submodule\..*\.path$$' 2>/dev/null | awk '{print $$2}')
+
 $(DIRS):
-	@if [ -f "$@/Makefile" ]; then \
+	@for sm in $(SUBMODULES); do \
+		case "$$sm" in "$@"|"$@/"*) ;; *) continue;; esac; \
+		if [ ! -d "$$sm" ] || [ -z "$$(ls -A "$$sm" 2>/dev/null | grep -vx '\.git')" ]; then \
+			echo "[$@] initializing empty submodule $$sm: git submodule update --init --recursive --depth 1 $$sm"; \
+			if ! git -C "$(EWOKOS_ROOT_DIR)/projects" submodule update --init --recursive --depth 1 "$$sm"; then \
+				sha=$$(git -C "$(EWOKOS_ROOT_DIR)/projects" ls-files --stage "$$sm" | awk '{print $$2}'); \
+				echo "[$$sm] submodule update failed, checking out recorded $$sha directly"; \
+				git -C "$$sm" checkout -f "$$sha" || exit $$?; \
+			fi; \
+		fi; \
+	done; \
+	if [ -f "$@/Makefile" ]; then \
 		$(MAKE) -C $@; \
 	else \
 		echo "[$@] skipping: $@/Makefile not found (run: git submodule update --init --recursive $@)"; \
