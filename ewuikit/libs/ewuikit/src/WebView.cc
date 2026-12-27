@@ -781,11 +781,3 @@ void WebView::setAttr(const string& attr, json_var_t* value) {
 			setBasePath(path);
 	}
 }
-
-/* ewebview's js_dom.c calls atoll() for the optional EWEB_MICRO_SLICE_MS
- * tuning env var; this EwokOS libc branch declares strtoll() but has no
- * atoll() definition. Provide it from the EWUI WebView object so linking the
- * ewebview libraries needs no system-libc changes. */
-extern "C" long long atoll(const char* s) {
-	return (s != NULL) ? strtoll(s, NULL, 10) : 0;
-}
