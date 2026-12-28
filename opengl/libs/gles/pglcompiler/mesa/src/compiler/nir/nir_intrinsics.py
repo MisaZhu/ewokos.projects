@@ -625,6 +625,9 @@ intrinsic("ballot_find_msb", src_comp=[4], dest_comp=1, bit_sizes=[32], flags=[C
 # 2 B regs, 1 C seed; result is a 4-component integer vector.
 intrinsic("imma", src_comp=[1, 1, 1, 1, 1, 1, 1], dest_comp=4, bit_sizes=[32], flags=SUBGROUP_FLAGS)
 intrinsic("imma8", src_comp=[1, 1, 1, 1, 1, 1, 1, 1], dest_comp=4, bit_sizes=[32], flags=SUBGROUP_FLAGS)
+# sm_121a block-scaled FP4 MMA (m16n8k64 e2m1 x e2m1, UE4M3 4X): 4 A regs,
+# 2 B regs, 4 C float seeds, 2 scale regs; result is a 4-component float vector.
+intrinsic("omma", src_comp=[1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1], dest_comp=4, bit_sizes=[32], flags=SUBGROUP_FLAGS)
 intrinsic("prmt", src_comp=[1, 1, 1], dest_comp=1, bit_sizes=[32], flags=[CAN_ELIMINATE, CAN_REORDER])
 intrinsic("expf", src_comp=[1], dest_comp=1, bit_sizes=[32], flags=[CAN_ELIMINATE, CAN_REORDER])
 intrinsic("ffma", src_comp=[1, 1, 1], dest_comp=1, bit_sizes=[32], flags=[CAN_ELIMINATE, CAN_REORDER])

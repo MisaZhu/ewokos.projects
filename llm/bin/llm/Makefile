@@ -34,6 +34,10 @@ ifeq ($(HW),strix.halo)
 GPU_LIBS = -lkudabsp -lbsp
 KUDA_BSP_LIB = $(BUILD_DIR)/lib/libkudabsp.a
 endif
+ifeq ($(HW),dgx.spark)
+GPU_LIBS = -lkudabsp -lbsp
+KUDA_BSP_LIB = $(BUILD_DIR)/lib/libkudabsp.a
+endif
 
 all: $(TASK)
 
@@ -69,6 +73,11 @@ ifeq ($(HW),strix.halo)
 .PHONY: $(KUDA_LIB) $(KUDA_BSP_LIB)
 $(KUDA_LIB) $(KUDA_BSP_LIB):
 	$(MAKE) -C $(EWOKOS_ROOT_DIR)/hardwares/amd/strix.halo/system/libs/kuda HW=$(HW) ARCH=$(ARCH)
+endif
+ifeq ($(HW),dgx.spark)
+.PHONY: $(KUDA_LIB) $(KUDA_BSP_LIB)
+$(KUDA_LIB) $(KUDA_BSP_LIB):
+	$(MAKE) -C $(EWOKOS_ROOT_DIR)/hardwares/nvidia/dgx.spark/system/libs/kuda HW=$(HW) ARCH=$(ARCH)
 endif
 
 $(TASK): $(TASK_OBJS) $(KUDA_LIB) $(KUDA_BSP_LIB) llm_libs $(SDK_DIR)/lib/libewoksys.a

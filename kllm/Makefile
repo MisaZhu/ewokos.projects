@@ -16,7 +16,7 @@ OBJDIR = $(ARCH)/$(HW)
 # the missing <stdexcept>/<chrono>/<thread>/<condition_variable>/<filesystem>
 # and cxx_runtime provides the minimal exception ABI shims).
 CXXFLAGS += -Iinclude -I$(PROJS_ROOT_DIR)/kuda/include \
-            -std=c++17 -fexceptions -fno-threadsafe-statics -DEWOKOS_BUILD=1
+            -std=c++17 -fexceptions -fno-threadsafe-statics -DEWOKOS_BUILD=1 -O3
 ifeq ($(HW),e300)
 CXXFLAGS += -march=armv8.2-a+dotprod -DKLLM_MUSA=1
 endif
@@ -49,6 +49,9 @@ ifeq ($(HW),orin.nano)
 GPU_LIBS = -lkudabsp -lga10br -lbsp
 else ifeq ($(HW),strix.halo)
 GPU_LIBS = -lkudabsp -lbsp
+else ifeq ($(HW),dgx.spark)
+GPU_LIBS = -lkudabsp -lbsp
+CXXFLAGS += -DKLLM_NO_SHARED_POOL=1
 else ifeq ($(HW),e300)
 GPU_LIBS = -lbsp -lz
 else ifeq ($(KLLM_CPU_ONLY),1)
@@ -57,7 +60,10 @@ else
 GPU_LIBS = -lkudabsp
 endif
 
-SUPPORTED_HW := orin.nano strix.halo e300
+SUPPORTED_HW := orin.nano strix.halo e300 dgx.spark
+ifeq ($(HW),dgx.spark)
+CUBIN_SRC = kllm_ops.dgx.cubin
+endif
 ifeq ($(filter $(HW),$(SUPPORTED_HW)),)
 all:
 	@echo "kllm: skipped for HW=$(HW) (supported: $(SUPPORTED_HW))"
@@ -81,6 +87,12 @@ $(KLLM_LIB): $(OBJS) $(if $(CPU_STUB_OBJ),$(CPU_STUB_OBJ))
 	@mkdir -p $(dir $@)
 	rm -f $@
 	$(AR) rcs $@ $(OBJS) $(CPU_STUB_OBJ)
+
+ifeq ($(HW),dgx.spark)
+.PHONY: $(KUDA_LIB)
+$(KUDA_LIB):
+	$(MAKE) -C $(EWOKOS_ROOT_DIR)/hardwares/nvidia/dgx.spark/system/libs/kuda HW=$(HW) ARCH=$(ARCH)
+endif
 
 ifeq ($(KLLM_CPU_ONLY),1)
 $(TASK): $(TASK_OBJ) $(KLLM_LIB) $(SDK_DIR)/lib/libewoksys.a

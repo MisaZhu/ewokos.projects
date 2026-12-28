@@ -134,6 +134,7 @@ const char *vk_gpu_name(void)
     uint32_t v = vkclient_gpu_version();
     if (v == 690u) return "EwokOS GPU (Adreno 690)";
     if (v == 1151u) return "EwokOS GPU (Radeon 8060S)";
+    if (v == 1210u) return "EwokOS GPU (GB10)";
     return "EwokOS GPU (V3D)";
 }
 
@@ -690,8 +691,8 @@ static void gpu_build_geom(vk_pipeline *p, gpu_pipeline *gp)
 
     gpu_ver = vkclient_gpu_version();
     int fast_color = 0, fast_imgui = 0;
-    if (gpu_ver == 1151u) {
-        if (gfx_src_is_strix_color(&kern.layout)) {
+    if (gpu_ver == 1151u || gpu_ver == 1210u) {
+        if (gpu_ver == 1151u && gfx_src_is_strix_color(&kern.layout)) {
             /* geom_xform_color + geom_raster: opaque, depth LESS+write,
              * unculled, pre-coloured vertices (two float4 streams). */
             if (p->cull_mode != VK_CULL_MODE_NONE || !p->depth_test_enable ||

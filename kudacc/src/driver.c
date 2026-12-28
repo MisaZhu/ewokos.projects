@@ -51,8 +51,11 @@ struct opts {
     const char *rv_target;
     const char *rv_march;
     int mode;
-    int want_nv, want_qc, want_rv, want_v3d, want_amd, want_vk, target_set;
+    int want_nv, want_qc, want_rv, want_v3d, want_amd, want_vk, want_dgx, target_set;
+    int nv_sm;
     int strict_fp32;
+    int fast_math;
+    const char *opt;
     int keep, verbose, dryrun, caps, hardware_profile;
     const char *expect;
     const char *std;
@@ -93,17 +96,17 @@ static void usage(FILE *out)
 "\n"
 "Options:\n"
 "  -o <file>            output path (default: input base + mode extension)\n"
-"  -cubin               emit sm_87 cubin only\n"
-"  -fatbin              emit NVIDIA fatbin (sm_87-only builds)\n"
+"  -cubin               emit sm_87/sm_121a cubin only\n"
+"  -fatbin              emit NVIDIA fatbin\n"
 "  --rvk                emit RISC-V RV64+RVV .rvk image only\n"
 "  --kfatbin            emit KUDA multi-arch container (default)\n"
 "  -E                   preprocess only (like nvcc -E)\n"
-"  --target <t>         qcom8gen3 | orin.nano | raspi5 | riscv64 | spacemit.k3 | strix.halo | vulkan | gpu | all\n"
+"  --target <t>         qcom8gen3 | orin.nano | dgx.spark | raspi5 | riscv64 | spacemit.k3 | strix.halo | vulkan | gpu | all\n"
 "  --rv-march=<isa>     override RISC-V -march for kudacc-rv\n"
 "  --caps               print backend capability declarations (JSON lines)\n"
-"  --hardware-profile   print hardware resources and scheduling model (orin.nano)\n"
+"  --hardware-profile   print hardware resources and scheduling model (orin.nano|dgx.spark)\n"
 "  --expect <file>      kernel manifest: per-target emit | decline:<feature>\n"
-"  -arch=sm_87          accepted; other architectures are declined\n"
+"  -arch=sm_87|sm_121a  accepted (native sm_87 / sm_121a backends)\n"
 "  -gencode arch=compute_87,code=sm_87   accepted (sm_87 only)\n"
 "  -I<dir> -D<def> -U<def>   forwarded to the preprocessor\n"
 "  -std=c++11|14|17     preprocessor language mode\n"
@@ -256,16 +259,24 @@ static const char *const declined_flags[] = {
     "-prec-div=false", "-prec-sqrt=false", NULL
 };
 
-static void parse_arch(const char *v)
+static int parse_arch(const char *v)
 {
-    if (strcmp(v, "sm_87") && strcmp(v, "compute_87"))
-        die("unsupported architecture '%s' (M1 targets sm_87 only)", v);
+    if (!strcmp(v, "sm_87") || !strcmp(v, "compute_87"))
+        return 87;
+    if (!strcmp(v, "sm_121a") || !strcmp(v, "compute_121a") ||
+        !strcmp(v, "sm_121") || !strcmp(v, "compute_121"))
+        return 121;
+    die("unsupported architecture '%s' (supported: sm_87, sm_121a)", v);
+    return 87;
 }
 
 static void parse_gencode(const char *v)
 {
-    if (!strstr(v, "compute_87") || !strstr(v, "sm_87"))
-        die("unsupported -gencode '%s' (M1: arch=compute_87,code=sm_87)", v);
+    if ((strstr(v, "compute_87") && strstr(v, "sm_87")) ||
+        (strstr(v, "compute_121a") && strstr(v, "sm_121a")))
+        return;
+    die("unsupported -gencode '%s' (supported: compute_87/sm_87, "
+        "compute_121a/sm_121a)", v);
 }
 
 static void parse_target(struct opts *o, const char *v)
@@ -273,6 +284,7 @@ static void parse_target(struct opts *o, const char *v)
     o->target_set = 1;
     o->want_amd = 0;
     o->want_vk = 0;
+    o->want_dgx = 0;
     if (!strcmp(v, "orin.nano")) {
         o->want_nv = 1; o->want_qc = 0; o->want_rv = 0; o->want_v3d = 0;
     } else if (!strcmp(v, "qcom8gen3")) {
@@ -288,6 +300,10 @@ static void parse_target(struct opts *o, const char *v)
     } else if (!strcmp(v, "strix.halo") || !strcmp(v, "gfx1151")) {
         o->want_nv = 0; o->want_qc = 0; o->want_rv = 0; o->want_v3d = 0;
         o->want_amd = 1;
+    } else if (!strcmp(v, "dgx.spark") || !strcmp(v, "dgx")) {
+        o->want_nv = 1; o->want_qc = 0; o->want_rv = 0; o->want_v3d = 0;
+        o->want_dgx = 1;
+        o->nv_sm = 121;
     } else if (!strcmp(v, "vulkan")) {
         o->want_nv = 0; o->want_qc = 0; o->want_rv = 0; o->want_v3d = 0;
         o->want_vk = 1;
@@ -299,7 +315,7 @@ static void parse_target(struct opts *o, const char *v)
         o->want_nv = 1; o->want_qc = 1; o->want_rv = 1; o->want_v3d = 1;
         o->rv_target = "spacemit.k3";
     } else {
-        die("unknown --target '%s' (qcom8gen3 | orin.nano | raspi5 | riscv64 | spacemit.k3 | strix.halo | vulkan | gpu | all)", v);
+        die("unknown --target '%s' (qcom8gen3 | orin.nano | dgx.spark | raspi5 | riscv64 | spacemit.k3 | strix.halo | vulkan | gpu | all)", v);
     }
 }
 
@@ -313,6 +329,10 @@ static void parse_args(int argc, char **argv, struct opts *o)
     o->want_v3d = 0;
     o->want_amd = 0;
     o->want_vk = 0;
+    o->want_dgx = 0;
+    o->nv_sm = 87;
+    o->fast_math = 0;
+    o->opt = NULL;
     for (i = 1; i < argc; i++) {
         const char *a = argv[i];
         const char *val;
@@ -356,8 +376,14 @@ static void parse_args(int argc, char **argv, struct opts *o)
             }
             continue;
         }
-        if (!strncmp(a, "-O", 2) && a[2] >= '0' && a[2] <= '3' && !a[3])
+        if (!strncmp(a, "-O", 2) && a[2] >= '0' && a[2] <= '3' && !a[3]) {
+            o->opt = a;
             continue;   /* accepted; M1 pipeline optimization is fixed */
+        }
+        if (!strcmp(a, "-use_fast_math") || !strcmp(a, "--use_fast_math")) {
+            o->fast_math = 1;
+            continue;
+        }
         if (!strncmp(a, "-std=", 5)) {
             if (strcmp(a + 5, "c++11") && strcmp(a + 5, "c++14") &&
                 strcmp(a + 5, "c++17"))
@@ -365,13 +391,19 @@ static void parse_args(int argc, char **argv, struct opts *o)
             o->std = a;
             continue;
         }
-        if (!strncmp(a, "-arch=", 6)) { parse_arch(a + 6); continue; }
-        if (!strcmp(a, "-arch") || !strcmp(a, "--gpu-architecture")) {
-            if (i + 1 >= argc) die("%s needs a value", a);
-            parse_arch(argv[++i]);
+        if (!strncmp(a, "-arch=", 6)) {
+            o->nv_sm = parse_arch(a + 6);
             continue;
         }
-        if (!strncmp(a, "--gpu-architecture=", 19)) { parse_arch(a + 19); continue; }
+        if (!strcmp(a, "-arch") || !strcmp(a, "--gpu-architecture")) {
+            if (i + 1 >= argc) die("%s needs a value", a);
+            o->nv_sm = parse_arch(argv[++i]);
+            continue;
+        }
+        if (!strncmp(a, "--gpu-architecture=", 19)) {
+            o->nv_sm = parse_arch(a + 19);
+            continue;
+        }
         if (!strncmp(a, "-gencode", 8)) {
             val = a[8] == '=' ? a + 9 : (i + 1 < argc ? argv[++i] : NULL);
             if (!val) die("-gencode needs arch=...,code=...");
@@ -423,9 +455,22 @@ static void parse_args(int argc, char **argv, struct opts *o)
         if (o->caps || o->hardware_profile) return;
         usage(stderr); exit(1);
     }
-    if ((o->mode == MODE_CUBIN || o->mode == MODE_FATBIN)) {
+    if (o->nv_sm == 121) {
+        if (o->target_set && !o->want_dgx)
+            die("sm_121a requires --target dgx.spark");
+        o->want_nv = 1;
+        o->want_qc = 0;
+        o->want_rv = 0;
+        o->want_v3d = 0;
+        o->want_vk = 0;
+        o->want_amd = 0;
+        o->want_dgx = 1;
+    }
+    if (o->fast_math && !o->want_dgx)
+        die("-use_fast_math is only supported with --target dgx.spark");
+    if ((o->mode == MODE_CUBIN || o->mode == MODE_FATBIN) && !o->want_dgx) {
         if (o->target_set && !o->want_nv)
-            die("-cubin/-fatbin require the orin.nano (sm_87) target");
+            die("-cubin/-fatbin require orin.nano (sm_87) or dgx.spark (sm_121a)");
         o->want_nv = 1;
         o->want_qc = 0;
         o->want_rv = 0;
@@ -809,9 +854,13 @@ int main(int argc, char **argv)
 
     if (o.hardware_profile) {
         if (!o.target_set || !o.want_nv || o.want_qc || o.want_rv || o.want_v3d || o.want_amd || o.want_vk)
-            die("--hardware-profile requires --target orin.nano");
+            die("--hardware-profile requires --target orin.nano or dgx.spark");
         if (o.caps) die("--caps and --hardware-profile are separate queries");
-        const char *av[] = { nvpath, "--hardware-profile", NULL };
+        const char *av[5];
+        int an = 0;
+        av[an++] = nvpath; av[an++] = "--hardware-profile";
+        if (o.nv_sm == 121) { av[an++] = "--arch"; av[an++] = "sm_121a"; }
+        av[an] = NULL;
         if (run_cmd((char *const *)av, &o) != 0)
             die("kudacc-nv --hardware-profile failed");
         return 0;
@@ -875,12 +924,17 @@ int main(int argc, char **argv)
     /* --caps: the backend declarations, one JSON object per line.  The driver
      * forwards them verbatim so the declaration stays single-source. */
     if (o.caps) {
-        const char *av[3];
+        const char *av[5];
         av[1] = "--caps"; av[2] = NULL;
         if (o.want_nv) {
             av[0] = nvpath;
+            if (o.nv_sm == 121) {
+                av[1] = "--arch"; av[2] = "sm_121a";
+                av[3] = "--caps"; av[4] = NULL;
+            }
             if (run_cmd((char *const *)av, &o) != 0)
                 die("kudacc-nv --caps failed");
+            av[1] = "--caps"; av[2] = NULL;
         }
         if (o.want_qc) {
             av[0] = qcpath;
@@ -904,7 +958,9 @@ int main(int argc, char **argv)
     snprintf(pp, sizeof pp, "%s/%s.i", work, base);
     snprintf(rvpp, sizeof rvpp, "%s/%s.rv.i", work, base);
     memset(tr, 0, sizeof tr);
-    tr[0].want = o.want_nv; tr[0].name = "orin.nano";  tr[0].exe = nvpath;
+    tr[0].want = o.want_nv;
+    tr[0].name = o.nv_sm == 121 ? "dgx.spark" : "orin.nano";
+    tr[0].exe = nvpath;
     /* Desktop 450 is the design target but unreachable here: the vendored
      * mesa never defines HAVE_OPENGL, so _mesa_is_desktop_gl_{core,compat}
      * compile to false and the frontend accepts ES versions only.  ES 3.20
@@ -1067,8 +1123,13 @@ backend:
                 if (o.strict_fp32) av[an++] = "--strict-fp32";
                 if (o.verbose) av[an++] = "-v";
                 if (o.keep)    av[an++] = "-keep";
-            } else if (r->has_report) {
-                av[an++] = "--report"; av[an++] = r->rep_path;
+            } else {
+                if (t == 0 && o.nv_sm == 121) {
+                    av[an++] = "--arch"; av[an++] = "sm_121a";
+                }
+                if (r->has_report) {
+                    av[an++] = "--report"; av[an++] = r->rep_path;
+                }
             }
             av[an] = NULL;
         }
@@ -1099,7 +1160,8 @@ backend:
             write_file(o.output, tr[3].img, tr[3].img_n);
         } else if (o.mode == MODE_FATBIN) {
             size_t wn = 0;
-            uint8_t *w = kudacc_fatbin_wrap(tr[0].img, tr[0].img_n, ARCH_NV, &wn);
+            uint8_t *w = kudacc_fatbin_wrap(tr[0].img, tr[0].img_n,
+                    o.nv_sm == 121 ? 121 : ARCH_NV, &wn);
             if (!w) die("fatbin wrap failed");
             write_file(o.output, w, wn);
             free(w);
@@ -1109,7 +1171,7 @@ backend:
             uint8_t *packed;
             int ni = 0;
             if (tr[0].img) {
-                images[ni].arch = ARCH_NV;
+                images[ni].arch = o.nv_sm == 121 ? 121 : ARCH_NV;
                 images[ni].kind = KFATBIN_KIND_CUBIN;
                 images[ni].data = tr[0].img;
                 images[ni].size = tr[0].img_n;

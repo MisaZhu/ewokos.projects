@@ -5176,6 +5176,20 @@ const nir_intrinsic_info nir_intrinsic_infos[nir_num_intrinsics] = {
    .flags = NIR_INTRINSIC_CAN_ELIMINATE | NIR_INTRINSIC_CAN_REORDER,
 },
 {
+   .name = "omma",
+   .num_srcs = 12,
+   .src_components = {
+      1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1
+   },
+   .has_dest = true,
+   .dest_components = 4,
+   .dest_bit_sizes = 0x0,
+   .bit_size_src = -1,
+   .num_indices = 0,
+   .num_index_slots = 0,
+   .flags = NIR_INTRINSIC_CAN_ELIMINATE | NIR_INTRINSIC_CAN_REORDER,
+},
+{
    .name = "prmt",
    .num_srcs = 3,
    .src_components = {

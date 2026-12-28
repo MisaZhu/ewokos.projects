@@ -276,6 +276,7 @@ typedef enum {
    nir_intrinsic_image_texel_address,
    nir_intrinsic_imma,
    nir_intrinsic_imma8,
+   nir_intrinsic_omma,
    nir_intrinsic_prmt,
    nir_intrinsic_expf,
    nir_intrinsic_ffma,
