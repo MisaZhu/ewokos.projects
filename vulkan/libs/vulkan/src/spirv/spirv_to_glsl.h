@@ -208,6 +208,38 @@ int spirv_to_geom_kernels(spirv_module *vmod, const spirv_entry *vs,
                           spirv_module *fmod, const spirv_entry *fs,
                           spirv_geom_kernels *out, char *err, size_t errsz);
 
+/* spirv_to_geom_kernels() with a raster shape request.
+ *
+ * Both default raster shapes run the triangles of one draw in parallel and
+ * unordered.  That is correct only while a pixel's result does not depend on
+ * submission order (opaque colour arbitrated by the depth atomicMin); a BLENDED
+ * draw reads the framebuffer, mixes and writes it back per triangle, so
+ * overlapping triangles race and the last writer is arbitrary.
+ *
+ * SPIRV_GEOM_PIXEL_OWNED asks for a third raster shape that has no such race:
+ * local_size 16x16 with ONE LANE PER PIXEL.  The raster grid is then the pixel
+ * grid of the launch window (ceil(w/16) x ceil(h/16) workgroups) instead of a
+ * triangle grid; each tile collects the triangles that can touch it into a
+ * shared bitmask and every pixel resolves those in ascending triangle order,
+ * keeping colour and depth in locals and writing the framebuffer once.  The
+ * per-fragment coverage, depth and blend math is unchanged, so the result is
+ * what submitting the triangles one at a time would give.
+ *
+ * Differences a backend must honour for this shape:
+ *   - the kernel declares `uniform ivec2 uDispatchOffset`, the framebuffer
+ *     coordinate of the launch window's origin (0,0 for a full-target launch);
+ *   - layout.geom_tpw is 256 (the lane count) but does NOT mean triangles per
+ *     workgroup; the source carries SPIRV_GEOM_PIXEL_OWNED_MARK so the machine
+ *     compiler can tell the grids apart.  Only request it on a backend whose
+ *     daemon launches a pixel grid for such a program. */
+#define SPIRV_GEOM_PIXEL_OWNED      0x1u
+#define SPIRV_GEOM_PIXEL_OWNED_MARK "// pglc_raster:pixel_owned\n"
+
+int spirv_to_geom_kernels_ex(spirv_module *vmod, const spirv_entry *vs,
+                             spirv_module *fmod, const spirv_entry *fs,
+                             uint32_t flags,
+                             spirv_geom_kernels *out, char *err, size_t errsz);
+
 /* ---- fullscreen (pixel-parallel compute, geom_kind 0) route ----------------
  * The portablegl twin of a shadertoy-style full-screen pass: when a fragment
  * entry's output depends on NOTHING but gl_FragCoord.xy plus its uniforms and

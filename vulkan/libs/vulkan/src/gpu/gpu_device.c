@@ -680,16 +680,24 @@ static void gpu_build_geom(vk_pipeline *p, gpu_pipeline *gp)
         GFX_DECLINE();   /* no vertex shader: nothing to offload */
     }
 
-    /* 1. generate the two GLSL ES 3.10 compute kernels from VS (+ optional FS). */
-    if (spirv_to_geom_kernels((spirv_module *)vmod, ve, (spirv_module *)fmod, fe,
-                              &kern, err, sizeof(err)) != 0) {
+    /* 1. generate the two GLSL ES 3.10 compute kernels from VS (+ optional FS).
+     *    On Adreno 690 a BLENDED draw requests the PIXEL-OWNED raster shape:
+     *    the daemon launches a pixel grid and each pixel resolves its own
+     *    triangles in submission order, so overlapping blended triangles
+     *    cannot race on the framebuffer (the cooperative per-triangle shape
+     *    runs its workgroups unordered -- proven on-device to corrupt the
+     *    ImGui overlay).  Other backends keep the default shapes. */
+    gpu_ver = vkclient_gpu_version();
+    if (spirv_to_geom_kernels_ex((spirv_module *)vmod, ve, (spirv_module *)fmod, fe,
+                                 (gpu_ver == 690u && p->blend_enable) ?
+                                     SPIRV_GEOM_PIXEL_OWNED : 0u,
+                                 &kern, err, sizeof(err)) != 0) {
         fprintf(stderr, "vulkan-gpu: geom kernel generation DECLINED: %.200s\n",
                 err[0] ? err : "(no reason)");
         GFX_CLEANUP();   /* a failed generation may still leave a partial kern */
         GFX_DECLINE();
     }
 
-    gpu_ver = vkclient_gpu_version();
     int fast_color = 0, fast_imgui = 0;
     if (gpu_ver == 1151u || gpu_ver == 1210u) {
         if (gpu_ver == 1151u && gfx_src_is_strix_color(&kern.layout)) {
@@ -797,10 +805,15 @@ static void gpu_build_geom(vk_pipeline *p, gpu_pipeline *gp)
      *    whose 64 lanes tile each triangle's bbox.  The wide grid is the whole
      *    perf point for a mesh (the CSD charges ~3us of fixed overhead PER
      *    workgroup); the cooperative shape is the perf point for the few huge
-     *    triangles of a GUI overlay.  A nonzero geom_tpw MUST equal the raster
-     *    local_size product or the daemon declines the program -- the transpiler
-     *    guarantees both.  A VS with no inputs reports attr_stride 0; the blob
-     *    field must be >= 1 (the daemon validates [1,64]), and the generated
+     *    triangles of a GUI overlay.  On Adreno 690 a BLENDED draw instead uses
+     *    the PIXEL-OWNED shape (see spirv_to_glsl.h): geom_tpw = 256 with a 16x16
+     *    raster, but the marker in the source makes the compiler serialize a
+     *    pixel-owned blob, so the daemon launches a pixel grid over the dispatch
+     *    window and each lane owns one framebuffer pixel -- ordered blending
+     *    without the per-triangle workgroup race.  A nonzero geom_tpw MUST equal
+     *    the raster local_size product or the daemon declines the program -- the
+     *    transpiler guarantees both.  A VS with no inputs reports attr_stride 0;
+     *    the blob field must be >= 1 (the daemon validates [1,64]), and the generated
      *    kernel reads no vattr in that case, so a 1-float dummy stride is staged. */
     memset(&opts, 0, sizeof(opts));
     if (fast_color) {
@@ -2014,6 +2027,11 @@ static VkResult gpu_draw(vk_command_buffer *cb, vk_draw_ctx *dc,
         v4[0] = (uint32_t)scx; v4[1] = (uint32_t)scy;
         v4[2] = (uint32_t)scw; v4[3] = (uint32_t)sch;
         gfx_pack(gp->rs_bindings, gp->nrs_bindings, rb, unif, "uScissor", v4, 4);
+        /* pixel-owned raster: framebuffer origin of the launch window (the
+         * daemon's grid starts at 0 inside the window); other shapes do not
+         * reflect this name and gfx_pack skips it */
+        v4[0] = (uint32_t)scx; v4[1] = (uint32_t)scy;
+        gfx_pack(gp->rs_bindings, gp->nrs_bindings, rb, unif, "uDispatchOffset", v4, 2);
         v4[0] = depth_on ? 1u : 0u;
         gfx_pack(gp->rs_bindings, gp->nrs_bindings, rb, unif, "uDepthFunc", v4, 1);
         gfx_pack(gp->rs_bindings, gp->nrs_bindings, rb, unif, "uDepthWrite", v4, 1);

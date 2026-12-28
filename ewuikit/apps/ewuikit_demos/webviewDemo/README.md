@@ -94,8 +94,9 @@ win.setTimer(30);   // 30fps 驱动 WebView::onTimer() -> ewebview_tick()
   `loadHtml()` 额外提取 `<title>` 并触发 `onTitleChanged`。
 - **图片/资源**：支持内联 `<svg>`、`data:` 图片（PNG 等）和 ewebview 原生支持的
   网络/`res://` 资源；`file://` 资源由 ewebview EwokOS port 提供。
-- **atoll 兼容**：ewebview 的 `js_dom.c` 调用了 EwokOS 当前 libc 未定义的 `atoll`；
-  在 `WebView.cc` 中提供 C 链接兼容实现（基于 `strtoll`），不改系统 libc。
+- **atoll 兼容**：ewebview 的 `js_dom.c` 调用的 `atoll` 已由系统 libc
+  （`libgloss/compat.c`，基于 `strtoll`）提供；`WebView.cc` 中原有的兼容 shim
+  已移除，避免与 libc 重复定义导致链接失败。
 
 ## 已知限制
 
