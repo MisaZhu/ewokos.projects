@@ -11,6 +11,7 @@
  *       -> bin/kudacc-qc <sidecar> -o <q8b>     (ir3 -> Adreno image)
  *       -> bin/kudacc-v3d <sidecar> -o <v3d>    (QPU -> v3d image)
  *       -> bin/kudacc-vk <sidecar> -o <kvk>     (Vulkan 1.1 SPIR-V -> kvk image)
+ *       -> bin/kudacc-m4 <sidecar> -o <m4k>     (Apple9 AGX -> m4k image)
  *       -> kfatbin pack (default) / plain cubin (-cubin) / fatbin (-fatbin)
  *
  * M1 is device compilation only: -c / default host link mode is M2, -ptx is
@@ -40,6 +41,7 @@
 #define ARCH_V3D 71
 #define ARCH_RV KUDA_ARCH_RV64
 #define ARCH_VK KFATBIN_ARCH_VK
+#define ARCH_M4 KFATBIN_ARCH_M4
 
 enum mode { MODE_KFATBIN, MODE_CUBIN, MODE_FATBIN, MODE_RVK, MODE_E };
 
@@ -51,7 +53,7 @@ struct opts {
     const char *rv_target;
     const char *rv_march;
     int mode;
-    int want_nv, want_qc, want_rv, want_v3d, want_amd, want_vk, want_dgx, target_set;
+    int want_nv, want_qc, want_rv, want_v3d, want_amd, want_vk, want_m4, want_dgx, target_set;
     int nv_sm;
     int strict_fp32;
     int fast_math;
@@ -101,7 +103,7 @@ static void usage(FILE *out)
 "  --rvk                emit RISC-V RV64+RVV .rvk image only\n"
 "  --kfatbin            emit KUDA multi-arch container (default)\n"
 "  -E                   preprocess only (like nvcc -E)\n"
-"  --target <t>         qcom8gen3 | orin.nano | dgx.spark | raspi5 | riscv64 | spacemit.k3 | strix.halo | vulkan | gpu | all\n"
+"  --target <t>         qcom8gen3 | orin.nano | dgx.spark | raspi5 | riscv64 | spacemit.k3 | strix.halo | vulkan | apple.m4 | gpu | all\n"
 "  --rv-march=<isa>     override RISC-V -march for kudacc-rv\n"
 "  --caps               print backend capability declarations (JSON lines)\n"
 "  --hardware-profile   print hardware resources and scheduling model (orin.nano|dgx.spark)\n"
@@ -285,6 +287,7 @@ static void parse_target(struct opts *o, const char *v)
     o->want_amd = 0;
     o->want_vk = 0;
     o->want_dgx = 0;
+    o->want_m4 = 0;
     if (!strcmp(v, "orin.nano")) {
         o->want_nv = 1; o->want_qc = 0; o->want_rv = 0; o->want_v3d = 0;
     } else if (!strcmp(v, "qcom8gen3")) {
@@ -307,6 +310,9 @@ static void parse_target(struct opts *o, const char *v)
     } else if (!strcmp(v, "vulkan")) {
         o->want_nv = 0; o->want_qc = 0; o->want_rv = 0; o->want_v3d = 0;
         o->want_vk = 1;
+    } else if (!strcmp(v, "apple.m4") || !strcmp(v, "m4")) {
+        o->want_nv = 0; o->want_qc = 0; o->want_rv = 0; o->want_v3d = 0;
+        o->want_m4 = 1;
     } else if (!strcmp(v, "gpu")) {
         /* the two targets the coverage ledger has columns for; rv/v3d need a
          * cross-toolchain and are not ledger-checked, so keep them out */
@@ -315,7 +321,7 @@ static void parse_target(struct opts *o, const char *v)
         o->want_nv = 1; o->want_qc = 1; o->want_rv = 1; o->want_v3d = 1;
         o->rv_target = "spacemit.k3";
     } else {
-        die("unknown --target '%s' (qcom8gen3 | orin.nano | dgx.spark | raspi5 | riscv64 | spacemit.k3 | strix.halo | vulkan | gpu | all)", v);
+        die("unknown --target '%s' (qcom8gen3 | orin.nano | dgx.spark | raspi5 | riscv64 | spacemit.k3 | strix.halo | vulkan | apple.m4 | gpu | all)", v);
     }
 }
 
@@ -330,6 +336,7 @@ static void parse_args(int argc, char **argv, struct opts *o)
     o->want_amd = 0;
     o->want_vk = 0;
     o->want_dgx = 0;
+    o->want_m4 = 0;
     o->nv_sm = 87;
     o->fast_math = 0;
     o->opt = NULL;
@@ -464,6 +471,7 @@ static void parse_args(int argc, char **argv, struct opts *o)
         o->want_v3d = 0;
         o->want_vk = 0;
         o->want_amd = 0;
+        o->want_m4 = 0;
         o->want_dgx = 1;
     }
     if (o->fast_math && !o->want_dgx)
@@ -476,6 +484,7 @@ static void parse_args(int argc, char **argv, struct opts *o)
         o->want_rv = 0;
         o->want_v3d = 0;
         o->want_vk = 0;
+        o->want_m4 = 0;
     }
     if (o->mode == MODE_RVK) {
         if (o->target_set && !o->want_rv)
@@ -485,6 +494,7 @@ static void parse_args(int argc, char **argv, struct opts *o)
         o->want_rv = 1;
         o->want_v3d = 0;
         o->want_vk = 0;
+        o->want_m4 = 0;
     }
 }
 
@@ -568,14 +578,14 @@ static void enforce_coverage(const struct opts *o, struct target_run *tr,
 {
     static char names[MAX_EXPECT_KERNELS][KCAP_NAME_MAX];
     static char tnames[MAX_EXPECT_KERNELS][KCAP_NAME_MAX];
-    static unsigned char present[5][MAX_EXPECT_KERNELS];
+    static unsigned char present[6][MAX_EXPECT_KERNELS];
     char err[512];
     struct kcap_manifest man;
     int n, i, t;
     uint32_t j;
-    int nemit[5] = {0, 0, 0, 0, 0};
-    int ndecl[5] = {0, 0, 0, 0, 0};
-    int ndiv[5]  = {0, 0, 0, 0, 0};
+    int nemit[6] = {0, 0, 0, 0, 0, 0};
+    int ndecl[6] = {0, 0, 0, 0, 0, 0};
+    int ndiv[6]  = {0, 0, 0, 0, 0, 0};
 
     /* Each GPU target preprocesses its own TU (KUDACC_QC gates the
      * cooperative bodies), so the kernel universe is the UNION of the
@@ -584,7 +594,7 @@ static void enforce_coverage(const struct opts *o, struct target_run *tr,
     memset(&man, 0, sizeof man);
     memset(present, 0, sizeof present);
     n = 0;
-    for (t = 0; t < 5; t++) {
+    for (t = 0; t < 6; t++) {
         int m, k;
         if (tr[t].is_rv || !tr[t].pp_src) continue;
         m = kcap_scan_kernels((const char *)tr[t].pp_src, tnames,
@@ -619,8 +629,8 @@ static void enforce_coverage(const struct opts *o, struct target_run *tr,
             die("%s: '%s' gated out of both targets", o->expect, e->name);
         for (i = 0; i < n; i++)
             if (!strcmp(e->name, names[i])) break;
-        /* V3D/VK share NV preprocessing; RV only requires names common to both columns. */
-        if (i == n && (((tr[0].want || tr[2].want || tr[4].want) && !nv_gated) ||
+        /* V3D/VK/M4 share NV preprocessing; RV only requires names common to both columns. */
+        if (i == n && (((tr[0].want || tr[2].want || tr[4].want || tr[5].want) && !nv_gated) ||
                        (tr[1].want && !qc_gated) ||
                        (tr[3].want && !nv_gated && !qc_gated)))
             die("%s: ledger names '%s', not a __global__ kernel in this TU",
@@ -633,7 +643,7 @@ static void enforce_coverage(const struct opts *o, struct target_run *tr,
         if (o->expect && !e)
             die("%s: kernel '%s' is not registered in %s",
                 o->input, name, o->expect);
-        for (t = 0; t < 5; t++) {
+        for (t = 0; t < 6; t++) {
             struct target_run *r = &tr[t];
             const struct kudacc_decline *cd = NULL;
             const kfe_dropped *fd = NULL;
@@ -715,7 +725,7 @@ static void enforce_coverage(const struct opts *o, struct target_run *tr,
         }
     }
 
-    for (t = 0; t < 5; t++) {
+    for (t = 0; t < 6; t++) {
         struct target_run *r = &tr[t];
         if (!r->want || !r->has_report) continue;
         for (j = 0; j < r->rep.n; j++) {
@@ -735,7 +745,7 @@ static void enforce_coverage(const struct opts *o, struct target_run *tr,
 
 static void run_preprocess(const struct opts *o, const char *incdir,
                            const char *out_path, int define_rv, int define_qc,
-                           int define_vk, int define_v3d)
+                           int define_vk, int define_v3d, int define_m4)
 {
     const char *av[MAX_EXTRA + 26];
     static char incflag[PATH_MAX + 4];
@@ -777,6 +787,11 @@ static void run_preprocess(const struct opts *o, const char *incdir,
      * the engine-contract kernel names emitted in the v3d image. */
     if (define_v3d)
         av[n++] = "-DKUDACC_V3D";
+    /* Apple M4 (AGX Apple9) shares the V3D scalar portable macro set (no
+     * warp shuffle / __shared__ in the compute subset) and adds KUDACC_M4
+     * for target-specific gating. */
+    if (define_m4)
+        av[n++] = "-DKUDACC_M4";
     snprintf(incflag, sizeof incflag, "-I%s", incdir);
     av[n++] = incflag;
     for (j = 0; j < o->nextra; j++) av[n++] = o->extra[j];
@@ -829,7 +844,7 @@ int main(int argc, char **argv)
     const char *dir;
     char incdir[PATH_MAX], rvincdir[PATH_MAX + 16], kudasrc[PATH_MAX];
     char nvpath[PATH_MAX], qcpath[PATH_MAX], rvpath[PATH_MAX + 16];
-    char v3dpath[PATH_MAX], vkpath[PATH_MAX];
+    char v3dpath[PATH_MAX], vkpath[PATH_MAX], m4path[PATH_MAX];
     char work[PATH_MAX], base[128];
     char pp[PATH_MAX], rvpp[PATH_MAX];
     char defout[256];
@@ -837,7 +852,7 @@ int main(int argc, char **argv)
     size_t rv_src_n = 0;
     char err[512];
     int st, t, want_gpu = 0, has_rvpp = 0;
-    struct target_run tr[5];
+    struct target_run tr[6];
 
     parse_args(argc, argv, &o);
 
@@ -851,9 +866,10 @@ int main(int argc, char **argv)
     snprintf(rvpath, sizeof rvpath, "%s/kudacc-rv", dir);
     snprintf(v3dpath, sizeof v3dpath, "%s/kudacc-v3d", dir);
     snprintf(vkpath, sizeof vkpath, "%s/kudacc-vk", dir);
+    snprintf(m4path, sizeof m4path, "%s/kudacc-m4", dir);
 
     if (o.hardware_profile) {
-        if (!o.target_set || !o.want_nv || o.want_qc || o.want_rv || o.want_v3d || o.want_amd || o.want_vk)
+        if (!o.target_set || !o.want_nv || o.want_qc || o.want_rv || o.want_v3d || o.want_amd || o.want_vk || o.want_m4)
             die("--hardware-profile requires --target orin.nano or dgx.spark");
         if (o.caps) die("--caps and --hardware-profile are separate queries");
         const char *av[5];
@@ -872,7 +888,7 @@ int main(int argc, char **argv)
         int an = 0;
         const char *av[8];
         snprintf(amdinc, sizeof amdinc, "%s/../amdgpu/include", dir);
-        exe = (o.want_nv || o.want_qc || o.want_rv || o.want_v3d || o.want_vk)
+        exe = (o.want_nv || o.want_qc || o.want_rv || o.want_v3d || o.want_vk || o.want_m4)
                   ? "<amd-multi-unsupported>" : NULL;
         if (!exe) {
             const char *base_path = o.output;
@@ -920,6 +936,8 @@ int main(int argc, char **argv)
         o.want_rv = 1;
     if (!o.target_set && o.mode == MODE_KFATBIN && access(v3dpath, X_OK) == 0)
         o.want_v3d = 1;
+    if (!o.target_set && o.mode == MODE_KFATBIN && access(m4path, X_OK) == 0)
+        o.want_m4 = 1;
 
     /* --caps: the backend declarations, one JSON object per line.  The driver
      * forwards them verbatim so the declaration stays single-source. */
@@ -985,9 +1003,11 @@ int main(int argc, char **argv)
     tr[4].want = o.want_vk; tr[4].name = "vulkan";    tr[4].exe = vkpath;
     tr[4].profile = KMETA_GLSL_ES320;
     tr[4].has_report = 1;
-    for (t = 0; t < 5; t++) {
-        const char *tag = t == 0 ? "nv" : t == 1 ? "qc" : t == 2 ? "v3d" : t == 3 ? "rv" : "vk";
-        const char *ext = t == 0 ? "cubin" : t == 1 ? "q8b" : t == 2 ? "v3d" : t == 3 ? "rvk" : "kvk";
+    tr[5].want = o.want_m4; tr[5].name = "apple.m4";  tr[5].exe = m4path;
+    tr[5].profile = KMETA_GLSL_ES320;
+    for (t = 0; t < 6; t++) {
+        const char *tag = t == 0 ? "nv" : t == 1 ? "qc" : t == 2 ? "v3d" : t == 3 ? "rv" : t == 4 ? "vk" : "m4";
+        const char *ext = t == 0 ? "cubin" : t == 1 ? "q8b" : t == 2 ? "v3d" : t == 3 ? "rvk" : t == 4 ? "kvk" : "m4k";
         if (t == 3)
             snprintf(tr[t].sc_path, sizeof tr[t].sc_path, "%s/%s.rvmeta",
                      work, base);
@@ -1002,13 +1022,13 @@ int main(int argc, char **argv)
                  work, base, tag);
     }
 
-    want_gpu = o.want_nv || o.want_qc || o.want_v3d || o.want_vk;
+    want_gpu = o.want_nv || o.want_qc || o.want_v3d || o.want_vk || o.want_m4;
 
     /* phase 1: preprocess with the freestanding stub headers.  KUDA_SIM is
      * deliberately NOT defined: kudacc always compiles the GPU/device branch. */
     if (o.mode == MODE_E) {
         run_preprocess(&o, incdir, o.output, o.want_rv && !want_gpu, o.want_qc,
-                       o.want_vk, o.want_v3d);
+                       o.want_vk, o.want_v3d || o.want_m4, o.want_m4);
         return 0;
     }
 
@@ -1019,10 +1039,10 @@ int main(int argc, char **argv)
      * would silently drop kernels (e.g. rmsnorm) that V3D otherwise compiles
      * from the scalar portable bodies. */
     if (want_gpu) {
-        for (t = 0; t < 5; t++) {
+        for (t = 0; t < 6; t++) {
             if (tr[t].is_rv || !tr[t].want) continue;
             run_preprocess(&o, incdir, tr[t].pp_path, 0, t == 1, t == 4,
-                           t == 2);
+                           t == 2 || t == 5, t == 5);
             tr[t].pp_src = read_file(tr[t].pp_path, &tr[t].pp_src_n);
         }
     }
@@ -1032,7 +1052,7 @@ int main(int argc, char **argv)
      * AST in place, so the RV pipeline must never consume the GPU tree. */
     if (o.want_rv) {
         const char *rv_pp_path = want_gpu ? rvpp : pp;
-        run_preprocess(&o, incdir, rv_pp_path, 1, 0, 0, 0);
+        run_preprocess(&o, incdir, rv_pp_path, 1, 0, 0, 0, 0);
         if (want_gpu) has_rvpp = 1;
         rv_src = read_file(rv_pp_path, &rv_src_n);
     }
@@ -1041,7 +1061,7 @@ int main(int argc, char **argv)
      * semantic AST, sidecar and lowering, then its own backend run.  Nothing
      * is shared across targets, so a per-target profile or lowering decision
      * cannot leak into the other target's artifact. */
-    for (t = 0; t < 5; t++) {
+    for (t = 0; t < 6; t++) {
         struct target_run *r = &tr[t];
         char notes[4096];
         const char *av[24];
@@ -1166,7 +1186,7 @@ backend:
             write_file(o.output, w, wn);
             free(w);
         } else {
-            struct kudacc_image images[5];
+            struct kudacc_image images[6];
             size_t pn = 0;
             uint8_t *packed;
             int ni = 0;
@@ -1205,6 +1225,13 @@ backend:
                 images[ni].size = tr[4].img_n;
                 ni++;
             }
+            if (tr[5].img) {
+                images[ni].arch = ARCH_M4;
+                images[ni].kind = KFATBIN_KIND_M4;
+                images[ni].data = tr[5].img;
+                images[ni].size = tr[5].img_n;
+                ni++;
+            }
             packed = kudacc_kfatbin_pack(images, ni, &pn);
             if (!packed) die("kfatbin pack failed");
             write_file(o.output, packed, pn);
@@ -1218,7 +1245,7 @@ backend:
     if (!o.keep) {
         if (!want_gpu && o.want_rv) unlink(pp);
         if (has_rvpp) unlink(rvpp);
-        for (t = 0; t < 5; t++) {
+        for (t = 0; t < 6; t++) {
             if (!tr[t].want) continue;
             if (!tr[t].is_rv) unlink(tr[t].pp_path);
             unlink(tr[t].sc_path);
@@ -1230,7 +1257,7 @@ backend:
         fprintf(stderr, "# intermediates kept in %s\n", work);
     }
     free(rv_src);
-    for (t = 0; t < 5; t++) {
+    for (t = 0; t < 6; t++) {
         free(tr[t].pp_src);
         free(tr[t].sc);
         free(tr[t].img);

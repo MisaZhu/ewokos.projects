@@ -634,6 +634,10 @@ intrinsic("ffma", src_comp=[1, 1, 1], dest_comp=1, bit_sizes=[32], flags=[CAN_EL
 # GA10B SM cycle counter (S2R CLOCK_LO).  Reads a changing counter, so it must
 # not be eliminated, reordered or CSE'd.
 intrinsic("clock", src_comp=[], dest_comp=1, bit_sizes=[32])
+# GA10B half->float conversion: the nv emitter lowers this to the single
+# HADD2.F32 nvcc itself uses.  Previously hand-patched into the generated
+# files; declared here so regeneration stays lossless.
+intrinsic("h2f", src_comp=[1], dest_comp=1, flags=[CAN_ELIMINATE, CAN_REORDER])
 
 intrinsic("shuffle", src_comp=[0, 1], dest_comp=0, bit_sizes=src0, flags=SUBGROUP_FLAGS)
 intrinsic("shuffle_xor", src_comp=[0, 1], dest_comp=0, bit_sizes=src0, flags=SUBGROUP_FLAGS)
@@ -2568,6 +2572,11 @@ intrinsic("load_uvs_index_agx", dest_comp = 1, bit_sizes=[16],
 # src[] = { sample mask }
 # base = offset
 load("local_pixel_agx", [1], [BASE, FORMAT], [CAN_REORDER, CAN_ELIMINATE])
+# Explicit tile coordinates: packed uint32 (x in low 16 bits, y in high 16).
+# Apple9 currently requires a nonzero constant sample mask in the low four bits.
+# Local addition for the Apple M4 (G16) backend, from the GravityLinux mesa
+# apple9-driver-split branch (see hardwares/apple/m4 agxcompiler VENDORED).
+load("tile_pixel_agx", [1, 1], [BASE, FORMAT], [CAN_REORDER, CAN_ELIMINATE])
 # src[] = { value, sample mask, coordinates }
 # base = offset
 store("local_pixel_agx", [1, -1], [BASE, WRITE_MASK, FORMAT, EXPLICIT_COORD], [CAN_REORDER])

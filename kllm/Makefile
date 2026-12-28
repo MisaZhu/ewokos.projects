@@ -49,6 +49,15 @@ ifeq ($(HW),orin.nano)
 GPU_LIBS = -lkudabsp -lga10br -lbsp
 else ifeq ($(HW),strix.halo)
 GPU_LIBS = -lkudabsp -lbsp
+else ifeq ($(HW),m4)
+# Apple9 m4: the shared ops_all scalar image (ops.m4) rides g2dd's kllm IPC,
+# so the backend links libkudabsp + libg2dclient (dma_* come from libewoksys).
+GPU_LIBS = -lkudabsp -lg2dclient
+CXXFLAGS += -DKLLM_SHARED_OPS=1
+# m4 is aarch64 but has no GA10B daemon shared pool: memory comes from
+# dma_alloc + g2dd IPC, so disable the GA10B shared-pool path (ga10b_dev.h).
+CXXFLAGS += -DKLLM_NO_SHARED_POOL=1
+CUBIN_SRC = $(BUILD_DIR)/rootfs/lib/kuda/ops.m4
 else ifeq ($(HW),dgx.spark)
 GPU_LIBS = -lkudabsp -lbsp
 CXXFLAGS += -DKLLM_NO_SHARED_POOL=1
@@ -60,7 +69,7 @@ else
 GPU_LIBS = -lkudabsp
 endif
 
-SUPPORTED_HW := orin.nano strix.halo e300 dgx.spark
+SUPPORTED_HW := orin.nano strix.halo e300 dgx.spark m4
 ifeq ($(HW),dgx.spark)
 CUBIN_SRC = kllm_ops.dgx.cubin
 endif
@@ -92,6 +101,15 @@ ifeq ($(HW),dgx.spark)
 .PHONY: $(KUDA_LIB)
 $(KUDA_LIB):
 	$(MAKE) -C $(EWOKOS_ROOT_DIR)/hardwares/nvidia/dgx.spark/system/libs/kuda HW=$(HW) ARCH=$(ARCH)
+endif
+
+# m4: the device image is ops.m4, built by the machine's kuda BSP lib (host
+# kudacc-m4 packs ops_all.cu).  Build it on demand so a standalone kllm build
+# regenerates the image, and gate the CLI link on it so the cp never races it.
+ifeq ($(HW),m4)
+$(CUBIN_SRC):
+	$(MAKE) -C $(EWOKOS_ROOT_DIR)/hardwares/apple/m4/system/libs/kuda HW=$(HW) ARCH=$(ARCH)
+$(TASK): $(CUBIN_SRC)
 endif
 
 ifeq ($(KLLM_CPU_ONLY),1)

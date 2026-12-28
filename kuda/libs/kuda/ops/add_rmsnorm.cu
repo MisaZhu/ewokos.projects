@@ -19,7 +19,11 @@
 extern "C" {
 #endif
 
-#ifdef KUDA_SIM
+#if defined(KUDA_SIM) || defined(KUDACC_M4)
+/* Serial per-block reduction (thread 0 walks the row).  Apple9 compute subset
+ * (KUDACC_M4) declines shared memory / warp shuffle, so reuse the SIM body:
+ * add_rmsnorm runs one block; add_rmsnorm_rows one block per row (blockIdx.x).
+ * FP order matches the KUDA_SIM reference. */
 __global__ void add_rmsnorm(const float *a, const float *b, float *s,
                             const float *gamma, float *y, int cols, float eps)
 {

@@ -160,6 +160,14 @@ class KudaBackend : public Backend {
     cc_ = major * 10 + minor;
     kuDeviceGetAttribute(&sms_, KU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, dev_);
     amd_ = (cc_ == 115);
+#if defined(KLLM_SHARED_OPS) && KLLM_SHARED_OPS
+    /* Apple9 m4 loads the shared ops_all scalar image (ops.m4), the same
+     * binding path as Strix Halo.  amd_ here selects that shared-ops path:
+     * the AMD-specific fused kernels are all LOOKUP_OPT and decline gracefully
+     * when absent, and the m4 kuda runtime normalizes every launch's grid/block
+     * to the compiled workgroup shape, so the wave64-tuned launches are safe. */
+    amd_ = true;
+#endif
     norm_fusion_ = amd_;
     pack16_ = std::getenv("KLLM_PACK16") != nullptr;
     if (const char* fb = std::getenv("KLLM_FUSED_BLOCK")) {
@@ -357,7 +365,11 @@ class KudaBackend : public Backend {
       LOOKUP_OPT("argmax_f32_v2", argmax_v2);
       LOOKUP("gelu_mul", gelu);
       LOOKUP("rms_add", rms_add);
-      LOOKUP("rms_add_scale_norm", rms_add_scale_norm);
+      /* Optional: the fused kernel needs 8 package resources (7 buffers + the
+       * params UBO), over the Apple9 m4 7-resource / 256-byte dynamic launch
+       * slot, so it is absent from ops.m4.  rms_add_scale_norm() below falls
+       * back to rms_add + scale_f32 + rmsnorm when it is missing. */
+      LOOKUP_OPT("rms_add_scale_norm", rms_add_scale_norm);
       LOOKUP("gemv", gemv_f32);
       LOOKUP_OPT("q4k_gemv3p", q4k_gemv3p);
       LOOKUP_OPT("q4k_gate_silu", q4k_gate_silu);
@@ -2571,9 +2583,31 @@ class KudaBackend : public Backend {
     CUdeviceptr yd = dp(y), g2d = dp(gamma2), y2d = dp(y2);
     int rows_i = 1, cols_i = static_cast<int>(n);
     float eps_f = eps;
-    void* params[] = {&xd, &gd, &rd, &sd, &yd, &g2d, &y2d, &rows_i, &cols_i, &eps_f};
-    check(kuLaunchKernel(rms_add_scale_norm_, 1, 1, 1, 512, 1, 1, 0, nullptr, params, nullptr),
-          "kuLaunchKernel rms_add_scale_norm");
+    if (rms_add_scale_norm_) {
+      void* params[] = {&xd, &gd, &rd, &sd, &yd, &g2d, &y2d, &rows_i, &cols_i, &eps_f};
+      check(kuLaunchKernel(rms_add_scale_norm_, 1, 1, 1, 512, 1, 1, 0, nullptr, params, nullptr),
+            "kuLaunchKernel rms_add_scale_norm");
+      return;
+    }
+    /* Fallback for targets whose dynamic launch slot cannot hold the fused
+     * kernel's 8 resources (Apple9 m4: 7-resource / 256-byte limit).  Compose
+     * from rms_add + scale_f32 + rmsnorm, each <= 7 resources and present in
+     * ops.m4:  y = (residual + gamma*rmsnorm(x)) * scale[0];  y2 = rmsnorm(y)*gamma2.
+     * Alias-safe: rms_add reads all of x before writing y (y may alias r/x);
+     * scale_f32 is elementwise in-place; rmsnorm reads all of y before writing
+     * y2 (y2 may alias x/y).  scale[0] stays on device via scale_f32. */
+    if (!rms_add_ || !scale_ || !rmsnorm_)
+      throw std::runtime_error("kllm: rms_add_scale_norm fallback kernels unavailable");
+    void* p_add[] = {&xd, &gd, &rd, &yd, &rows_i, &cols_i, &eps_f};
+    check(kuLaunchKernel(rms_add_, 1, 1, 1, 512, 1, 1, 0, nullptr, p_add, nullptr),
+          "kuLaunchKernel rms_add (rms_add_scale_norm fallback)");
+    void* p_scale[] = {&yd, &sd, &cols_i};
+    const unsigned sgrid = static_cast<unsigned>((n + 255) / 256);
+    check(kuLaunchKernel(scale_, sgrid, 1, 1, 256, 1, 1, 0, nullptr, p_scale, nullptr),
+          "kuLaunchKernel scale_f32 (rms_add_scale_norm fallback)");
+    void* p_norm[] = {&yd, &g2d, &y2d, &rows_i, &cols_i, &eps_f};
+    check(kuLaunchKernel(rmsnorm_, 1, 1, 1, 256, 1, 1, 0, nullptr, p_norm, nullptr),
+          "kuLaunchKernel rmsnorm (rms_add_scale_norm fallback)");
   }
 
   bool attn_o_res_q4(const void* wo, const float* q, const void* k_cache,
