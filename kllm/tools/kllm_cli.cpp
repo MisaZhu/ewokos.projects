@@ -3,6 +3,7 @@
 //   kllm <model.gguf> --prompt "..." [--tokens N] [--ctx N] [--temp F]
 //        [--top-k N] [--top-p F] [--seed N] [--raw] [--ignore-eos]
 //        [--cubin PATH] [--backend kuda|cpu] [--show-tokens]
+//   kllm --stdin-gguf BYTES --prompt "..." < model.gguf
 //
 // Dense llama/qwen/gemma checkpoints take the DenseEngine path; the qwen4exp
 // hybrid (MoE + DeltaNet + QSA + hyper-connections + PLE) takes the legacy
@@ -36,6 +37,7 @@ extern "C" {
 #include "kllm/backend.hpp"
 #include "kllm/dense.hpp"
 #include "kllm/engine.hpp"
+#include "kllm/gguf.hpp"
 #include "kllm/sampler.hpp"
 #include "kllm/tokenizer.hpp"
 #include "kllm/quant.hpp"
@@ -106,11 +108,10 @@ uint32_t argmax_host(const float* v, uint32_t n) {
   return best;
 }
 
-#if !defined(__ewokos__)
-static bool recv_exact(int fd, void* dst, size_t n) {
+static bool read_exact(int fd, void* dst, size_t n) {
   uint8_t* p = static_cast<uint8_t*>(dst);
   while (n > 0) {
-    ssize_t r = ::recv(fd, p, n, 0);
+    ssize_t r = ::read(fd, p, std::min<size_t>(n, 65536));
     if (r < 0) {
       if (errno == EINTR) continue;
       return false;
@@ -122,6 +123,7 @@ static bool recv_exact(int fd, void* dst, size_t n) {
   return true;
 }
 
+#if !defined(__ewokos__)
 static int connect_tcp(const std::string& host, int port) {
   int fd = ::socket(AF_INET, SOCK_STREAM, 0);
   if (fd < 0) {
@@ -541,6 +543,7 @@ int run_qwen4(const std::vector<std::string>& shards, const Tokenizer& tk,
 int main(int argc, char** argv) {
   std::string model_path;
   std::string fetch_addr;
+  size_t stdin_bytes = 0;
   std::string prompt;
   std::string cubin_path = "/models/kllm_ops.cubin";
 #if defined(KLLM_DEFAULT_CPU) && KLLM_DEFAULT_CPU
@@ -640,6 +643,25 @@ int main(int argc, char** argv) {
     auto next = [&]() -> const char* { return i + 1 < argc ? argv[++i] : ""; };
     if (a == "--model") model_path = next();
     else if (a == "--fetch") fetch_addr = next();
+    else if (a == "--stdin-gguf") {
+      const char* s = next();
+      if (!*s || stdin_bytes) {
+        std::fprintf(stderr, "kllm: expected one --stdin-gguf BYTES\n");
+        return 2;
+      }
+      for (; *s; ++s) {
+        if (*s < '0' || *s > '9' ||
+            stdin_bytes > (static_cast<size_t>(PTRDIFF_MAX) - (*s - '0')) / 10) {
+          std::fprintf(stderr, "kllm: invalid GGUF size\n");
+          return 2;
+        }
+        stdin_bytes = stdin_bytes * 10 + (*s - '0');
+      }
+      if (stdin_bytes < 24) {
+        std::fprintf(stderr, "kllm: too small for a GGUF header\n");
+        return 2;
+      }
+    }
     else if (a == "--prompt" || a == "-p") prompt = next();
     else if (a == "--tokens" || a == "-n") max_tokens = std::atoi(next());
     else if (a == "--ctx") {
@@ -674,7 +696,7 @@ int main(int argc, char** argv) {
     else if (a == "--show-tokens") show_tokens = true;
     else if (a == "--quiet") quiet = true;
     else if (a == "-h" || a == "--help") {
-      std::printf("usage: kllm <model.gguf> [--prompt TEXT] [--tokens N] [--ctx N] "
+      std::printf("usage: kllm (<model.gguf> | --stdin-gguf BYTES) [--prompt TEXT] [--tokens N] [--ctx N] "
                   "[--temp F] [--top-p F] [--top-k N] [--seed N] [--raw] "
                   "[--ignore-eos] [--cubin PATH] [--backend kuda|cpu] [--fetch HOST:PORT]\n"
                   "       qwen4exp: [--shard PATH] [--pool-config PATH] [--cache-mb N] "
@@ -691,8 +713,27 @@ int main(int argc, char** argv) {
       return 2;
     }
   }
-#if !defined(__ewokos__)
   std::unique_ptr<uint8_t, void (*)(void*)> fetched(static_cast<uint8_t*>(nullptr), &std::free);
+  if (stdin_bytes) {
+    if (!model_path.empty() || !fetch_addr.empty() || !extra_shards.empty() || prompt.empty()) {
+      std::fprintf(stderr, "kllm: --stdin-gguf needs --prompt and a single model on stdin\n");
+      return 2;
+    }
+    // /tmp is a RAM disk on EwokOS. Let the tokenizer and CPU backend share
+    // one allocation instead of staging the GGUF and then copying its weights.
+    fetched.reset(static_cast<uint8_t*>(std::malloc(stdin_bytes)));
+    if (!fetched) {
+      std::fprintf(stderr, "kllm: cannot allocate %zu bytes for GGUF\n", stdin_bytes);
+      return 1;
+    }
+    if (!read_exact(0, fetched.get(), stdin_bytes) || std::memcmp(fetched.get(), "GGUF", 4)) {
+      std::fprintf(stderr, "kllm: expected %zu bytes of GGUF data on stdin\n", stdin_bytes);
+      return 1;
+    }
+    model_path = "mem://model.gguf";
+    register_memory_file(model_path, fetched.get(), stdin_bytes);
+  }
+#if !defined(__ewokos__)
   if (!fetch_addr.empty()) {
     if (!model_path.empty()) {
       std::fprintf(stderr, "kllm: use either a model path or --fetch\n");
