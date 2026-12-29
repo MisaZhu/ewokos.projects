@@ -29,6 +29,37 @@ The original Qwen4-specific path (hyper-connections, MoE, QSA indexer,
 DeltaNet, PLE) remains in the tree and compiles; its legacy backend operations
 are not implemented by the dense-scoped KUDA backend.
 
+## Loading a GGUF from standard input
+
+On the host and on EwokOS, `--stdin-gguf BYTES` reads one complete GGUF v3
+file into memory. This lets a remote machine run a model without storing a
+copy on its filesystem. Use the exact decimal file size and a nonempty
+`--prompt` or `-p`. The CLI stops reading after that many bytes, even if the
+sender keeps the pipe open.
+
+```sh
+model=/path/to/model.gguf
+bytes=$(wc -c < "$model" | tr -d ' ')
+projects/kllm/host/kllm --backend cpu --stdin-gguf "$bytes" -p "Hello" < "$model"
+
+# To send the same file to a board, set TARGET to its SSH destination.
+ssh -T "$TARGET" "/bin/kllm --backend cpu --stdin-gguf $bytes -p Hello" < "$model"
+```
+
+The examples select CPU explicitly. Backend defaults and device requirements
+are unchanged. Allow RAM for the entire file, tokenizer, KV cache and working
+buffers, plus any storage the selected backend needs for uploaded weights.
+Transfer finishes before inference starts.
+
+Use this option on its own as the model source. It conflicts with a model
+path, `--fetch`, `--shard`, `--ple-shard` and `--pack`, including paths set by
+`KLLM_SHARD`, `KLLM_PLE_SHARD` or `KLLM_PACK`.
+
+After building the host binary, run
+`python3 projects/kllm/scripts/test_stdin_gguf.py "$model"` to check argument
+handling and compare file and stdin output on a supported dense model.
+Omit the model to run only the input checks.
+
 ## Layout
 
 | Path | Content |

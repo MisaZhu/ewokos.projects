@@ -3,6 +3,7 @@
 //   kllm <model.gguf> --prompt "..." [--tokens N] [--ctx N] [--temp F]
 //        [--top-k N] [--top-p F] [--seed N] [--raw] [--ignore-eos]
 //        [--cubin PATH] [--backend kuda|cpu] [--show-tokens]
+//   kllm --stdin-gguf BYTES --prompt "..." [options] < model.gguf
 //
 // Dense llama/qwen/gemma checkpoints take the DenseEngine path; the qwen4exp
 // hybrid (MoE + DeltaNet + QSA + hyper-connections + PLE) takes the legacy
@@ -36,6 +37,7 @@ extern "C" {
 #include "kllm/backend.hpp"
 #include "kllm/dense.hpp"
 #include "kllm/engine.hpp"
+#include "kllm/gguf.hpp"
 #include "kllm/sampler.hpp"
 #include "kllm/tokenizer.hpp"
 #include "kllm/quant.hpp"
@@ -104,6 +106,39 @@ uint32_t argmax_host(const float* v, uint32_t n) {
     if (v[i] > v[best]) best = i;
   }
   return best;
+}
+
+// EwokOS strtoull does not report overflow. Reserve zero for "not supplied".
+static size_t stdin_gguf_size(const char* s) {
+  size_t size = 0;
+  for (; *s; ++s) {
+    if (*s < '0' || *s > '9') return 0;
+    const size_t digit = *s - '0';
+    if (size > (static_cast<size_t>(PTRDIFF_MAX) - digit) / 10) return 0;
+    size = size * 10 + digit;
+  }
+  return size >= 24 ? size : 0;  // GGUF v3 fixed header
+}
+
+static bool read_stdin_gguf(uint8_t* data, size_t size) {
+  // Stop at the declared byte count. An SSH sender may keep the pipe open.
+  size_t off = 0;
+  while (off < size) {
+    const ssize_t n = ::read(0, data + off, std::min<size_t>(size - off, 65536));
+    if (n < 0 && errno == EINTR) continue;
+    if (n <= 0) {
+      std::fprintf(stderr, "kllm: stdin read stopped at %zu of %zu bytes\n", off, size);
+      return false;
+    }
+    off += static_cast<size_t>(n);
+  }
+  uint32_t version;
+  std::memcpy(&version, data + 4, sizeof(version));
+  if (std::memcmp(data, "GGUF", 4) != 0 || version != 3) {
+    std::fprintf(stderr, "kllm: expected a GGUF v3 file on stdin\n");
+    return false;
+  }
+  return true;
 }
 
 #if !defined(__ewokos__)
@@ -552,6 +587,7 @@ int main(int argc, char** argv) {
   bool ignore_eos = false;
   bool show_tokens = false;
   bool quiet = false;
+  size_t stdin_bytes = 0;
   std::vector<std::string> extra_shards;
   int64_t cache_mb = -1;
   std::string pool_config;
@@ -636,7 +672,14 @@ int main(int argc, char** argv) {
     auto next = [&]() -> const char* { return i + 1 < argc ? argv[++i] : ""; };
     if (a == "--model") model_path = next();
     else if (a == "--fetch") fetch_addr = next();
-    else if (a == "--prompt" || a == "-p") prompt = next();
+    else if (a == "--stdin-gguf") {
+      const size_t size = stdin_gguf_size(next());
+      if (stdin_bytes || !size) {
+        std::fprintf(stderr, "kllm: expected a single --stdin-gguf BYTES (decimal, at least 24)\n");
+        return 2;
+      }
+      stdin_bytes = size;
+    } else if (a == "--prompt" || a == "-p") prompt = next();
     else if (a == "--tokens" || a == "-n") max_tokens = std::atoi(next());
     else if (a == "--ctx") {
       ctx = static_cast<uint32_t>(std::strtoul(next(), nullptr, 10));
@@ -673,6 +716,7 @@ int main(int argc, char** argv) {
       std::printf("usage: kllm <model.gguf> [--prompt TEXT] [--tokens N] [--ctx N] "
                   "[--temp F] [--top-p F] [--top-k N] [--seed N] [--raw] "
                   "[--ignore-eos] [--cubin PATH] [--backend kuda|cpu] [--fetch HOST:PORT]\n"
+                  "       kllm --stdin-gguf BYTES --prompt TEXT [options]\n"
                   "       qwen4exp: [--shard PATH] [--pool-config PATH] [--cache-mb N] "
                   "[--kv-pool-blocks N] [--pack PATH] [--preload] [--prefetch N]\n");
       return 0;
@@ -687,20 +731,34 @@ int main(int argc, char** argv) {
       return 2;
     }
   }
+  // The in-memory file registry borrows the buffer. Keep it alive until the
+  // tokenizer, engine and backend have all been destroyed.
+  std::unique_ptr<uint8_t, void (*)(void*)> image(static_cast<uint8_t*>(nullptr), &std::free);
+  uint64_t image_size = stdin_bytes;
+  if (stdin_bytes) {
+    if (!model_path.empty() || !fetch_addr.empty() || !extra_shards.empty() || !pack_path.empty()) {
+      std::fprintf(stderr, "kllm: --stdin-gguf cannot be combined with a path, fetch, shards or pack\n");
+      return 2;
+    }
+    if (prompt.empty()) {
+      std::fprintf(stderr, "kllm: --stdin-gguf requires --prompt TEXT or -p TEXT\n");
+      return 2;
+    }
+    image.reset(static_cast<uint8_t*>(std::malloc(stdin_bytes)));
+    if (!image) {
+      std::fprintf(stderr, "kllm: cannot allocate %zu bytes for GGUF\n", stdin_bytes);
+      return 1;
+    }
+    if (!read_stdin_gguf(image.get(), stdin_bytes)) return 1;
+  }
 #if !defined(__ewokos__)
-  std::unique_ptr<uint8_t, void (*)(void*)> fetched(static_cast<uint8_t*>(nullptr), &std::free);
   if (!fetch_addr.empty()) {
     if (!model_path.empty()) {
       std::fprintf(stderr, "kllm: use either a model path or --fetch\n");
       return 2;
     }
-    uint64_t fetched_size = 0;
-    uint8_t* buf = fetch_model_to_memory(fetch_addr, &fetched_size);
-    if (buf == nullptr) return 1;
-    fetched.reset(buf);
-    static const char kMemModel[] = "mem://model.gguf";
-    register_memory_file(kMemModel, buf, fetched_size);
-    model_path = kMemModel;
+    image.reset(fetch_model_to_memory(fetch_addr, &image_size));
+    if (!image) return 1;
   }
 #else
   if (!fetch_addr.empty()) {
@@ -709,6 +767,10 @@ int main(int argc, char** argv) {
   }
 #endif
 
+  if (image) {
+    model_path = "mem://model.gguf";
+    register_memory_file(model_path, image.get(), image_size);
+  }
   if (model_path.empty()) {
     std::fprintf(stderr, "kllm: model path required (pass it as the first argument or --model)\n");
     return 2;
@@ -718,14 +780,26 @@ int main(int argc, char** argv) {
   shards.push_back(model_path);
   for (const std::string& s : extra_shards) shards.push_back(s);
 
-  const Tokenizer tk = Tokenizer::load(shards);
   std::string arch;
   {
     const GGUFSet peek = GGUFSet::open(shards);
+    if (stdin_bytes) {
+      if (peek.meta_u64("split.count", 1) > 1 || peek.tensors().empty()) {
+        std::fprintf(stderr, "kllm: --stdin-gguf requires a single, complete GGUF\n");
+        return 2;
+      }
+      for (const auto& t : peek.tensors()) {
+        if (t.file_offset > stdin_bytes || t.nbytes > stdin_bytes - t.file_offset) {
+          std::fprintf(stderr, "kllm: truncated tensor in stdin GGUF: %s\n", t.name.c_str());
+          return 1;
+        }
+      }
+    }
     arch = peek.meta_str("general.architecture", "");
   }
+  const Tokenizer tk = Tokenizer::load(shards);
   if (arch == "qwen4exp") {
-    if (extra_shards.empty()) {
+    if (!stdin_bytes && extra_shards.empty()) {
       const size_t slash = model_path.find_last_of('/');
       const std::string dir = slash == std::string::npos ? std::string() : model_path.substr(0, slash + 1);
       const std::string base = slash == std::string::npos ? model_path : model_path.substr(slash + 1);
