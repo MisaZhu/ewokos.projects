@@ -543,7 +543,11 @@ int main(int argc, char** argv) {
   std::string fetch_addr;
   std::string prompt;
   std::string cubin_path = "/models/kllm_ops.cubin";
+#if defined(KLLM_DEFAULT_CPU) && KLLM_DEFAULT_CPU
+  std::string backend_name = "cpu";
+#else
   std::string backend_name = "kuda";
+#endif
   std::string system_prompt = "You are a helpful assistant.";
   int max_tokens = 64;
   uint32_t ctx = 2048;

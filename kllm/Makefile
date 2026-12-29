@@ -22,7 +22,7 @@ CXXFLAGS += -march=armv8.2-a+dotprod -DKLLM_MUSA=1
 endif
 LDFLAGS += -L $(BUILD_DIR)/lib
 
-ifeq ($(HW),e300)
+ifneq ($(filter $(HW),e300 raspi5),)
 KLLM_CPU_ONLY ?= 1
 else
 KLLM_CPU_ONLY ?= 0
@@ -70,6 +70,13 @@ GPU_LIBS = -lkudabsp
 endif
 
 SUPPORTED_HW := orin.nano strix.halo e300 dgx.spark m4
+ifeq ($(HW),raspi5)
+# Cortex-A76 supports SDOT. Only stage the CPU backend on this target.
+ifeq ($(KLLM_CPU_ONLY),1)
+SUPPORTED_HW += raspi5
+CXXFLAGS += -march=armv8.2-a+dotprod -DKLLM_DEFAULT_CPU=1
+endif
+endif
 ifeq ($(HW),dgx.spark)
 CUBIN_SRC = kllm_ops.dgx.cubin
 endif
