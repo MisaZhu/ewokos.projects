@@ -31,6 +31,11 @@ GPU_LIBS = -lkudabsp -lg2dclient
 KUDA_BSP_LIB = $(BUILD_DIR)/lib/libkudabsp.a
 endif
 
+ifneq ($(BOARD_LLM_GPU_LIBS),)
+GPU_LIBS = $(BOARD_LLM_GPU_LIBS)
+KUDA_BSP_LIB = $(BUILD_DIR)/lib/libkudabsp.a
+endif
+
 all: $(TASK)
 
 .PHONY: llm_libs
@@ -55,6 +60,12 @@ ifeq ($(HW),m4)
 .PHONY: $(KUDA_LIB) $(KUDA_BSP_LIB)
 $(KUDA_LIB) $(KUDA_BSP_LIB):
 	$(MAKE) -C $(EWOKOS_ROOT_DIR)/hardwares/apple/m4/system/libs/kuda HW=$(HW) ARCH=$(ARCH)
+endif
+
+ifneq ($(BOARD_KUDA_LIB_DIR),)
+.PHONY: $(KUDA_LIB) $(KUDA_BSP_LIB)
+$(KUDA_LIB) $(KUDA_BSP_LIB):
+	$(MAKE) -C $(BOARD_KUDA_LIB_DIR) HW=$(HW) ARCH=$(ARCH)
 endif
 
 $(TASK): $(TASK_OBJS) $(KUDA_LIB) $(KUDA_BSP_LIB) llm_libs $(SDK_DIR)/lib/libewoksys.a
