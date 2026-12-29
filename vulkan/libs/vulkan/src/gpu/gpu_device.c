@@ -696,16 +696,23 @@ static void gpu_build_geom(vk_pipeline *p, gpu_pipeline *gp)
      *    triangles in submission order, so overlapping blended triangles
      *    cannot race on the framebuffer (the cooperative per-triangle shape
      *    runs its workgroups unordered -- proven on-device to corrupt the
-     *    ImGui overlay).  Other backends keep the default shapes. */
+     *    ImGui overlay).  Other backends keep the default shapes.  On apple/m4
+     *    (Apple9) the machine compiler has no texture-sampling port, so FS
+     *    samplers are lowered to software-sampled SSBO reads instead. */
     gpu_ver = vkclient_gpu_version();
-    if (spirv_to_geom_kernels_ex((spirv_module *)vmod, ve, (spirv_module *)fmod, fe,
-                                 (gpu_ver == 690u && p->blend_enable) ?
-                                     SPIRV_GEOM_PIXEL_OWNED : 0u,
-                                 &kern, err, sizeof(err)) != 0) {
-        fprintf(stderr, "vulkan-gpu: geom kernel generation DECLINED: %.200s\n",
-                err[0] ? err : "(no reason)");
-        GFX_CLEANUP();   /* a failed generation may still leave a partial kern */
-        GFX_DECLINE();
+    {
+        uint32_t gflags = 0;
+        if (gpu_ver == 690u && p->blend_enable)
+            gflags |= SPIRV_GEOM_PIXEL_OWNED;
+        if (gpu_ver == 8132u)
+            gflags |= SPIRV_GEOM_SOFT_TEX;
+        if (spirv_to_geom_kernels_ex((spirv_module *)vmod, ve, (spirv_module *)fmod, fe,
+                                     gflags, &kern, err, sizeof(err)) != 0) {
+            fprintf(stderr, "vulkan-gpu: geom kernel generation DECLINED: %.200s\n",
+                    err[0] ? err : "(no reason)");
+            GFX_CLEANUP();   /* a failed generation may still leave a partial kern */
+            GFX_DECLINE();
+        }
     }
 
     int fast_color = 0, fast_imgui = 0;
@@ -2067,6 +2074,20 @@ static VkResult gpu_draw(vk_command_buffer *cb, vk_draw_ctx *dc,
             v4[0] = tex[0].h;
             gfx_pack(gp->rs_bindings, gp->nrs_bindings, rb, unif, "uTexH", v4, 1);
         }
+        /* soft-texture raster (SPIRV_GEOM_SOFT_TEX): per-unit geometry of the
+         * SSBO-backed textures; names absent from this kernel are skipped */
+        for (j = 0; j < ntex; j++) {
+            char tnm[16];
+            snprintf(tnm, sizeof tnm, "uTexW%u", j);
+            v4[0] = tex[j].w;
+            gfx_pack(gp->rs_bindings, gp->nrs_bindings, rb, unif, tnm, v4, 1);
+            snprintf(tnm, sizeof tnm, "uTexH%u", j);
+            v4[0] = tex[j].h;
+            gfx_pack(gp->rs_bindings, gp->nrs_bindings, rb, unif, tnm, v4, 1);
+            snprintf(tnm, sizeof tnm, "uTexLin%u", j);
+            v4[0] = tex[j].linear;
+            gfx_pack(gp->rs_bindings, gp->nrs_bindings, rb, unif, tnm, v4, 1);
+        }
         /* user UBO / push-constant members (flattened by the transpiler): read
          * each from its bound host buffer / the push snapshot and write it into
          * the stage region that reflects it (a name only one stage reflects lands
@@ -2081,25 +2102,6 @@ static VkResult gpu_draw(vk_command_buffer *cb, vk_draw_ctx *dc,
             GFX_CPU();
     }
 
-    {   /* TEMP-DIAG: the client's own view of the packed xform region */
-        static int dbg_left = 3;
-        if (dbg_left > 0 && !fast_imgui && unif) {
-            FILE *df = fopen("/tmp/vk.dbg", "a");
-            dbg_left--;
-            if (df) {
-                uint32_t q;
-                fprintf(df, "xf_dwords=%u rs_dwords=%u nxf=%u nverts=%u\n",
-                        gp->xf_dwords, gp->rs_dwords, gp->nxf_bindings, nverts);
-                for (q = 0; q < gp->nxf_bindings; q++)
-                    fprintf(df, " b[%u] %s off=%u n=%u\n", q, gp->xf_bindings[q].name,
-                            gp->xf_bindings[q].dword_offset,
-                            gp->xf_bindings[q].num_components);
-                for (q = 0; q < gp->xf_dwords; q++)
-                    fprintf(df, " u[%u]=%08x\n", q, unif[q]);
-                fclose(df);
-            }
-        }
-    }
     /* ---- dispatch the two passes over the g2dd PGL verbs ---- */
     rc = vk_gfx_draw(gp->handle, fb_host, rt_w, rt_h, fb_stride,
                      (cim->mem && cim->mem->gfx_shm > 0) ? cim->mem->gfx_shm : 0,
@@ -2107,39 +2109,6 @@ static VkResult gpu_draw(vk_command_buffer *cb, vk_draw_ctx *dc,
                      first_frame, clear_rgba, clear_z,
                      ntex ? tex : NULL, ntex, fast_imgui ? 1 : 0,
                      scx, scy, scw, sch);
-    {   /* TEMP-DIAG: did the GPU raster actually write the color target?
-         * Sample fb_host after the synchronous draw; corner pixel is the
-         * clear reference (avoids byte-order assumptions). */
-        static int fbdbg_left = 6;
-        if (fbdbg_left > 0 && !fast_imgui && fb_host) {
-            FILE *df = fopen("/tmp/vk.dbg", "a");
-            fbdbg_left--;
-            if (df) {
-                const uint8_t *fb = (const uint8_t *)fb_host;
-                uint32_t corner = 0, nz = 0, tot = 0, q, r;
-                memcpy(&corner, fb, 4);
-                fprintf(df, "FB rt=%ux%u stride=%u rc=%d corner=%08x\n",
-                        rt_w, rt_h, fb_stride, rc, corner);
-                for (q = 0; q < 8; q++) {
-                    uint32_t py = rt_h * (q + 1) / 9;
-                    uint32_t px = rt_w * (q + 1) / 9;
-                    uint32_t pxv = 0;
-                    memcpy(&pxv, fb + (size_t)py * fb_stride + (size_t)px * 4, 4);
-                    fprintf(df, "  fb[%u,%u]=%08x\n", px, py, pxv);
-                }
-                for (q = 0; q < rt_h; q += 8) {
-                    for (r = 0; r < rt_w; r += 8) {
-                        uint32_t pxv = 0;
-                        memcpy(&pxv, fb + (size_t)q * fb_stride + (size_t)r * 4, 4);
-                        tot++;
-                        if (pxv != corner) nz++;
-                    }
-                }
-                fprintf(df, "  nonclear=%u/%u\n", nz, tot);
-                fclose(df);
-            }
-        }
-    }
     free(unif);
 #undef GFX_CPU
 

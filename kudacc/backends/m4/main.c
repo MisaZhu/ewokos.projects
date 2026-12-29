@@ -214,16 +214,26 @@ int main(int argc, char **argv)
             m4_pglc_shader_free(&sh);
             continue;
         }
-        /* every native package argument must resolve: SSBOs to a declared
-         * pointer binding, the params UBO to the reserved AGX binding 3 */
-        for (uint32_t i = 0; i < sh.profile.resource_binding_count; i++) {
-            uint8_t b = sh.profile.resource_binding[i];
-            if (sh.profile.resource_kind[i] == AGX_APPLE9_COMPUTE_RESOURCE_UBO) {
-                if (b != 3u)
-                    die("%s: params UBO at binding %u (expected 3)",
-                        r.name, b);
-            } else if (b >= r.pointer_count) {
-                die("%s: SSBO binding %u out of range", r.name, b);
+        /* every native package argument must resolve: the params UBO to the
+         * reserved AGX binding 3, SSBOs to dense pointer bindings with 3
+         * skipped (mirrors m4_pglc's remap and the agx dispatch ABI) */
+        {
+            uint32_t seen = 0;
+            for (uint32_t i = 0; i < sh.profile.resource_binding_count; i++) {
+                uint8_t b = sh.profile.resource_binding[i];
+                if (sh.profile.resource_kind[i] == AGX_APPLE9_COMPUTE_RESOURCE_UBO) {
+                    if (b != 3u)
+                        die("%s: params UBO at binding %u (expected 3)",
+                            r.name, b);
+                } else {
+                    if (b == 3u || b >= 8u)
+                        die("%s: SSBO binding %u collides with the reserved "
+                            "params binding", r.name, b);
+                    uint32_t ptr = m4_kuda_binding_pointer(b);
+                    if (ptr >= r.pointer_count || (seen & (1u << ptr)))
+                        die("%s: SSBO binding %u out of range", r.name, b);
+                    seen |= 1u << ptr;
+                }
             }
         }
 
@@ -304,7 +314,8 @@ int main(int argc, char **argv)
 
         size_t launch_n = 0;
         uint8_t *launch = m4_blob_launch(sh.profile.resource_binding_count,
-                                         0, &launch_n);
+                                         0, sh.profile.atomic_frame_size,
+                                         &launch_n);
         if (!launch || launch_n != lsz)
             die("%s: launch synthesis failed", r.name);
         /* The image carries the per-thread main followed by the minimal

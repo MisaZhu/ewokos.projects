@@ -110,6 +110,8 @@ typedef struct {
     int        nsampler;
     uint32_t   sampler_set[SPIRV_GEOM_MAX_SAMPLERS];
     uint32_t   sampler_binding[SPIRV_GEOM_MAX_SAMPLERS];
+    int        soft_tex;                   /* SPIRV_GEOM_SOFT_TEX requested   */
+    uint32_t   sampler_var[SPIRV_GEOM_MAX_SAMPLERS]; /* sampler OpVariable ids  */
 } gctx;
 
 static int decl(gctx *c, const char *why)
@@ -1440,6 +1442,20 @@ static int emit_stmt(gctx *c, const spirv_insn *in, int ind)
 
     case OpImageSampleImplicitLod:
         if (assign_start(c, in, ind) != 0) return -1;
+        if (c->soft_tex) {
+            /* map the sampled image back to its sampler unit: the OpLoad alias
+             * keeps the "v<varid>" name declared for the sampler variable. */
+            const char *sn = idname(c, w[3]);
+            int q, unit = -1;
+            for (q = 0; q < c->nsampler; q++) {
+                char vn[32];
+                snprintf(vn, sizeof vn, "v%u", c->sampler_var[q]);
+                if (strcmp(sn, vn) == 0) { unit = q; break; }
+            }
+            if (unit < 0) return decl(c, "image sample of an unknown sampler");
+            gf(c, "vkSoftSample%d(%s);\n", unit, idname(c, w[4]));
+            return 0;
+        }
         gf(c, "texture(%s, %s);\n", idname(c, w[3]), idname(c, w[4]));
         return 0;
 
@@ -2475,11 +2491,24 @@ static int declare_global_var_kernel(gctx *c, const spirv_insn *in)
         if (c->nsampler >= SPIRV_GEOM_MAX_SAMPLERS)
             return decl(c, "more than 4 fragment samplers");
         snprintf(nm, sizeof nm, "v%u", id);
-        gf(c, "layout(binding = %d) uniform sampler2D %s;\n", binding, nm);
+        if (c->soft_tex) {
+            /* software-sampled texture: the texel words ride an SSBO (binding
+             * 4+unit; binding 3 is the params page on that backend) and the
+             * size/filter ride default-block uniforms packed per draw. */
+            if (c->nsampler >= 3)
+                return decl(c, "more than 3 soft textures");
+            gf(c, "layout(std430, binding = %d) buffer PglCsTex%d { uint tex%d[]; };\n",
+               4 + c->nsampler, c->nsampler, c->nsampler);
+            gf(c, "uniform int uTexW%d;\nuniform int uTexH%d;\nuniform int uTexLin%d;\n",
+               c->nsampler, c->nsampler, c->nsampler);
+        } else {
+            gf(c, "layout(binding = %d) uniform sampler2D %s;\n", binding, nm);
+        }
         set_name(c, id, nm);
         c->is_ptr[id] = 1;
         c->sampler_set[c->nsampler] = (uint32_t)set;
         c->sampler_binding[c->nsampler] = (uint32_t)binding;
+        c->sampler_var[c->nsampler] = id;
         c->nsampler++;
         return 0;
     }
@@ -2641,20 +2670,7 @@ static char *gen_xform_kernel(spirv_module *m, const spirv_entry *e,
 
     /* main(): one invocation per vertex */
     gf(&c, "void main() {\n");
-    /* TEMP-DIAG: only invocation 0 writes, so vout[0..9] is one invocation's
-       exact view of the params UBO (no last-writer race). */
     gf(&c, "    int vkVid = int(gl_WorkGroupID.x) * 64 + int(gl_LocalInvocationID.y) * 8 + int(gl_LocalInvocationID.x);\n");
-    gf(&c, "    if (vkVid == 0) {\n");
-    gf(&c, "    vout[0] = 777.0; vout[1] = float(uVertCount);\n");
-    gf(&c, "    vout[2] = uVpOffsetScale.z; vout[3] = uVpOffsetScale.x;\n");
-    gf(&c, "    vout[8] = uVpDepth.y; vout[9] = vattr[0];\n");
-    for (j = 0; j < c.nflat; j++)
-        if (c.flat[j].comps == 16u) {
-            gf(&c, "    vout[4] = %s[0][0]; vout[5] = %s[0][1]; vout[6] = %s[1][0]; vout[7] = %s[3][3];\n",
-               c.flat[j].name, c.flat[j].name, c.flat[j].name, c.flat[j].name);
-            break;
-        }
-    gf(&c, "    }\n");
     gf(&c, "    if (vkVid >= uVertCount) return;\n");
     if (L->attr_stride) gf(&c, "    int abase = vkVid * %u;\n", L->attr_stride);
     {
@@ -2842,11 +2858,14 @@ static char *gen_raster_kernel(spirv_module *m, const spirv_entry *e,
         c.mode = GM_RASTER; c.info = &scratch;
         c.m = NULL;   /* nothing dereferences it: no body is emitted */
     }
+    c.soft_tex = (flags & SPIRV_GEOM_SOFT_TEX) ? 1 : 0;
 
     gf(&c, "#version 310 es\n");
     /* SSBO blocks 0=fb 1=vout 2=depth; software-sampled textures ride 3+unit
-     * on backends without a TMU port (a plain comment elsewhere). */
-    gf(&c, "// pglc_tex_base:3\n");
+     * on backends without a TMU port (a plain comment elsewhere).  The soft-tex
+     * form (SPIRV_GEOM_SOFT_TEX) keeps binding 3 free for the backend's params
+     * page and places them at 4+unit instead. */
+    gf(&c, c.soft_tex ? "// pglc_tex_base:4\n" : "// pglc_tex_base:3\n");
     /* Tells the machine compiler that the raster grid is the pixel grid, not a
      * triangle grid (a plain comment on backends without that contract). */
     if (pixel)
@@ -2859,6 +2878,35 @@ static char *gen_raster_kernel(spirv_module *m, const spirv_entry *e,
     if (fs) {
         if (kern_scan_globals(&c) != 0) goto done;
         if (!c.has_color) { decl(&c, "fragment shader writes no vec4 colour output"); goto done; }
+        if (c.soft_tex && c.nsampler > 0) {
+            /* software-sampled textures: unpack an RGBA8 texel word and fetch
+             * with nearest (uTexLin==0, truncated like cpu_raster.c) or
+             * bilinear clamp-to-edge filtering.  Emitted before the user FS
+             * helpers so a sampling helper body can call them too. */
+            gf(&c, "vec4 vkUnpack(uint w)\n{\n");
+            gf(&c, "    return vec4(float(w & 255u), float((w >> 8) & 255u), float((w >> 16) & 255u), float((w >> 24) & 255u)) / 255.0;\n}\n\n");
+            for (j = 0; j < c.nsampler; j++) {
+                gf(&c, "vec4 vkSoftSample%d(vec2 uv)\n{\n", j);
+                gf(&c, "    int W = uTexW%d, H = uTexH%d;\n", j, j);
+                gf(&c, "    if (W <= 0 || H <= 0) return vec4(0.0);\n");
+                gf(&c, "    if (uTexLin%d == 0) {\n", j);
+                gf(&c, "        int x = clamp(int(floor(uv.x * float(W))), 0, W - 1);\n");
+                gf(&c, "        int y = clamp(int(floor(uv.y * float(H))), 0, H - 1);\n");
+                gf(&c, "        return vkUnpack(tex%d[y * W + x]);\n", j);
+                gf(&c, "    }\n");
+                gf(&c, "    float fx = uv.x * float(W) - 0.5;\n");
+                gf(&c, "    float fy = uv.y * float(H) - 0.5;\n");
+                gf(&c, "    int x0 = int(floor(fx));\n    int y0 = int(floor(fy));\n");
+                gf(&c, "    float ax = fx - float(x0);\n    float ay = fy - float(y0);\n");
+                gf(&c, "    int xa = clamp(x0, 0, W - 1);\n    int xb = clamp(x0 + 1, 0, W - 1);\n");
+                gf(&c, "    int ya = clamp(y0, 0, H - 1);\n    int yb = clamp(y0 + 1, 0, H - 1);\n");
+                gf(&c, "    vec4 q00 = vkUnpack(tex%d[ya * W + xa]);\n", j);
+                gf(&c, "    vec4 q10 = vkUnpack(tex%d[ya * W + xb]);\n", j);
+                gf(&c, "    vec4 q01 = vkUnpack(tex%d[yb * W + xa]);\n", j);
+                gf(&c, "    vec4 q11 = vkUnpack(tex%d[yb * W + xb]);\n", j);
+                gf(&c, "    return mix(mix(q00, q10, ax), mix(q01, q11, ax), ay);\n}\n\n");
+            }
+        }
         if (emit_functions(&c) != 0) goto done;
         /* resolve each FS input varying against the VS vout layout */
         voff = (int *)malloc((size_t)(c.nkin ? c.nkin : 1) * sizeof(int));

@@ -235,6 +235,19 @@ int spirv_to_geom_kernels(spirv_module *vmod, const spirv_entry *vs,
 #define SPIRV_GEOM_PIXEL_OWNED      0x1u
 #define SPIRV_GEOM_PIXEL_OWNED_MARK "// pglc_raster:pixel_owned\n"
 
+/* SPIRV_GEOM_SOFT_TEX expresses fragment texture sampling as plain SSBO reads
+ * for backends whose machine compiler has no TMU sampling path (apple/m4
+ * Apple9 reject nir_instr_type_tex).  Each FS sampler becomes a uint[] SSBO
+ * at binding 4+unit holding tightly packed RGBA8 texel words (little-endian
+ * memory order: r=w&0xff, g=w>>8, b=w>>16, a=w>>24), and the kernel emits a
+ * vkSoftSample<unit>(uv) helper that unpacks and filters them in software:
+ * nearest (truncated, matching cpu_raster.c) when uTexLin<unit> == 0,
+ * bilinear clamp-to-edge otherwise.  The host packs uTexW<unit>/uTexH<unit>/
+ * uTexLin<unit> per draw.  Bindings 0..2 stay fb/vout/depth and binding 3 is
+ * the params page on that backend, so at most 3 textures fit under the 8-bit
+ * binding/launch-size caps. */
+#define SPIRV_GEOM_SOFT_TEX         0x2u
+
 int spirv_to_geom_kernels_ex(spirv_module *vmod, const spirv_entry *vs,
                              spirv_module *fmod, const spirv_entry *fs,
                              uint32_t flags,
