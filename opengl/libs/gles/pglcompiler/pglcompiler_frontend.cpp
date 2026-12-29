@@ -978,3 +978,13 @@ pglc_fe_compile_compute(const char *cs_src,
    return pglc_fe_compile_compute_profile(cs_src, opts, 310, true, 0, 0,
                                           out, log, logsz);
 }
+
+/* Weak default for backends without a real-compile override: fall back to the
+ * fixed-kernel/raw route.  The m4 backend provides a strong definition that
+ * always compiles for real (dynamic v2 dispatch). */
+#include "pglcompiler.h"
+extern "C" __attribute__((weak)) bool
+pglc_compile_compute_real(const char *cs_src, struct pglc_program *res)
+{
+   return pglc_compile_compute_raw(cs_src, res);
+}
