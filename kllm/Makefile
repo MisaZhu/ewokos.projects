@@ -69,7 +69,16 @@ else
 GPU_LIBS = -lkudabsp
 endif
 
+ifeq ($(BOARD_KLLM_SHARED_OPS),1)
+GPU_LIBS = $(BOARD_KLLM_GPU_LIBS)
+CXXFLAGS += -DKLLM_SHARED_OPS=1 -DKLLM_NO_SHARED_POOL=1
+CUBIN_SRC = $(BUILD_DIR)/rootfs/lib/kuda/ops.m4
+endif
+
 SUPPORTED_HW := orin.nano strix.halo e300 dgx.spark m4
+ifeq ($(BOARD_KLLM_SHARED_OPS),1)
+SUPPORTED_HW += $(HW)
+endif
 ifeq ($(HW),dgx.spark)
 CUBIN_SRC = kllm_ops.dgx.cubin
 endif
@@ -109,6 +118,11 @@ endif
 ifeq ($(HW),m4)
 $(CUBIN_SRC):
 	$(MAKE) -C $(EWOKOS_ROOT_DIR)/hardwares/apple/m4/system/libs/kuda HW=$(HW) ARCH=$(ARCH)
+$(TASK): $(CUBIN_SRC)
+endif
+ifneq ($(BOARD_KUDA_LIB_DIR),)
+$(CUBIN_SRC):
+	$(MAKE) -C $(BOARD_KUDA_LIB_DIR) HW=$(HW) ARCH=$(ARCH)
 $(TASK): $(CUBIN_SRC)
 endif
 
