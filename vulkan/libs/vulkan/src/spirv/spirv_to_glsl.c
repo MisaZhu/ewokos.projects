@@ -2828,6 +2828,125 @@ static void emit_vary_interp(gctx *c, const char *tn, uint32_t comps,
     (void)sel;
 }
 
+/* Emit the per-pixel-per-triangle resolve body shared by the two pixel-owned
+ * raster shapes: given the locals P, px, py, idx, cw, zw, cread, cdirty and
+ * zdirty and the current triangle index `tri`, reject, cover, interpolate,
+ * shade, depth-test against zw and blend into cw.  Uses `continue;` on every
+ * rejected fragment, so emit it inside a triangle loop. */
+static void emit_pixel_tri_body(gctx *c, int fs, uint32_t vstride,
+                                const int *voff, char *tag)
+{
+    int j;
+    const char *sep;
+
+    gf(c, "        int i0 = tri * 3;\n");
+    gf(c, "        int i1 = i0 + 1;\n");
+    gf(c, "        int i2 = i0 + 2;\n");
+    gf(c, "        vec2 s0 = vec2(vout[i0 * %u + 0], vout[i0 * %u + 1]);\n", vstride, vstride);
+    gf(c, "        vec2 s1 = vec2(vout[i1 * %u + 0], vout[i1 * %u + 1]);\n", vstride, vstride);
+    gf(c, "        vec2 s2 = vec2(vout[i2 * %u + 0], vout[i2 * %u + 1]);\n", vstride, vstride);
+    gf(c, "        float area = edgef(s0, s1, s2);\n");
+    gf(c, "        if (area == 0.0) continue;\n");
+    gf(c, "        int front = (area < 0.0) ? 1 : 0;\n");
+    gf(c, "        if (uCullMode == 3) continue;\n");
+    gf(c, "        if (uCullMode == 2) { if ((uFrontCW == 1) ? (front == 1) : (front == 0)) continue; }\n");
+    gf(c, "        else if (uCullMode == 1) { if ((uFrontCW == 1) ? (front == 0) : (front == 1)) continue; }\n");
+    /* same bbox the per-triangle kernel sweeps (its clamps are the tile's) */
+    gf(c, "        if (px < int(floor(min(s0.x, min(s1.x, s2.x))))) continue;\n");
+    gf(c, "        if (px > int(ceil (max(s0.x, max(s1.x, s2.x))))) continue;\n");
+    gf(c, "        if (py < int(floor(min(s0.y, min(s1.y, s2.y))))) continue;\n");
+    gf(c, "        if (py > int(ceil (max(s0.y, max(s1.y, s2.y))))) continue;\n");
+    gf(c, "        float w0 = edgef(s1, s2, P);\n");
+    gf(c, "        float w1 = edgef(s2, s0, P);\n");
+    gf(c, "        float w2 = edgef(s0, s1, P);\n");
+    gf(c, "        if (area > 0.0) { if (w0 < 0.0 || w1 < 0.0 || w2 < 0.0) continue; }\n");
+    gf(c, "        else            { if (w0 > 0.0 || w1 > 0.0 || w2 > 0.0) continue; }\n");
+    gf(c, "        float iw0 = vout[i0 * %u + 3], iw1 = vout[i1 * %u + 3], iw2 = vout[i2 * %u + 3];\n",
+       vstride, vstride, vstride);
+    gf(c, "        if (iw0 <= 0.0 || iw1 <= 0.0 || iw2 <= 0.0) continue;\n");
+    gf(c, "        float inv_area = 1.0 / area;\n");
+    gf(c, "        float b0 = w0 * inv_area, b1 = w1 * inv_area, b2 = w2 * inv_area;\n");
+    gf(c, "        float iw = b0 * iw0 + b1 * iw1 + b2 * iw2;\n");
+    gf(c, "        if (iw <= 0.0) continue;\n");
+    gf(c, "        float rw = 1.0 / iw;\n");
+    gf(c, "        float z0 = vout[i0 * %u + 2], z1 = vout[i1 * %u + 2], z2 = vout[i2 * %u + 2];\n",
+       vstride, vstride, vstride);
+    gf(c, "        float z = b0 * z0 + b1 * z1 + b2 * z2;\n");
+    /* varyings are loaded only for a covered pixel */
+    if (fs) {
+        for (j = 0; j < c->nkin; j++) {
+            if (c->kin[j].is_struct) {
+                int mk;
+                for (mk = 0; mk < c->kin[j].nmembers; mk++) {
+                    snprintf(tag, 16, "%d_%d_", j, mk);
+                    if (c->kin[j].mvoff[mk] < 0) {
+                        gf(c, "        %s m%d_%d = %s(0.0);\n", c->kin[j].mtn[mk], j, mk, c->kin[j].mtn[mk]);
+                    } else {
+                        char mt[24];
+                        snprintf(mt, sizeof mt, "m%d_%d", j, mk);
+                        emit_vary_loads(c, vstride, c->kin[j].mvoff[mk], c->kin[j].mcomps[mk], tag);
+                        emit_vary_interp(c, c->kin[j].mtn[mk], c->kin[j].mcomps[mk], tag, mt, 2);
+                    }
+                }
+                gf(c, "        %s %s = %s(", c->kin[j].tn, c->kin[j].pname, c->kin[j].tn);
+                for (mk = 0; mk < c->kin[j].nmembers; mk++)
+                    gf(c, "%sm%d_%d", mk ? ", " : "", j, mk);
+                gf(c, ");\n");
+            } else if (voff[j] < 0) {
+                gf(c, "        %s %s = %s(0.0);\n", c->kin[j].tn, c->kin[j].pname, c->kin[j].tn);
+            } else {
+                snprintf(tag, 16, "%d_", j);
+                emit_vary_loads(c, vstride, voff[j], c->kin[j].comps, tag);
+                emit_vary_interp(c, c->kin[j].tn, c->kin[j].comps, tag, c->kin[j].pname, 2);
+            }
+        }
+        gf(c, "        vec4 vkFragCoord = vec4(float(px) + 0.5, float(py) + 0.5, z, iw);\n");
+        gf(c, "        bool vkFrontFacing = (front != 0);\n");
+        gf(c, "        vec4 vkColor;\n");
+        gf(c, "        bool vkKilled;\n");
+        sep = "";
+        gf(c, "        vk_fs(");
+        for (j = 0; j < c->nkin; j++) { gf(c, "%s%s", sep, c->kin[j].pname); sep = ", "; }
+        gf(c, "%svkFragCoord, vkFrontFacing, vkColor, vkKilled);\n", sep);
+        gf(c, "        if (vkKilled) continue;\n");
+    } else {
+        emit_vary_loads(c, vstride, voff[0], 4, "0_");
+        emit_vary_interp(c, "vec4", 4, "0_", "vkColor", 2);
+    }
+    /* depth (24-bit unorm, strict LESS) against the pixel's running value;
+     * the lane owns the pixel, so no atomic is needed */
+    gf(c, "        if (uDepthFunc > 0) {\n");
+    gf(c, "            uint dz = uint(clamp(z, 0.0, 1.0) * 16777215.0);\n");
+    gf(c, "            if (dz >= zw) continue;\n");
+    gf(c, "            if (uDepthWrite != 0) { zw = dz; zdirty = true; }\n");
+    gf(c, "        }\n");
+    /* blend against the running fb word (read once, on the first fragment
+     * that needs it) and repack through 8 bits per fragment, so the result
+     * is the one sequential fb writes would give */
+    gf(c, "        vec4 cc = clamp(vkColor, 0.0, 1.0);\n");
+    gf(c, "        if (uBlendMode != 0) {\n");
+    gf(c, "            if (!cread) { cw = fb[idx]; cread = true; }\n");
+    gf(c, "            uint dw = cw;\n");
+    gf(c, "            uint dr8, dg8, db8;\n");
+    gf(c, "            if (uFbSwizzle == 0) { dr8 = dw & 255u; dg8 = (dw >> 8) & 255u; db8 = (dw >> 16) & 255u; }\n");
+    gf(c, "            else                 { db8 = dw & 255u; dg8 = (dw >> 8) & 255u; dr8 = (dw >> 16) & 255u; }\n");
+    gf(c, "            float da = float((dw >> 24) & 255u) / 255.0;\n");
+    gf(c, "            vec3  dc = vec3(float(dr8), float(dg8), float(db8)) / 255.0;\n");
+    gf(c, "            float sa = cc.a;\n");
+    gf(c, "            vec3  oc = cc.rgb * sa + dc * (1.0 - sa);\n");
+    gf(c, "            float oa = sa + da * (1.0 - sa);\n");
+    gf(c, "            cc = clamp(vec4(oc, oa), 0.0, 1.0);\n");
+    gf(c, "        }\n");
+    gf(c, "        uint r8 = uint(cc.r * 255.0 + 0.5);\n");
+    gf(c, "        uint g8 = uint(cc.g * 255.0 + 0.5);\n");
+    gf(c, "        uint b8 = uint(cc.b * 255.0 + 0.5);\n");
+    gf(c, "        uint a8 = uint(cc.a * 255.0 + 0.5);\n");
+    gf(c, "        if (uFbSwizzle == 0) cw = (a8 << 24) | (b8 << 16) | (g8 << 8) | r8;\n");
+    gf(c, "        else                 cw = (a8 << 24) | (r8 << 16) | (g8 << 8) | b8;\n");
+    gf(c, "        cread = true;\n");
+    gf(c, "        cdirty = true;\n");
+}
+
 /* ---- pass 2: per-triangle raster kernel --------------------------------- */
 static char *gen_raster_kernel(spirv_module *m, const spirv_entry *e,
                                const spirv_geom_layout *L, spirv_geom_layout *Lout,
@@ -2839,7 +2958,10 @@ static char *gen_raster_kernel(spirv_module *m, const spirv_entry *e,
     char *out = NULL, tag[16];
     int j, fs = (e != NULL), off;
     int cooperative = 0;   /* 1 => one-workgroup-per-triangle (textured FS) */
+    int vary_in_loop = 0;  /* 1 => reload triangle inputs inside pixel loop */
     int pixel = (flags & SPIRV_GEOM_PIXEL_OWNED) ? 1 : 0;   /* 1 => one lane per pixel */
+    int ordered = (flags & SPIRV_GEOM_ORDERED_PASS) ? 1 : 0;
+    int pix_ord = (flags & SPIRV_GEOM_PIXEL_ORDERED) ? 1 : 0;
     int *voff = NULL;      /* per-FS-input vout offset (-1 = zero-fill) */
     const char *sep;
 
@@ -2976,9 +3098,23 @@ static char *gen_raster_kernel(spirv_module *m, const spirv_entry *e,
      * for a mesh of thousands of tiny triangles where the CSD's ~3us fixed
      * per-workgroup overhead would otherwise dominate.  geom_tpw is the daemon's
      * cs_geom_tpw: 0 = one workgroup per triangle, 256 = ceil(ntris/256). */
-    cooperative = (fs && c.nsampler > 0);
+    cooperative = (fs && c.nsampler > 0) && !ordered && !pix_ord;
+    /* The soft-texture (Apple9) raster kernel bundles bilinear sampling with
+     * the fragment shader in one compute kernel, and the per-triangle inputs
+     * (vertex screen positions, 1/w, z and the interpolated varyings) would
+     * otherwise sit live in GPRs across the pixel loop and push the kernel
+     * past the 64-register file, where the backend spills.  Reload them from
+     * vout inside the loop (vout is read-only in this kernel) so the loop
+     * carries no attribute state and the kernel compiles spill-free. */
+    vary_in_loop = (cooperative || ordered) && c.soft_tex;
     Lout->geom_tpw = cooperative ? 0u : 256u;
-    if (pixel) {
+    if (pix_ord) {
+        /* Apple9 pixel-ordered shape: local 16x16, one lane per pixel, and
+         * geom_tpw 0 tells the daemon to launch the pixel grid (geom_kind 7)
+         * instead of the triangle grid.  No shared memory or barrier. */
+        Lout->geom_tpw = 0u;
+        gf(&c, "layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;\n\n");
+    } else if (pixel) {
         /* Both shapes above let the triangles of one draw run in parallel and
          * unordered, which is only correct while a pixel's result does not
          * depend on submission order.  The PIXEL-OWNED shape gives every pixel
@@ -3005,7 +3141,11 @@ static char *gen_raster_kernel(spirv_module *m, const spirv_entry *e,
     gf(&c, "uniform int   uCullMode;\n");
     gf(&c, "uniform int   uFrontCW;\n");
     gf(&c, "uniform int   uBlendMode;\n");
-    gf(&c, "uniform int   uFbSwizzle;\n\n");
+    gf(&c, "uniform int   uFbSwizzle;\n");
+    if (ordered)
+        /* daemon-patched selector: 0 = depth prepass, 1 = colour pass */
+        gf(&c, "uniform int   uPass;\n");
+    gf(&c, "\n");
     if (pixel) {
         /* The daemon may launch only a sub-rectangle of the target; this maps
          * the window-relative global IDs back to framebuffer coordinates. */
@@ -3053,6 +3193,35 @@ static char *gen_raster_kernel(spirv_module *m, const spirv_entry *e,
      *     workgroup W owns triangle W*256+L and sweeps its bbox serially.
      * In both, the uTriCount guard exits any over-dispatched lane BEFORE it
      * touches an SSBO, and the per-triangle setup + per-pixel math are identical. */
+    if (pix_ord) {
+        /* PIXEL-ORDERED main() (Apple9, geom_kind 7): the daemon launches the
+         * pixel grid (ceil(w/16) x ceil(h/16)), so lane (px,py) owns exactly
+         * one framebuffer pixel.  No shared memory/barrier (rejected by the
+         * Apple9 compiler): the pixel walks every triangle in submission order,
+         * keeping colour and depth in locals, and writes the framebuffer once. */
+        gf(&c, "void main() {\n");
+        gf(&c, "    int px = int(gl_GlobalInvocationID.x);\n");
+        gf(&c, "    int py = int(gl_GlobalInvocationID.y);\n");
+        gf(&c, "    vec2 W = uViewportWH;\n");
+        gf(&c, "    if (px >= int(W.x) || py >= int(W.y)) return;\n");
+        gf(&c, "    if (uScissor.z > 0 && uScissor.w > 0) {\n");
+        gf(&c, "        if (px < uScissor.x || py < uScissor.y ||\n");
+        gf(&c, "            px >= uScissor.x + uScissor.z || py >= uScissor.y + uScissor.w) return;\n");
+        gf(&c, "    }\n");
+        gf(&c, "    vec2 P = vec2(float(px) + 0.5, float(py) + 0.5);\n");
+        gf(&c, "    int idx = py * uFbStride + px;\n");
+        gf(&c, "    uint cw = 0u, zw = 0xffffffffu;\n");
+        gf(&c, "    bool cread = false, cdirty = false, zdirty = false;\n");
+        gf(&c, "    if (uDepthFunc > 0) zw = depth[idx];\n");
+        gf(&c, "    for (int t = 0; t < uTriCount; t++) {\n");
+        gf(&c, "        int tri = uTriFirst + t;\n");
+        emit_pixel_tri_body(&c, fs, vstride, voff, tag);
+        gf(&c, "    }\n");
+        gf(&c, "    if (cdirty) fb[idx] = cw;\n");
+        gf(&c, "    if (zdirty) depth[idx] = zw;\n");
+        gf(&c, "}\n");
+        goto done;
+    }
     if (pixel) {
         /* PIXEL-OWNED main(): the grid is the pixel grid (one 16x16 workgroup
          * per screen tile of the launch window), so lane (x,y) owns exactly one
@@ -3133,112 +3302,7 @@ static char *gen_raster_kernel(spirv_module *m, const spirv_entry *e,
         gf(&c, "        bits >>= 1u;\n");
         gf(&c, "        tri++;\n");
         gf(&c, "        if (!on) continue;\n");
-        gf(&c, "        int i0 = tri * 3;\n");
-        gf(&c, "        int i1 = i0 + 1;\n");
-        gf(&c, "        int i2 = i0 + 2;\n");
-        gf(&c, "        vec2 s0 = vec2(vout[i0 * %u + 0], vout[i0 * %u + 1]);\n", vstride, vstride);
-        gf(&c, "        vec2 s1 = vec2(vout[i1 * %u + 0], vout[i1 * %u + 1]);\n", vstride, vstride);
-        gf(&c, "        vec2 s2 = vec2(vout[i2 * %u + 0], vout[i2 * %u + 1]);\n", vstride, vstride);
-        gf(&c, "        float area = edgef(s0, s1, s2);\n");
-        gf(&c, "        if (area == 0.0) continue;\n");
-        gf(&c, "        int front = (area < 0.0) ? 1 : 0;\n");
-        gf(&c, "        if (uCullMode == 3) continue;\n");
-        gf(&c, "        if (uCullMode == 2) { if ((uFrontCW == 1) ? (front == 1) : (front == 0)) continue; }\n");
-        gf(&c, "        else if (uCullMode == 1) { if ((uFrontCW == 1) ? (front == 0) : (front == 1)) continue; }\n");
-        /* same bbox the per-triangle kernel sweeps (its clamps are the tile's) */
-        gf(&c, "        if (px < int(floor(min(s0.x, min(s1.x, s2.x))))) continue;\n");
-        gf(&c, "        if (px > int(ceil (max(s0.x, max(s1.x, s2.x))))) continue;\n");
-        gf(&c, "        if (py < int(floor(min(s0.y, min(s1.y, s2.y))))) continue;\n");
-        gf(&c, "        if (py > int(ceil (max(s0.y, max(s1.y, s2.y))))) continue;\n");
-        gf(&c, "        float w0 = edgef(s1, s2, P);\n");
-        gf(&c, "        float w1 = edgef(s2, s0, P);\n");
-        gf(&c, "        float w2 = edgef(s0, s1, P);\n");
-        gf(&c, "        if (area > 0.0) { if (w0 < 0.0 || w1 < 0.0 || w2 < 0.0) continue; }\n");
-        gf(&c, "        else            { if (w0 > 0.0 || w1 > 0.0 || w2 > 0.0) continue; }\n");
-        gf(&c, "        float iw0 = vout[i0 * %u + 3], iw1 = vout[i1 * %u + 3], iw2 = vout[i2 * %u + 3];\n",
-           vstride, vstride, vstride);
-        gf(&c, "        if (iw0 <= 0.0 || iw1 <= 0.0 || iw2 <= 0.0) continue;\n");
-        gf(&c, "        float inv_area = 1.0 / area;\n");
-        gf(&c, "        float b0 = w0 * inv_area, b1 = w1 * inv_area, b2 = w2 * inv_area;\n");
-        gf(&c, "        float iw = b0 * iw0 + b1 * iw1 + b2 * iw2;\n");
-        gf(&c, "        if (iw <= 0.0) continue;\n");
-        gf(&c, "        float rw = 1.0 / iw;\n");
-        gf(&c, "        float z0 = vout[i0 * %u + 2], z1 = vout[i1 * %u + 2], z2 = vout[i2 * %u + 2];\n",
-           vstride, vstride, vstride);
-        gf(&c, "        float z = b0 * z0 + b1 * z1 + b2 * z2;\n");
-        /* varyings are loaded only for a covered pixel */
-        if (fs) {
-            for (j = 0; j < c.nkin; j++) {
-                if (c.kin[j].is_struct) {
-                    int mk;
-                    for (mk = 0; mk < c.kin[j].nmembers; mk++) {
-                        snprintf(tag, sizeof tag, "%d_%d_", j, mk);
-                        if (c.kin[j].mvoff[mk] < 0) {
-                            gf(&c, "        %s m%d_%d = %s(0.0);\n", c.kin[j].mtn[mk], j, mk, c.kin[j].mtn[mk]);
-                        } else {
-                            char mt[24];
-                            snprintf(mt, sizeof mt, "m%d_%d", j, mk);
-                            emit_vary_loads(&c, vstride, c.kin[j].mvoff[mk], c.kin[j].mcomps[mk], tag);
-                            emit_vary_interp(&c, c.kin[j].mtn[mk], c.kin[j].mcomps[mk], tag, mt, 2);
-                        }
-                    }
-                    gf(&c, "        %s %s = %s(", c.kin[j].tn, c.kin[j].pname, c.kin[j].tn);
-                    for (mk = 0; mk < c.kin[j].nmembers; mk++)
-                        gf(&c, "%sm%d_%d", mk ? ", " : "", j, mk);
-                    gf(&c, ");\n");
-                } else if (voff[j] < 0) {
-                    gf(&c, "        %s %s = %s(0.0);\n", c.kin[j].tn, c.kin[j].pname, c.kin[j].tn);
-                } else {
-                    snprintf(tag, sizeof tag, "%d_", j);
-                    emit_vary_loads(&c, vstride, voff[j], c.kin[j].comps, tag);
-                    emit_vary_interp(&c, c.kin[j].tn, c.kin[j].comps, tag, c.kin[j].pname, 2);
-                }
-            }
-            gf(&c, "        vec4 vkFragCoord = vec4(float(px) + 0.5, float(py) + 0.5, z, iw);\n");
-            gf(&c, "        bool vkFrontFacing = (front != 0);\n");
-            gf(&c, "        vec4 vkColor;\n");
-            gf(&c, "        bool vkKilled;\n");
-            sep = "";
-            gf(&c, "        vk_fs(");
-            for (j = 0; j < c.nkin; j++) { gf(&c, "%s%s", sep, c.kin[j].pname); sep = ", "; }
-            gf(&c, "%svkFragCoord, vkFrontFacing, vkColor, vkKilled);\n", sep);
-            gf(&c, "        if (vkKilled) continue;\n");
-        } else {
-            emit_vary_loads(&c, vstride, voff[0], 4, "0_");
-            emit_vary_interp(&c, "vec4", 4, "0_", "vkColor", 2);
-        }
-        /* depth (24-bit unorm, strict LESS) against the pixel's running value;
-         * the lane owns the pixel, so no atomic is needed */
-        gf(&c, "        if (uDepthFunc > 0) {\n");
-        gf(&c, "            uint dz = uint(clamp(z, 0.0, 1.0) * 16777215.0);\n");
-        gf(&c, "            if (dz >= zw) continue;\n");
-        gf(&c, "            if (uDepthWrite != 0) { zw = dz; zdirty = true; }\n");
-        gf(&c, "        }\n");
-        /* blend against the running fb word (read once, on the first fragment
-         * that needs it) and repack through 8 bits per fragment, so the result
-         * is the one sequential fb writes would give */
-        gf(&c, "        vec4 cc = clamp(vkColor, 0.0, 1.0);\n");
-        gf(&c, "        if (uBlendMode != 0) {\n");
-        gf(&c, "            if (!cread) { cw = fb[idx]; cread = true; }\n");
-        gf(&c, "            uint dw = cw;\n");
-        gf(&c, "            uint dr8, dg8, db8;\n");
-        gf(&c, "            if (uFbSwizzle == 0) { dr8 = dw & 255u; dg8 = (dw >> 8) & 255u; db8 = (dw >> 16) & 255u; }\n");
-        gf(&c, "            else                 { db8 = dw & 255u; dg8 = (dw >> 8) & 255u; dr8 = (dw >> 16) & 255u; }\n");
-        gf(&c, "            float da = float((dw >> 24) & 255u) / 255.0;\n");
-        gf(&c, "            vec3  dc = vec3(float(dr8), float(dg8), float(db8)) / 255.0;\n");
-        gf(&c, "            float sa = cc.a;\n");
-        gf(&c, "            vec3  oc = cc.rgb * sa + dc * (1.0 - sa);\n");
-        gf(&c, "            float oa = sa + da * (1.0 - sa);\n");
-        gf(&c, "            cc = clamp(vec4(oc, oa), 0.0, 1.0);\n");
-        gf(&c, "        }\n");
-        gf(&c, "        uint r8 = uint(cc.r * 255.0 + 0.5);\n");
-        gf(&c, "        uint g8 = uint(cc.g * 255.0 + 0.5);\n");
-        gf(&c, "        uint b8 = uint(cc.b * 255.0 + 0.5);\n");
-        gf(&c, "        uint a8 = uint(cc.a * 255.0 + 0.5);\n");
-        gf(&c, "        if (uFbSwizzle == 0) cw = (a8 << 24) | (b8 << 16) | (g8 << 8) | r8;\n");
-        gf(&c, "        else                 cw = (a8 << 24) | (r8 << 16) | (g8 << 8) | b8;\n");
-        gf(&c, "        cread = true;\n");
-        gf(&c, "        cdirty = true;\n");
+        emit_pixel_tri_body(&c, fs, vstride, voff, tag);
         gf(&c, "    }\n");      /* while (bits) */
         gf(&c, "    }\n");      /* for (word)   */
         gf(&c, "    }\n");      /* if (live)    */
@@ -3267,25 +3331,29 @@ static char *gen_raster_kernel(spirv_module *m, const spirv_entry *e,
     gf(&c, "    vec2 s0 = vec2(vout[i0 * %u + 0], vout[i0 * %u + 1]);\n", vstride, vstride);
     gf(&c, "    vec2 s1 = vec2(vout[i1 * %u + 0], vout[i1 * %u + 1]);\n", vstride, vstride);
     gf(&c, "    vec2 s2 = vec2(vout[i2 * %u + 0], vout[i2 * %u + 1]);\n", vstride, vstride);
-    gf(&c, "    float z0 = vout[i0 * %u + 2], z1 = vout[i1 * %u + 2], z2 = vout[i2 * %u + 2];\n",
-       vstride, vstride, vstride);
-    /* hoist every interpolated varying's three per-vertex component loads */
-    if (fs) {
-        for (j = 0; j < c.nkin; j++) {
-            if (c.kin[j].is_struct) {
-                int mk;
-                for (mk = 0; mk < c.kin[j].nmembers; mk++) {
-                    if (c.kin[j].mvoff[mk] < 0) continue;
-                    snprintf(tag, sizeof tag, "%d_%d_", j, mk);
-                    emit_vary_loads(&c, vstride, c.kin[j].mvoff[mk], c.kin[j].mcomps[mk], tag);
-                }
-            } else if (voff[j] >= 0) {
-                snprintf(tag, sizeof tag, "%d_", j);
-                emit_vary_loads(&c, vstride, voff[j], c.kin[j].comps, tag);
-            }
-        }
+    if (vary_in_loop) {
+        gf(&c, "    float z0, z1, z2;\n");
     } else {
-        emit_vary_loads(&c, vstride, voff[0], 4, "0_");
+        gf(&c, "    float z0 = vout[i0 * %u + 2], z1 = vout[i1 * %u + 2], z2 = vout[i2 * %u + 2];\n",
+           vstride, vstride, vstride);
+        /* hoist every interpolated varying's three per-vertex component loads */
+        if (fs) {
+            for (j = 0; j < c.nkin; j++) {
+                if (c.kin[j].is_struct) {
+                    int mk;
+                    for (mk = 0; mk < c.kin[j].nmembers; mk++) {
+                        if (c.kin[j].mvoff[mk] < 0) continue;
+                        snprintf(tag, sizeof tag, "%d_%d_", j, mk);
+                        emit_vary_loads(&c, vstride, c.kin[j].mvoff[mk], c.kin[j].mcomps[mk], tag);
+                    }
+                } else if (voff[j] >= 0) {
+                    snprintf(tag, sizeof tag, "%d_", j);
+                    emit_vary_loads(&c, vstride, voff[j], c.kin[j].comps, tag);
+                }
+            }
+        } else {
+            emit_vary_loads(&c, vstride, voff[0], 4, "0_");
+        }
     }
     gf(&c, "    float area = edgef(s0, s1, s2);\n");
     gf(&c, "    if (area == 0.0) return;\n");
@@ -3322,18 +3390,64 @@ static char *gen_raster_kernel(spirv_module *m, const spirv_entry *e,
         gf(&c, "    for (int px = minx; px <= maxx; px++) {\n");
     }
     gf(&c, "        vec2 P = vec2(float(px) + 0.5, float(py) + 0.5);\n");
+    if (vary_in_loop) {
+        gf(&c, "        s0 = vec2(vout[i0 * %u + 0], vout[i0 * %u + 1]);\n", vstride, vstride);
+        gf(&c, "        s1 = vec2(vout[i1 * %u + 0], vout[i1 * %u + 1]);\n", vstride, vstride);
+        gf(&c, "        s2 = vec2(vout[i2 * %u + 0], vout[i2 * %u + 1]);\n", vstride, vstride);
+    }
     gf(&c, "        float w0 = edgef(s1, s2, P);\n");
     gf(&c, "        float w1 = edgef(s2, s0, P);\n");
     gf(&c, "        float w2 = edgef(s0, s1, P);\n");
     gf(&c, "        if (area > 0.0) { if (w0 < 0.0 || w1 < 0.0 || w2 < 0.0) continue; }\n");
     gf(&c, "        else            { if (w0 > 0.0 || w1 > 0.0 || w2 > 0.0) continue; }\n");
+    if (vary_in_loop)
+        gf(&c, "        iw0 = vout[i0 * %u + 3]; iw1 = vout[i1 * %u + 3]; iw2 = vout[i2 * %u + 3];\n",
+           vstride, vstride, vstride);
     gf(&c, "        float b0 = w0 * inv_area, b1 = w1 * inv_area, b2 = w2 * inv_area;\n");
     gf(&c, "        float iw = b0 * iw0 + b1 * iw1 + b2 * iw2;\n");
     gf(&c, "        if (iw <= 0.0) continue;\n");
     gf(&c, "        float rw = 1.0 / iw;\n");
+    if (vary_in_loop)
+        gf(&c, "        z0 = vout[i0 * %u + 2]; z1 = vout[i1 * %u + 2]; z2 = vout[i2 * %u + 2];\n",
+           vstride, vstride, vstride);
     gf(&c, "        float z = b0 * z0 + b1 * z1 + b2 * z2;\n");   /* window-linear, matches cpu */
     gf(&c, "        int idx = py * uFbStride + px;\n");
+    if (ordered) {
+        /* ORDERED_PASS: pass 0 (uPass == 0) is the depth prepass -- it writes
+         * the packed (24-bit depth << 8 | 8-bit triangle tie-break) word with
+         * atomicMin and exits before any shading or colour write.  Pass 1 only
+         * runs fragments whose word equals the stored winner, so each pixel has
+         * exactly one colour writer (and the depth buffer is not touched). */
+        gf(&c, "        if (uPass == 0) {\n");
+        gf(&c, "            if (uDepthFunc > 0) {\n");
+        gf(&c, "                uint d = uint(clamp(z, 0.0, 1.0) * 16777215.0);\n");
+        gf(&c, "                uint key = (d << 8) | uint(tri & 255);\n");
+        gf(&c, "                if (key < depth[idx]) atomicMin(depth[idx], key);\n");
+        gf(&c, "            }\n");
+        gf(&c, "            continue;\n");
+        gf(&c, "        }\n");
+        gf(&c, "        if (uDepthFunc > 0) {\n");
+        gf(&c, "            uint d = uint(clamp(z, 0.0, 1.0) * 16777215.0);\n");
+        gf(&c, "            if (depth[idx] != ((d << 8) | uint(tri & 255))) continue;\n");
+        gf(&c, "        }\n");
+    }
     if (fs) {
+        if (vary_in_loop) {
+            /* per-pixel reloads of the interpolated varyings (see vary_in_loop) */
+            for (j = 0; j < c.nkin; j++) {
+                if (c.kin[j].is_struct) {
+                    int mk;
+                    for (mk = 0; mk < c.kin[j].nmembers; mk++) {
+                        if (c.kin[j].mvoff[mk] < 0) continue;
+                        snprintf(tag, sizeof tag, "%d_%d_", j, mk);
+                        emit_vary_loads(&c, vstride, c.kin[j].mvoff[mk], c.kin[j].mcomps[mk], tag);
+                    }
+                } else if (voff[j] >= 0) {
+                    snprintf(tag, sizeof tag, "%d_", j);
+                    emit_vary_loads(&c, vstride, voff[j], c.kin[j].comps, tag);
+                }
+            }
+        }
         for (j = 0; j < c.nkin; j++) {
             if (c.kin[j].is_struct) {
                 int mk;
@@ -3370,17 +3484,20 @@ static char *gen_raster_kernel(spirv_module *m, const spirv_entry *e,
     } else {
         emit_vary_interp(&c, "vec4", 4, "0_", "vkColor", 2);
     }
-    /* depth test (24-bit unorm, atomicMin => LESS; matches cpu write_fragment) */
-    gf(&c, "        if (uDepthFunc > 0) {\n");
-    gf(&c, "            uint d = uint(clamp(z, 0.0, 1.0) * 16777215.0);\n");
-    gf(&c, "            if (uDepthWrite != 0) {\n");
-    gf(&c, "                if (d >= depth[idx]) continue;\n");
-    gf(&c, "                uint old = atomicMin(depth[idx], d);\n");
-    gf(&c, "                if (d >= old) continue;\n");
-    gf(&c, "            } else {\n");
-    gf(&c, "                if (d >= depth[idx]) continue;\n");
-    gf(&c, "            }\n");
-    gf(&c, "        }\n");
+    /* depth test (24-bit unorm, atomicMin => LESS; matches cpu write_fragment)
+     * -- the ORDERED_PASS kernel already tested/arbitrated depth above */
+    if (!ordered) {
+        gf(&c, "        if (uDepthFunc > 0) {\n");
+        gf(&c, "            uint d = uint(clamp(z, 0.0, 1.0) * 16777215.0);\n");
+        gf(&c, "            if (uDepthWrite != 0) {\n");
+        gf(&c, "                if (d >= depth[idx]) continue;\n");
+        gf(&c, "                uint old = atomicMin(depth[idx], d);\n");
+        gf(&c, "                if (d >= old) continue;\n");
+        gf(&c, "            } else {\n");
+        gf(&c, "                if (d >= depth[idx]) continue;\n");
+        gf(&c, "            }\n");
+        gf(&c, "        }\n");
+    }
     /* pack the colour into the fb word (RGBA8 or BGRA8 memory order).  When
      * uBlendMode != 0, blend against the current fb word first: mode 1 is the
      * canonical SRC_ALPHA/ONE_MINUS_SRC_ALPHA (colour) + ONE/ONE_MINUS_SRC_ALPHA

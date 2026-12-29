@@ -61,6 +61,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <stdarg.h>
 
 /* Per-pipeline GPU state, hung off pipeline->backend_data.  Lazily built on the
  * first dispatch; a declined pipeline keeps cpu_fallback set and the CPU back-end
@@ -82,6 +83,7 @@ typedef struct gpu_pipeline {
      * stream layout and the FS sampler (set,binding) list the draw resolves. */
     int                 gfx;          /* 1: prepared as a graphics pipeline    */
     int                 gfx_tried;    /* 1: gpu_build_geom already ran         */
+    uint32_t            geom_kind;    /* blob geom_kind (6 = Apple9 ordered)    */
     spirv_geom_layout   glayout;
     uint32_t            xf_dwords;    /* xform (cs2) uniform region = split     */
     uint32_t            rs_dwords;    /* raster (cs) uniform region             */
@@ -660,7 +662,7 @@ static void gpu_build_geom(vk_pipeline *p, gpu_pipeline *gp)
     struct pglc_stage *sx, *sr;
     vk_gpu_cache_rec *rec;
     char err[256];
-    uint32_t blobsz, gpu_ver;
+    uint32_t blobsz, gpu_ver, gflags = 0;
     uint64_t key;
     void *blob = NULL;
     int32_t handle;
@@ -701,11 +703,21 @@ static void gpu_build_geom(vk_pipeline *p, gpu_pipeline *gp)
      *    samplers are lowered to software-sampled SSBO reads instead. */
     gpu_ver = vkclient_gpu_version();
     {
-        uint32_t gflags = 0;
         if (gpu_ver == 690u && p->blend_enable)
             gflags |= SPIRV_GEOM_PIXEL_OWNED;
-        if (gpu_ver == 8132u)
+        if (gpu_ver == 8132u) {
+            /* Apple9 has no shared memory/barriers: both default raster shapes
+             * race on frame/render order.  Request the race-free shape for the
+             * pipeline's state: opaque depth-tested draws use the ordered
+             * depth-prepass + colour-pass kernel (kind 6); blended or
+             * depth-disabled draws (ImGui HUD) use the pixel-ordered kernel
+             * (kind 7, one lane per pixel walking triangles in order). */
             gflags |= SPIRV_GEOM_SOFT_TEX;
+            if (p->blend_enable || !p->depth_test_enable)
+                gflags |= SPIRV_GEOM_PIXEL_ORDERED;
+            else
+                gflags |= SPIRV_GEOM_ORDERED_PASS;
+        }
         if (spirv_to_geom_kernels_ex((spirv_module *)vmod, ve, (spirv_module *)fmod, fe,
                                      gflags, &kern, err, sizeof(err)) != 0) {
             fprintf(stderr, "vulkan-gpu: geom kernel generation DECLINED: %.200s\n",
@@ -765,6 +777,8 @@ static void gpu_build_geom(vk_pipeline *p, gpu_pipeline *gp)
         handle = vk_gfx_program_upload(rec->blob, rec->blob_size);
         if (handle >= 0) {
             gp->glayout      = rec->glayout;
+            gp->geom_kind    = (gpu_ver == 8132u)
+                ? ((gflags & SPIRV_GEOM_PIXEL_ORDERED) ? 7u : 6u) : 5u;
             gp->xf_dwords    = rec->a_dwords;
             gp->rs_dwords    = rec->b_dwords;
             gp->xf_bindings  = rec->a_bindings;   /* stolen from the record */
@@ -843,6 +857,14 @@ static void gpu_build_geom(vk_pipeline *p, gpu_pipeline *gp)
         opts.geom_tpw    = 32;
         opts.vout_stride = 12;
         opts.attr_stride = 10;
+    } else if (gpu_ver == 8132u) {
+        /* Apple9 ordered shapes (see spirv_to_glsl.h): kind 6 draws the
+         * depth prepass + colour pass from one kernel; kind 7 launches the
+         * pixel grid (geom_tpw 0). */
+        opts.geom_kind   = (gflags & SPIRV_GEOM_PIXEL_ORDERED) ? 7u : 6u;
+        opts.geom_tpw    = kern.layout.geom_tpw;
+        opts.vout_stride = kern.layout.vout_stride;
+        opts.attr_stride = kern.layout.attr_stride ? kern.layout.attr_stride : 1u;
     } else {
         opts.geom_kind   = 5;
         opts.geom_tpw    = kern.layout.geom_tpw;
@@ -877,6 +899,7 @@ static void gpu_build_geom(vk_pipeline *p, gpu_pipeline *gp)
         GFX_DECLINE();
 
     gp->gfx    = 1;
+    gp->geom_kind = opts.geom_kind;
     gp->handle = handle;
     return;
 
@@ -1772,6 +1795,12 @@ static VkResult gpu_draw(vk_command_buffer *cb, vk_draw_ctx *dc,
     gpu_build_geom(p, gp);
     if (!gp->gfx || gp->handle < 0)
         GFX_CPU();
+    /* Apple9 ordered depth/colour kernel (kind 6): the depth prepass arbitrates
+     * depth and the colour pass filters by it, so a draw without a depth
+     * attachment (depth mapped to off) would let overlapping triangles race on
+     * the framebuffer -> stay on the CPU. */
+    if (gp->geom_kind == 6u && !depth_on)
+        GFX_CPU();
 
     fast_color = gfx_fast_color_layout(&gp->glayout);
     fast_imgui = gfx_fast_imgui_layout(&gp->glayout);
@@ -2068,6 +2097,10 @@ static VkResult gpu_draw(vk_command_buffer *cb, vk_draw_ctx *dc,
         gfx_pack(gp->rs_bindings, gp->nrs_bindings, rb, unif, "uCullSign", v4, 1);
         v4[0] = fbswz;
         gfx_pack(gp->rs_bindings, gp->nrs_bindings, rb, unif, "uFbSwizzle", v4, 1);
+        /* ordered depth/colour raster: pass selector, 0 = depth prepass (the
+         * daemon patches the colour pass copy to 1); absent elsewhere */
+        v4[0] = 0u;
+        gfx_pack(gp->rs_bindings, gp->nrs_bindings, rb, unif, "uPass", v4, 1);
         if (fast_imgui && ntex > 0u) {
             v4[0] = tex[0].w;
             gfx_pack(gp->rs_bindings, gp->nrs_bindings, rb, unif, "uTexW", v4, 1);
