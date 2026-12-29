@@ -544,7 +544,6 @@ int main(int argc, char** argv) {
   std::string prompt;
   std::string cubin_path = "/models/kllm_ops.cubin";
 #if defined(KLLM_RASPI5)
-  size_t stdin_bytes = 0;
   std::string backend_name = "cpu";
 #else
   std::string backend_name = "kuda";
@@ -641,27 +640,6 @@ int main(int argc, char** argv) {
     auto next = [&]() -> const char* { return i + 1 < argc ? argv[++i] : ""; };
     if (a == "--model") model_path = next();
     else if (a == "--fetch") fetch_addr = next();
-#if defined(KLLM_RASPI5)
-    else if (a == "--stdin-gguf") {
-      const char* s = next();
-      if (!*s || stdin_bytes) {
-        std::fprintf(stderr, "kllm: expected one --stdin-gguf BYTES\n");
-        return 2;
-      }
-      for (; *s; ++s) {
-        if (*s < '0' || *s > '9' ||
-            stdin_bytes > (static_cast<size_t>(PTRDIFF_MAX) - (*s - '0')) / 10) {
-          std::fprintf(stderr, "kllm: invalid GGUF size\n");
-          return 2;
-        }
-        stdin_bytes = stdin_bytes * 10 + (*s - '0');
-      }
-      if (stdin_bytes < 24) {
-        std::fprintf(stderr, "kllm: too small for a GGUF header\n");
-        return 2;
-      }
-    }
-#endif
     else if (a == "--prompt" || a == "-p") prompt = next();
     else if (a == "--tokens" || a == "-n") max_tokens = std::atoi(next());
     else if (a == "--ctx") {
@@ -701,9 +679,6 @@ int main(int argc, char** argv) {
                   "[--ignore-eos] [--cubin PATH] [--backend kuda|cpu] [--fetch HOST:PORT]\n"
                   "       qwen4exp: [--shard PATH] [--pool-config PATH] [--cache-mb N] "
                   "[--kv-pool-blocks N] [--pack PATH] [--preload] [--prefetch N]\n");
-#if defined(KLLM_RASPI5)
-      std::printf("       kllm --stdin-gguf BYTES --prompt TEXT [options]\n");
-#endif
       return 0;
     } else if (!a.empty() && a[0] != '-') {
       if (model_path.empty()) model_path = a;
@@ -738,36 +713,6 @@ int main(int argc, char** argv) {
   }
 #endif
 
-#if defined(KLLM_RASPI5)
-  // /tmp is RAM-backed on the Pi. Keep the single copy alive for the
-  // tokenizer and the CPU weight store until the engine has been destroyed.
-  std::unique_ptr<uint8_t, void (*)(void*)> stdin_model(static_cast<uint8_t*>(nullptr), &std::free);
-  if (stdin_bytes) {
-    if (!model_path.empty() || !fetch_addr.empty() || !extra_shards.empty() || prompt.empty()) {
-      std::fprintf(stderr, "kllm: --stdin-gguf needs --prompt and a single model on stdin\n");
-      return 2;
-    }
-    stdin_model.reset(static_cast<uint8_t*>(std::malloc(stdin_bytes)));
-    if (!stdin_model) {
-      std::fprintf(stderr, "kllm: cannot allocate %zu bytes for GGUF\n", stdin_bytes);
-      return 1;
-    }
-    size_t off = 0;
-    while (off < stdin_bytes) {
-      const size_t chunk = std::min<size_t>(stdin_bytes - off, 65536);
-      const ssize_t n = ::read(0, stdin_model.get() + off, chunk);
-      if (n < 0 && errno == EINTR) continue;
-      if (n <= 0) break;
-      off += static_cast<size_t>(n);
-    }
-    if (off != stdin_bytes || std::memcmp(stdin_model.get(), "GGUF", 4)) {
-      std::fprintf(stderr, "kllm: expected %zu bytes of GGUF data on stdin\n", stdin_bytes);
-      return 1;
-    }
-    model_path = "mem://model.gguf";
-    register_memory_file(model_path, stdin_model.get(), stdin_bytes);
-  }
-#endif
   if (model_path.empty()) {
     std::fprintf(stderr, "kllm: model path required (pass it as the first argument or --model)\n");
     return 2;
