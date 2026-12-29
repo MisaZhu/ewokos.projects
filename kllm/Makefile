@@ -74,7 +74,8 @@ ifeq ($(HW),raspi5)
 # Cortex-A76 supports SDOT. Only stage the CPU backend on this target.
 ifeq ($(KLLM_CPU_ONLY),1)
 SUPPORTED_HW += raspi5
-CXXFLAGS += -march=armv8.2-a+dotprod -DKLLM_DEFAULT_CPU=1
+CXXFLAGS += -march=armv8.2-a+dotprod
+$(TASK_OBJ): CXXFLAGS += -DKLLM_RASPI5=1
 endif
 endif
 ifeq ($(HW),dgx.spark)

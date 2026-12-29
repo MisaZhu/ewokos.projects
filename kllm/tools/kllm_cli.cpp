@@ -3,7 +3,6 @@
 //   kllm <model.gguf> --prompt "..." [--tokens N] [--ctx N] [--temp F]
 //        [--top-k N] [--top-p F] [--seed N] [--raw] [--ignore-eos]
 //        [--cubin PATH] [--backend kuda|cpu] [--show-tokens]
-//   kllm --stdin-gguf BYTES --prompt "..." < model.gguf
 //
 // Dense llama/qwen/gemma checkpoints take the DenseEngine path; the qwen4exp
 // hybrid (MoE + DeltaNet + QSA + hyper-connections + PLE) takes the legacy
@@ -37,7 +36,6 @@ extern "C" {
 #include "kllm/backend.hpp"
 #include "kllm/dense.hpp"
 #include "kllm/engine.hpp"
-#include "kllm/gguf.hpp"
 #include "kllm/sampler.hpp"
 #include "kllm/tokenizer.hpp"
 #include "kllm/quant.hpp"
@@ -108,10 +106,11 @@ uint32_t argmax_host(const float* v, uint32_t n) {
   return best;
 }
 
-static bool read_exact(int fd, void* dst, size_t n) {
+#if !defined(__ewokos__)
+static bool recv_exact(int fd, void* dst, size_t n) {
   uint8_t* p = static_cast<uint8_t*>(dst);
   while (n > 0) {
-    ssize_t r = ::read(fd, p, std::min<size_t>(n, 65536));
+    ssize_t r = ::recv(fd, p, n, 0);
     if (r < 0) {
       if (errno == EINTR) continue;
       return false;
@@ -123,7 +122,6 @@ static bool read_exact(int fd, void* dst, size_t n) {
   return true;
 }
 
-#if !defined(__ewokos__)
 static int connect_tcp(const std::string& host, int port) {
   int fd = ::socket(AF_INET, SOCK_STREAM, 0);
   if (fd < 0) {
@@ -543,10 +541,10 @@ int run_qwen4(const std::vector<std::string>& shards, const Tokenizer& tk,
 int main(int argc, char** argv) {
   std::string model_path;
   std::string fetch_addr;
-  size_t stdin_bytes = 0;
   std::string prompt;
   std::string cubin_path = "/models/kllm_ops.cubin";
-#if defined(KLLM_DEFAULT_CPU) && KLLM_DEFAULT_CPU
+#if defined(KLLM_RASPI5)
+  size_t stdin_bytes = 0;
   std::string backend_name = "cpu";
 #else
   std::string backend_name = "kuda";
@@ -643,6 +641,7 @@ int main(int argc, char** argv) {
     auto next = [&]() -> const char* { return i + 1 < argc ? argv[++i] : ""; };
     if (a == "--model") model_path = next();
     else if (a == "--fetch") fetch_addr = next();
+#if defined(KLLM_RASPI5)
     else if (a == "--stdin-gguf") {
       const char* s = next();
       if (!*s || stdin_bytes) {
@@ -662,6 +661,7 @@ int main(int argc, char** argv) {
         return 2;
       }
     }
+#endif
     else if (a == "--prompt" || a == "-p") prompt = next();
     else if (a == "--tokens" || a == "-n") max_tokens = std::atoi(next());
     else if (a == "--ctx") {
@@ -696,13 +696,14 @@ int main(int argc, char** argv) {
     else if (a == "--show-tokens") show_tokens = true;
     else if (a == "--quiet") quiet = true;
     else if (a == "-h" || a == "--help") {
-      std::printf("usage: kllm <model.gguf> [--prompt TEXT] [options]\n"
-                  "       kllm --stdin-gguf BYTES --prompt TEXT [options]\n"
-                  "options: [--tokens N] [--ctx N] [--temp F] [--top-p F] [--top-k N] "
-                  "[--seed N] [--raw] [--ignore-eos] [--quiet] [--threads N] "
-                  "[--cubin PATH] [--backend kuda|cpu] [--fetch HOST:PORT]\n"
+      std::printf("usage: kllm <model.gguf> [--prompt TEXT] [--tokens N] [--ctx N] "
+                  "[--temp F] [--top-p F] [--top-k N] [--seed N] [--raw] "
+                  "[--ignore-eos] [--cubin PATH] [--backend kuda|cpu] [--fetch HOST:PORT]\n"
                   "       qwen4exp: [--shard PATH] [--pool-config PATH] [--cache-mb N] "
                   "[--kv-pool-blocks N] [--pack PATH] [--preload] [--prefetch N]\n");
+#if defined(KLLM_RASPI5)
+      std::printf("       kllm --stdin-gguf BYTES --prompt TEXT [options]\n");
+#endif
       return 0;
     } else if (!a.empty() && a[0] != '-') {
       if (model_path.empty()) model_path = a;
@@ -715,27 +716,8 @@ int main(int argc, char** argv) {
       return 2;
     }
   }
-  std::unique_ptr<uint8_t, void (*)(void*)> fetched(static_cast<uint8_t*>(nullptr), &std::free);
-  if (stdin_bytes) {
-    if (!model_path.empty() || !fetch_addr.empty() || !extra_shards.empty() || prompt.empty()) {
-      std::fprintf(stderr, "kllm: --stdin-gguf needs --prompt and a single model on stdin\n");
-      return 2;
-    }
-    // /tmp is a RAM disk on EwokOS. Let the tokenizer and CPU backend share
-    // one allocation instead of staging the GGUF and then copying its weights.
-    fetched.reset(static_cast<uint8_t*>(std::malloc(stdin_bytes)));
-    if (!fetched) {
-      std::fprintf(stderr, "kllm: cannot allocate %zu bytes for GGUF\n", stdin_bytes);
-      return 1;
-    }
-    if (!read_exact(0, fetched.get(), stdin_bytes) || std::memcmp(fetched.get(), "GGUF", 4)) {
-      std::fprintf(stderr, "kllm: expected %zu bytes of GGUF data on stdin\n", stdin_bytes);
-      return 1;
-    }
-    model_path = "mem://model.gguf";
-    register_memory_file(model_path, fetched.get(), stdin_bytes);
-  }
 #if !defined(__ewokos__)
+  std::unique_ptr<uint8_t, void (*)(void*)> fetched(static_cast<uint8_t*>(nullptr), &std::free);
   if (!fetch_addr.empty()) {
     if (!model_path.empty()) {
       std::fprintf(stderr, "kllm: use either a model path or --fetch\n");
@@ -756,6 +738,36 @@ int main(int argc, char** argv) {
   }
 #endif
 
+#if defined(KLLM_RASPI5)
+  // /tmp is RAM-backed on the Pi. Keep the single copy alive for the
+  // tokenizer and the CPU weight store until the engine has been destroyed.
+  std::unique_ptr<uint8_t, void (*)(void*)> stdin_model(static_cast<uint8_t*>(nullptr), &std::free);
+  if (stdin_bytes) {
+    if (!model_path.empty() || !fetch_addr.empty() || !extra_shards.empty() || prompt.empty()) {
+      std::fprintf(stderr, "kllm: --stdin-gguf needs --prompt and a single model on stdin\n");
+      return 2;
+    }
+    stdin_model.reset(static_cast<uint8_t*>(std::malloc(stdin_bytes)));
+    if (!stdin_model) {
+      std::fprintf(stderr, "kllm: cannot allocate %zu bytes for GGUF\n", stdin_bytes);
+      return 1;
+    }
+    size_t off = 0;
+    while (off < stdin_bytes) {
+      const size_t chunk = std::min<size_t>(stdin_bytes - off, 65536);
+      const ssize_t n = ::read(0, stdin_model.get() + off, chunk);
+      if (n < 0 && errno == EINTR) continue;
+      if (n <= 0) break;
+      off += static_cast<size_t>(n);
+    }
+    if (off != stdin_bytes || std::memcmp(stdin_model.get(), "GGUF", 4)) {
+      std::fprintf(stderr, "kllm: expected %zu bytes of GGUF data on stdin\n", stdin_bytes);
+      return 1;
+    }
+    model_path = "mem://model.gguf";
+    register_memory_file(model_path, stdin_model.get(), stdin_bytes);
+  }
+#endif
   if (model_path.empty()) {
     std::fprintf(stderr, "kllm: model path required (pass it as the first argument or --model)\n");
     return 2;
@@ -986,9 +998,6 @@ int main(int argc, char** argv) {
   const double prefill_ms = now_ms() - t_pre0;
 
   std::vector<uint32_t> out_ids;
-  // Prefill already predicted the first token. Count only positions run
-  // inside the decode timer, including a step that predicts a stop token.
-  const uint32_t decode_start = engine.pos();
   const double t_dec0 = now_ms();
   double decode_ms = 0.0;
   bool batched = false;
@@ -1037,7 +1046,6 @@ int main(int argc, char** argv) {
     }
   }
   decode_ms = now_ms() - t_dec0;
-  const size_t dec_tokens = engine.pos() - decode_start;
   if (!quiet) std::printf("\n");
   if (quiet) {
     const std::string reply = tk.decode(out_ids);
@@ -1047,11 +1055,11 @@ int main(int argc, char** argv) {
                              ? static_cast<double>(ids.size()) * 1000.0 / prefill_ms
                              : 0.0;
   const double dec_tps = decode_ms > 0.0
-                             ? static_cast<double>(dec_tokens) * 1000.0 / decode_ms
+                             ? static_cast<double>(out_ids.size()) * 1000.0 / decode_ms
                              : 0.0;
   std::printf("prefill: %zu tokens in %.1f ms (%.2f tok/s)\n", ids.size(), prefill_ms, pre_tps);
-  std::printf("decode: %zu tokens in %.1f ms (%.2f tok/s, %.2f ms/token)\n", dec_tokens,
-              decode_ms, dec_tps, dec_tokens == 0 ? 0.0 : decode_ms / dec_tokens);
+  std::printf("decode: %zu tokens in %.1f ms (%.2f tok/s, %.2f ms/token)\n", out_ids.size(),
+              decode_ms, dec_tps, out_ids.empty() ? 0.0 : decode_ms / out_ids.size());
   cpu_matvec_print_profile();
   return 0;
 }

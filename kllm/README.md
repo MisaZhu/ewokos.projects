@@ -154,16 +154,16 @@ bytes=$(wc -c < "$model" | tr -d ' ')
 ssh -T "$PI" "/bin/kllm --stdin-gguf $bytes --raw -p Count --threads 2 --ctx 512 --temp 0 -n 65 --ignore-eos --quiet" < "$model"
 ```
 
-`--stdin-gguf` needs an explicit prompt and the exact byte count. The CPU
-backend reads weights from the input buffer, which must fit in memory along
-with the tokenizer, KV cache and working space. Transfer and loading are
-outside the prefill and decode timers.
+Only the Pi 5 build accepts `--stdin-gguf`. Supply an explicit prompt and
+the exact byte count of a single GGUF. The CPU backend reads weights from
+the input buffer, which must fit in memory along with the tokenizer,
+KV cache and working space. Transfer and loading are outside the timers.
 
-Expect `device: cpu reference` and `decode: 64 tokens`. Prefill predicts the
-first of 65 outputs. Dense decode throughput counts the remaining 64 model
-steps divided by decode time. In normal generation a step that predicts EOS
-also counts. Earlier dense CLI builds used the number of emitted tokens, so
-historical fixed-length rates below use a different numerator.
+Expect `device: cpu reference`. For this fixed-length run, the shared CLI
+reports all 65 outputs on its `decode:` line. Prefill produced the first
+one, so the decode timer covers 64 steps. To measure those steps, divide
+64,000 by the elapsed milliseconds on that line. This calculation assumes
+the exact `-n 65 --ignore-eos` options above.
 
 ## Running on Orin Nano
 
