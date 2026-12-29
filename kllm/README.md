@@ -127,6 +127,44 @@ matrices are repacked+uploaded in 4096-row tiles, so the host staging
 footprint stays small (Gemma4's 1.8 GiB PLE table is read one 7392-byte row per
 token directly from the file).
 
+## Raspberry Pi 5 CPU baseline
+
+With the EwokOS AArch64 SDK built for the Pi, run this from the EwokOS root.
+
+```sh
+make -C projects/kllm ARCH=aarch64 HW=raspi5
+file system/build_aarch64/raspi5/rootfs/bin/kllm
+```
+
+The Pi build defaults to the CPU backend and enables Cortex-A76 integer dot
+products. It needs no GPU image. For a quick check on the board, run
+`/bin/kllm matvec q4 4096 2048 3 2`. For a fixed-length dense benchmark,
+use a local GGUF and pin the thread count.
+
+```sh
+/bin/kllm /models/llama.gguf --raw -p Count --threads 2 --ctx 512 --temp 0 -n 65 --ignore-eos --quiet
+```
+
+On a 2 GB Pi, staging a large GGUF in the RAM-backed `/tmp` can leave too
+little memory for inference. Instead, send one unmodified GGUF from the
+host. Set `PI` to your SSH destination and `model` to the local file path.
+
+```sh
+bytes=$(wc -c < "$model" | tr -d ' ')
+ssh -T "$PI" "/bin/kllm --stdin-gguf $bytes --raw -p Count --threads 2 --ctx 512 --temp 0 -n 65 --ignore-eos --quiet" < "$model"
+```
+
+`--stdin-gguf` needs an explicit prompt and the exact byte count. The CPU
+backend reads weights from the input buffer, which must fit in memory along
+with the tokenizer, KV cache and working space. Transfer and loading are
+outside the prefill and decode timers.
+
+Expect `device: cpu reference` and `decode: 64 tokens`. Prefill predicts the
+first of 65 outputs. Dense decode throughput counts the remaining 64 model
+steps divided by decode time. In normal generation a step that predicts EOS
+also counts. Earlier dense CLI builds used the number of emitted tokens, so
+historical fixed-length rates below use a different numerator.
+
 ## Running on Orin Nano
 
 Models on the board: Llama-3.2-1B-Instruct Q4_K_M (`/nvme/models/llama.gguf`),

@@ -696,9 +696,11 @@ int main(int argc, char** argv) {
     else if (a == "--show-tokens") show_tokens = true;
     else if (a == "--quiet") quiet = true;
     else if (a == "-h" || a == "--help") {
-      std::printf("usage: kllm (<model.gguf> | --stdin-gguf BYTES) [--prompt TEXT] [--tokens N] [--ctx N] "
-                  "[--temp F] [--top-p F] [--top-k N] [--seed N] [--raw] "
-                  "[--ignore-eos] [--cubin PATH] [--backend kuda|cpu] [--fetch HOST:PORT]\n"
+      std::printf("usage: kllm <model.gguf> [--prompt TEXT] [options]\n"
+                  "       kllm --stdin-gguf BYTES --prompt TEXT [options]\n"
+                  "options: [--tokens N] [--ctx N] [--temp F] [--top-p F] [--top-k N] "
+                  "[--seed N] [--raw] [--ignore-eos] [--quiet] [--threads N] "
+                  "[--cubin PATH] [--backend kuda|cpu] [--fetch HOST:PORT]\n"
                   "       qwen4exp: [--shard PATH] [--pool-config PATH] [--cache-mb N] "
                   "[--kv-pool-blocks N] [--pack PATH] [--preload] [--prefetch N]\n");
       return 0;
@@ -984,6 +986,9 @@ int main(int argc, char** argv) {
   const double prefill_ms = now_ms() - t_pre0;
 
   std::vector<uint32_t> out_ids;
+  // Prefill already predicted the first token. Count only positions run
+  // inside the decode timer, including a step that predicts a stop token.
+  const uint32_t decode_start = engine.pos();
   const double t_dec0 = now_ms();
   double decode_ms = 0.0;
   bool batched = false;
@@ -1032,6 +1037,7 @@ int main(int argc, char** argv) {
     }
   }
   decode_ms = now_ms() - t_dec0;
+  const size_t dec_tokens = engine.pos() - decode_start;
   if (!quiet) std::printf("\n");
   if (quiet) {
     const std::string reply = tk.decode(out_ids);
@@ -1041,11 +1047,11 @@ int main(int argc, char** argv) {
                              ? static_cast<double>(ids.size()) * 1000.0 / prefill_ms
                              : 0.0;
   const double dec_tps = decode_ms > 0.0
-                             ? static_cast<double>(out_ids.size()) * 1000.0 / decode_ms
+                             ? static_cast<double>(dec_tokens) * 1000.0 / decode_ms
                              : 0.0;
   std::printf("prefill: %zu tokens in %.1f ms (%.2f tok/s)\n", ids.size(), prefill_ms, pre_tps);
-  std::printf("decode: %zu tokens in %.1f ms (%.2f tok/s, %.2f ms/token)\n", out_ids.size(),
-              decode_ms, dec_tps, out_ids.empty() ? 0.0 : decode_ms / out_ids.size());
+  std::printf("decode: %zu tokens in %.1f ms (%.2f tok/s, %.2f ms/token)\n", dec_tokens,
+              decode_ms, dec_tps, dec_tokens == 0 ? 0.0 : decode_ms / dec_tokens);
   cpu_matvec_print_profile();
   return 0;
 }
