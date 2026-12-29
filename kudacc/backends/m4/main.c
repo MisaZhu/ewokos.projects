@@ -170,7 +170,7 @@ int main(int argc, char **argv)
         struct m4_pglc_shader sh;
         char log[4096];
         log[0] = 0;
-        if (!m4_pglc_compile_compute(src, 320, true, &sh, log, sizeof log)) {
+        if (!m4_pglc_compile_compute(src, 320, true, false, &sh, log, sizeof log)) {
             /* private-array derefs / barriers / subgroup ops reach the engine
              * and are rejected with a static reason: omit, never miscompile */
             char det[512];

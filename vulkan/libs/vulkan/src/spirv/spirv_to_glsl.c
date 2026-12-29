@@ -2641,7 +2641,20 @@ static char *gen_xform_kernel(spirv_module *m, const spirv_entry *e,
 
     /* main(): one invocation per vertex */
     gf(&c, "void main() {\n");
+    /* TEMP-DIAG: only invocation 0 writes, so vout[0..9] is one invocation's
+       exact view of the params UBO (no last-writer race). */
     gf(&c, "    int vkVid = int(gl_WorkGroupID.x) * 64 + int(gl_LocalInvocationID.y) * 8 + int(gl_LocalInvocationID.x);\n");
+    gf(&c, "    if (vkVid == 0) {\n");
+    gf(&c, "    vout[0] = 777.0; vout[1] = float(uVertCount);\n");
+    gf(&c, "    vout[2] = uVpOffsetScale.z; vout[3] = uVpOffsetScale.x;\n");
+    gf(&c, "    vout[8] = uVpDepth.y; vout[9] = vattr[0];\n");
+    for (j = 0; j < c.nflat; j++)
+        if (c.flat[j].comps == 16u) {
+            gf(&c, "    vout[4] = %s[0][0]; vout[5] = %s[0][1]; vout[6] = %s[1][0]; vout[7] = %s[3][3];\n",
+               c.flat[j].name, c.flat[j].name, c.flat[j].name, c.flat[j].name);
+            break;
+        }
+    gf(&c, "    }\n");
     gf(&c, "    if (vkVid >= uVertCount) return;\n");
     if (L->attr_stride) gf(&c, "    int abase = vkVid * %u;\n", L->attr_stride);
     {
