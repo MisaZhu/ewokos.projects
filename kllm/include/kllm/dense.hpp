@@ -150,6 +150,7 @@ class DenseEngine {
 
   void prepare(Backend& be);
   void prepare_persist(Backend& be);
+  bool ensure_prefill_buffers(Backend& be, uint32_t T);
   bool prefill_run(Backend& be, const uint32_t* tokens, uint32_t n_tokens);
   void forward_token(Backend& be, uint32_t token, const int* dev_row = nullptr,
                      bool emb_ready = false);
@@ -186,6 +187,10 @@ class DenseEngine {
   uint64_t extra_bytes_ = 0;
   uint64_t extra_count_ = 0;
   DeviceState dev_;
+  Backend* pf_be_ = nullptr;
+  uint32_t pf_cap_t_ = 0;
+  std::unique_ptr<Buffer> pf_xb_, pf_normb_, pf_projb_, pf_qb_, pf_attnb_;
+  std::unique_ptr<Buffer> pf_ktb_, pf_vtb_, pf_gateb_, pf_upb_, pf_hb_, pf_tokb_;
   std::vector<float> emb_host_;
   std::vector<float> ple_host_;
   std::vector<uint8_t> ple_row_buf_;

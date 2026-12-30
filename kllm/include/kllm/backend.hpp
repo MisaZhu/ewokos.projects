@@ -204,6 +204,13 @@ class Backend {
   }
   // Batched dense prefill path (device-resident activations).
   virtual bool has_prefill_batch() const { return false; }
+  // Optional precomputation for prefill weights (e.g. layout repacking).
+  virtual bool prefill_prepare_weight(GGMLType /*type*/, const void* /*w*/,
+                                      uint64_t /*rows*/, uint64_t /*cols*/) {
+    return false;
+  }
+  virtual void prefill_reserve_scratch(size_t /*wh_bytes*/, size_t /*split_bytes*/) {}
+  virtual bool prefill_gate_up_pair(GGMLType /*type*/, const void* /*wg*/, const void* /*wu*/, const void* /*x*/, void* /*yg*/, void* /*yu*/, uint64_t /*rows*/, uint64_t /*cols*/, uint32_t /*n_tokens*/) { return false; }
   virtual bool prefill_packed_weights() const { return false; }
   virtual bool prefill_gemm(GGMLType type, const void* w, const void* x, void* y,
                             uint64_t rows, uint64_t cols, uint32_t n_tokens) {
