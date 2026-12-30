@@ -2,6 +2,8 @@
 
 #include <cstdint>
 #include <memory>
+#include <atomic>
+#include <thread>
 #include <vector>
 
 #include "kllm/backend.hpp"
@@ -84,6 +86,13 @@ class PleLayer {
   // Uploads the n-gram table to device memory when the backend and free memory
   // allow it, so the per-token row gather runs on the device.
   bool prepare_table_device(Backend& be) const;
+  // Preloads the n-gram table into host RAM on a background thread so decode
+  // row gathers do not hit NVMe, and waits for that preload to finish.
+  void start_table_cache();
+  void wait_table_cache();
+  // Queues the n-gram table row reads without waiting so they overlap earlier
+  // layers; fetch_embedding() waits for them before dequantizing.
+  void prefetch_rows(Prefetcher& pre, const uint32_t* rows) const;
   bool forward_batch_device(Backend& be, TensorCache& cache, Prefetcher& pre,
                             const uint32_t* rows, float* hidden, uint32_t n_tokens,
                             PleState& st) const;
@@ -106,6 +115,8 @@ class PleLayer {
     std::unique_ptr<Buffer> gated;
     std::unique_ptr<Buffer> normalized;
     std::unique_ptr<Buffer> conv_weights;
+    std::vector<float> h_value, h_kn, h_qn, h_gated, h_normed;
+    std::vector<float> prod_buf;
   };
 
   Scratch& scratch(Backend& be) const;
@@ -115,6 +126,12 @@ class PleLayer {
   void fetch_embedding(Prefetcher& pre, const uint32_t* rows, float* emb) const;
   void forward_projected(Backend& be, TensorCache& cache, const float* key,
                          const float* value, float* hidden, PleState& st) const;
+
+  std::vector<uint8_t*> table_cache_chunks_;
+  uint64_t table_cache_total_rows_ = 0;
+  uint64_t table_cache_chunk_rows_ = 0;
+  std::atomic<int> table_cache_state_{0};
+  std::thread table_cache_thread_;
 
   mutable std::vector<std::unique_ptr<Buffer>> table_dev_;
   mutable const Backend* table_be_ = nullptr;
@@ -138,6 +155,7 @@ class PleLayer {
 
   mutable Scratch scratch_;
   mutable uint8_t* rowbuf_ = nullptr;
+  mutable bool rows_prefetched_ = false;
 };
 
 }  // namespace kllm

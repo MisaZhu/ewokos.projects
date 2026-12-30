@@ -204,6 +204,13 @@ class Backend {
   }
   // Batched dense prefill path (device-resident activations).
   virtual bool has_prefill_batch() const { return false; }
+  // Optional precomputation for prefill weights (e.g. layout repacking).
+  virtual bool prefill_prepare_weight(GGMLType /*type*/, const void* /*w*/,
+                                      uint64_t /*rows*/, uint64_t /*cols*/) {
+    return false;
+  }
+  virtual void prefill_reserve_scratch(size_t /*wh_bytes*/, size_t /*split_bytes*/) {}
+  virtual bool prefill_gate_up_pair(GGMLType /*type*/, const void* /*wg*/, const void* /*wu*/, const void* /*x*/, void* /*yg*/, void* /*yu*/, uint64_t /*rows*/, uint64_t /*cols*/, uint32_t /*n_tokens*/) { return false; }
   virtual bool prefill_packed_weights() const { return false; }
   virtual bool prefill_gemm(GGMLType type, const void* w, const void* x, void* y,
                             uint64_t rows, uint64_t cols, uint32_t n_tokens) {
@@ -329,6 +336,171 @@ class Backend {
                                 const void* w2, void* y2, uint64_t n2,
                                 const void* x, uint64_t cols) {
     return matvec_fused3(type, w0, y0, n0, w1, y1, n1, w2, y2, n2, x, cols);
+  }
+  // Asynchronous variants: queue a matvec (or two-matrix fused matvec) and
+  // wait for it later, so the host can overlap independent CPU work with the
+  // device. y is only valid after wait_async(token) succeeds and the output
+  // cache range is invalidated. Return false when the backend cannot queue it.
+  virtual bool matvec_async(GGMLType type, const void* w, const void* x, void* y,
+                            uint64_t rows, uint64_t cols, uint32_t* token) {
+    (void)type; (void)w; (void)x; (void)y; (void)rows; (void)cols; (void)token;
+    return false;
+  }
+  virtual bool matvec_fused2_async(GGMLType type,
+                                   const void* w0, void* y0, uint64_t n0,
+                                   const void* w1, void* y1, uint64_t n1,
+                                   const void* x, uint64_t cols, uint32_t* token) {
+    (void)type; (void)w0; (void)y0; (void)n0; (void)w1; (void)y1; (void)n1;
+    (void)x; (void)cols; (void)token;
+    return false;
+  }
+  // Fused auxiliary shared-expert chain on the device: gate/up (packed Q8),
+  // SiLU, activation quantization and down (packed Q8) in one queued launch.
+  virtual bool shared_expert_async(const void* wg, const void* wu, const void* wd,
+                                   const float* x, void* mid, void* out, void* bar,
+                                   uint32_t epoch, uint32_t cols, uint32_t mid_rows,
+                                   uint32_t out_rows, uint32_t* token) {
+    (void)wg; (void)wu; (void)wd; (void)x; (void)mid; (void)out; (void)bar;
+    (void)epoch; (void)cols; (void)mid_rows; (void)out_rows; (void)token;
+    return false;
+  }
+  virtual bool supports_routed_q4_gateup() const { return false; }
+  // Number of experts in a packed-Q4 group to run on the GPU (the rest run on
+  // the CPU row-pool in parallel); defaults to all of them.
+  virtual uint32_t packed_q4_gpu_experts(uint32_t total) const { return total; }
+  // Force a group matvec onto the CPU row-pool, bypassing the device path.
+  virtual bool matvec_group_cpu(GGMLType type, const void* w, const uint32_t* w_off,
+                                const void* x, const uint32_t* x_off, uint32_t count,
+                                void* y, uint64_t rows, uint64_t cols) {
+    (void)type; (void)w; (void)w_off; (void)x; (void)x_off; (void)count;
+    (void)y; (void)rows; (void)cols;
+    return false;
+  }
+  virtual bool routed_q4_gateup_async(const void* const* slots, uint32_t n,
+                                      const float* x, void* out, uint64_t rows,
+                                      uint64_t cols, uint32_t* token) {
+    (void)slots; (void)n; (void)x; (void)out; (void)rows; (void)cols; (void)token;
+    return false;
+  }
+  virtual bool supports_routed_q5_gateup() const { return false; }
+  virtual bool routed_q5_gateup_packed(const void* const* slots, uint32_t n,
+                                       const float* x, void* out, uint64_t rows,
+                                       uint64_t cols) {
+    (void)slots; (void)n; (void)x; (void)out; (void)rows; (void)cols;
+    return false;
+  }
+  virtual bool routed_q5_gateup_async(const void* const* slots, uint32_t n,
+                                      const float* x, void* out, uint64_t rows,
+                                      uint64_t cols, uint32_t* token) {
+    (void)slots; (void)n; (void)x; (void)out; (void)rows; (void)cols; (void)token;
+    return false;
+  }
+  virtual bool routed_q5_down_packed(const void* const* down_slots, uint32_t n,
+                                     const float* h, void* out, uint64_t rows,
+                                     uint64_t cols) {
+    (void)down_slots; (void)n; (void)h; (void)out; (void)rows; (void)cols;
+    return false;
+  }
+  virtual bool routed_q4_first_half_ready(uint32_t blocks) const {
+    (void)blocks;
+    return false;
+  }
+  virtual bool routed_q4_wait_first_half(uint32_t blocks, uint64_t max_spins) const {
+    (void)blocks; (void)max_spins;
+    return false;
+  }
+  virtual bool wait_async(uint32_t token) { (void)token; return false; }
+  virtual void invalidate_host_range(const void* p, size_t bytes) {
+    (void)p; (void)bytes;
+  }
+  // Optional hook for small auxiliary weights (shared expert): let the backend
+  // repack an allocated buffer in place when it can address it on the device.
+  virtual bool pack_aux_weight(void* data, GGMLType type, uint64_t rows, uint64_t cols,
+                               size_t bytes) {
+    (void)data; (void)type; (void)rows; (void)cols; (void)bytes;
+    return false;
+  }
+  struct MusaV3Layer {
+    bool is_dn = false;
+    const void* attn_hc_norm = nullptr;
+    const void* attn_hc_down = nullptr;
+    const void* attn_hc_up = nullptr;
+    const void* dn_qkvz = nullptr;
+    const void* dn_ba = nullptr;
+    const void* dn_conv1d = nullptr;
+    void* dn_conv_state = nullptr;
+    const void* dn_dt_bias = nullptr;
+    const void* dn_ssm_a = nullptr;
+    const void* dn_ssm_norm = nullptr;
+    void* dn_ssm_state = nullptr;
+    const void* dn_ssm_out = nullptr;
+    const void* ffn_hc_norm = nullptr;
+    const void* ffn_hc_down = nullptr;
+    const void* ffn_hc_up = nullptr;
+    const void* router_w = nullptr;
+    const void* shexp_gate_inp = nullptr;
+    const void* sh_gate = nullptr;
+    const void* sh_up = nullptr;
+    const void* sh_down = nullptr;
+    const void* pool_base = nullptr;
+    const uint32_t* slot_offsets = nullptr;
+    uint32_t up_off = 0, down_off = 0;
+    uint32_t moe_type = 0;
+    const void* attn_q = nullptr;
+    const void* attn_k = nullptr;
+    const void* attn_v = nullptr;
+    const void* attn_o = nullptr;
+    const void* attn_idx_k = nullptr;
+    const void* attn_idx_q = nullptr;
+    uint32_t attn_cols = 0;
+    uint32_t attn_q_rows = 0;
+    uint32_t attn_kv_rows = 0;
+    uint32_t attn_o_cols = 0;
+    uint32_t attn_idx_k_rows = 0;
+    uint32_t attn_idx_q_rows = 0;
+    float eps = 1e-6f;
+  };
+  struct MusaV3Head {
+    const void* hc_norm = nullptr;
+    const void* hc_down = nullptr;
+    const void* hc_up = nullptr;
+    const void* out_w = nullptr;
+    uint32_t n_vocab = 0;
+    float eps = 1e-6f;
+  };
+  virtual bool musa_v3_ready() const { return false; }
+  virtual void musa_v3_sync() {}
+  virtual bool musa_v3_init(const MusaV3Layer* layers, uint32_t n_layer,
+                            const MusaV3Head& head) {
+    (void)layers; (void)n_layer; (void)head;
+    return false;
+  }
+  virtual bool musa_v3_run_range(uint32_t l_begin, uint32_t l_end, float* res_dev,
+                                 bool start_at_moe, bool run_head,
+                                 float* logits_dev, uint32_t* out_argmax) {
+    (void)l_begin; (void)l_end; (void)res_dev; (void)start_at_moe;
+    (void)run_head; (void)logits_dev; (void)out_argmax;
+    return false;
+  }
+  virtual bool musa_v3_attn_hc_mix(uint32_t layer, const float* res_dev,
+                                   float* xmix_host, float* inject_host) {
+    (void)layer; (void)res_dev; (void)xmix_host; (void)inject_host;
+    return false;
+  }
+  // Queues HC(attn) + attention Q/K/V/indexer projections into the CDM stream;
+  // the caller flushes once before reading the projection outputs.
+  virtual bool musa_v3_attn_project(uint32_t layer, const float* res_dev,
+                                    void* q_out, void* k_out, void* v_out,
+                                    void* idx_k_out, void* idx_q_out) {
+    (void)layer; (void)res_dev; (void)q_out; (void)k_out; (void)v_out;
+    (void)idx_k_out; (void)idx_q_out;
+    return false;
+  }
+  // Queues the attention output projection + HC combine into res_dev in the
+  // CDM stream, without flushing.
+  virtual bool musa_v3_attn_out(uint32_t layer, float* res_dev, const float* ax_host) {
+    (void)layer; (void)res_dev; (void)ax_host;
+    return false;
   }
   // Packed quantized Q/K/V GEMV in one launch when the backend has a
   // mixed-type kernel (e.g. Q4_K Q/K + Q6_K V). Returns false to fall back.
@@ -512,6 +684,10 @@ class Backend {
   virtual uint64_t device_address(const void* p) const { (void)p; return 0; }
   // Called once after the dense engine has preloaded all weights.
   virtual void post_preload() {}
+  // Optional one-shot accelerator warm-up before latency-sensitive decode.
+  virtual void warmup_gpu() {}
+  // Output-side tensors/buffers the persistent Llama step needs. Called from
+  // DenseEngine::prepare_persist() once all weights/activations exist.
   virtual void set_persist_output(const void* out_norm, const void* out_head,
                                   void* logits, void* xn, void* proj,
                                   void* gate, void* up, void* down,
@@ -521,6 +697,8 @@ class Backend {
     (void)gate; (void)up; (void)down; (void)ropecs; (void)argmax_buf;
     (void)n_vocab;
   }
+  // True when llama_persist_step() already ran the final norm + output head and
+  // left the logits (and optionally argmax) ready, so output_logits() may skip.
   virtual bool persist_outputs_logits() const { return false; }
 
   // Optional persistent full-layer decode: the device table holds per-layer
@@ -1206,6 +1384,11 @@ class Backend {
   // instead of being staged on the device first; is_device_addressable() tells a
   // caller whether a given pointer is already usable as a device pointer.
   virtual void register_host(void* p, size_t bytes) = 0;
+  // Makes CPU writes to a device-addressable host range visible to the device.
+  // Backends whose device sees coherent host memory leave this a no-op.
+  virtual void flush_host_range(const void* p, size_t bytes) {
+    (void)p; (void)bytes;
+  }
   // The largest range register_host() can wrap in one device allocation, or 0
   // when there is no limit. A caller that wants a long mapping addressable has
   // to split it into windows of this size.
@@ -1434,6 +1617,11 @@ class Backend {
 
 std::unique_ptr<Backend> make_cpu_backend();
 std::unique_ptr<Backend> make_musa_backend();
+// Overrides the MUSA expert GPU/CPU split share in percent (0 disables).
+void set_musa_expert_split(int pct);
+void set_musa_group_mask(int mask);
+int musa_bench_driver(int argc, char** argv);
+int musa_probe_driver(int argc, char** argv);
 
 // KUDA backend (EwokOS libkuda -> GA10B on orin.nano).  `cubin` is the path
 // to kllm_ops.cubin compiled for sm_87.  Null when KUDA is unavailable or the

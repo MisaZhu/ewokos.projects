@@ -14,7 +14,12 @@ namespace kllm {
 
 namespace {
 uint64_t align_up(uint64_t v, uint64_t a) { return (v + a - 1) / a * a; }
+const Arena::DeviceAllocator* g_device_allocator = nullptr;
 }  // namespace
+
+void Arena::set_device_allocator(const DeviceAllocator* ops) {
+  g_device_allocator = ops;
+}
 
 Arena::Arena(uint64_t capacity_bytes) : capacity_(align_up(capacity_bytes, kAlign)) {
   if (capacity_ == 0) return;
@@ -41,6 +46,11 @@ Arena::Arena(uint64_t capacity_bytes) : capacity_(align_up(capacity_bytes, kAlig
   }
 #endif
 
+  if (base_ == nullptr && g_device_allocator != nullptr &&
+      g_device_allocator->alloc != nullptr) {
+    base_ = g_device_allocator->alloc(block_);
+    if (base_ != nullptr) device_ = true;
+  }
   if (base_ == nullptr) {
     void* p = nullptr;
     if (::posix_memalign(&p, static_cast<size_t>(kBaseAlign), static_cast<size_t>(block_)) !=
@@ -53,15 +63,24 @@ Arena::Arena(uint64_t capacity_bytes) : capacity_(align_up(capacity_bytes, kAlig
 }
 
 void Arena::adopt(uint8_t* p) {
-  if (!external_ && !superpage_ && base_ != nullptr) std::free(base_);
+  if (device_) {
+    if (g_device_allocator != nullptr && g_device_allocator->free != nullptr && base_ != nullptr)
+      g_device_allocator->free(base_);
+  } else if (!external_ && !superpage_ && base_ != nullptr) {
+    std::free(base_);
+  }
   base_ = p;
   superpage_ = false;
   external_ = true;
+  device_ = false;
 }
 
 void Arena::release_storage() {
   if (base_ == nullptr) return;
-  if (!external_) {
+  if (device_) {
+    if (g_device_allocator != nullptr && g_device_allocator->free != nullptr)
+      g_device_allocator->free(base_);
+  } else if (!external_) {
 #if defined(__APPLE__)
     if (superpage_) {
       vm_deallocate(mach_task_self(), reinterpret_cast<vm_address_t>(base_), block_);
@@ -75,6 +94,7 @@ void Arena::release_storage() {
   block_ = 0;
   superpage_ = false;
   external_ = false;
+  device_ = false;
 }
 
 void Arena::allocate_host() {
@@ -88,6 +108,7 @@ void Arena::allocate_host() {
   block_ = block;
   superpage_ = false;
   external_ = false;
+  device_ = false;
 }
 
 void Arena::forget_storage() {
@@ -95,10 +116,16 @@ void Arena::forget_storage() {
   block_ = 0;
   superpage_ = false;
   external_ = false;
+  device_ = false;
 }
 
 Arena::~Arena() {
   if (external_) return;
+  if (device_) {
+    if (g_device_allocator != nullptr && g_device_allocator->free != nullptr && base_ != nullptr)
+      g_device_allocator->free(base_);
+    return;
+  }
 #if defined(__APPLE__)
   if (superpage_) {
     vm_deallocate(mach_task_self(), reinterpret_cast<vm_address_t>(base_), block_);

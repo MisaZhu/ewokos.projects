@@ -74,7 +74,7 @@ done
 # just like the runtime itself.
 sort -u "$names" \
 	| grep -E '^(_?Py[A-Za-z0-9_]*|_Z[A-Za-z0-9_]*|__cxa_[A-Za-z0-9_]*|_Unwind_[A-Za-z0-9_]*|__gxx_personality[A-Za-z0-9_]*|__register_frame[A-Za-z0-9_]*|__deregister_frame[A-Za-z0-9_]*|__emutls_[A-Za-z0-9_]*|__dynamic_cast|_impure_ptr|__xpg_strerror_r|arc4random)$' \
-	| grep -v '^PyInit' > "$sorted" || true
+	| grep -v '^PyInit' | grep -v '^_Py_tss_tstate$' > "$sorted" || true
 
 count=$(wc -l < "$sorted" | tr -d ' ')
 if [ "$count" -eq 0 ]; then

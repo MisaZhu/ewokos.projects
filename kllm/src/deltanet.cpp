@@ -214,19 +214,26 @@ const float* DeltaNetLayer::forward(Backend& be, TensorCache& cache, const float
     be.aux_return();
   }
   bool fused_qkvz = false;
+  bool fused_qkvz_ba = false;
   if (!par) {
     fused_qkvz = be.deltanet_qkvz_conv(
         qkvz_type_, cache.get(be, *qkvz_), dx, static_cast<float*>(s.qkvz->data()),
         static_cast<float*>(s.conv_out->data()), static_cast<const float*>(cache.get(be, *conv1d_)),
         conv_state, n_qkv + n_z, n_embd_, channels, K);
+    if (!fused_qkvz && qkvz_type_ == ba_type_) {
+      fused_qkvz_ba = be.matvec_fused3(
+          qkvz_type_, cache.get(be, *qkvz_), s.qkvz->data(), n_qkv + n_z,
+          cache.get(be, *ba_), s.ba->data(), 2 * nv,
+          nullptr, nullptr, 0, dx, n_embd_);
+    }
   }
-  if (!fused_qkvz) {
+  if (!fused_qkvz && !fused_qkvz_ba) {
     be.matvec_device(qkvz_type_, cache.get(be, *qkvz_), dx, s.qkvz->data(),
                      n_qkv + n_z, n_embd_);
   }
   if (par) {
     be.aux_join();
-  } else {
+  } else if (!fused_qkvz_ba) {
     be.matvec_device(ba_type_, cache.get(be, *ba_), dx, s.ba->data(), 2 * nv, n_embd_);
   }
   if (!fused_qkvz) {

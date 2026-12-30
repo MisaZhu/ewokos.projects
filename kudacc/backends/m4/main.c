@@ -89,8 +89,20 @@ static const char *subset_skip(const struct kmeta_kernel *r)
         return "more than 8 SSBO pointers";
     if (r->shared_size != 0)
         return "shared memory (the Apple9 compute subset declines it)";
-    if (r->uses_shuffle)
-        return "warp shuffle (shared-memory emulation)";
+    if (r->uses_shuffle) {
+        /* Probe-phase opt-in: KUDACC_M4_SHUFFLE=1 admits shuffle kernels so
+         * the lane-pattern probe can reach the board through the real
+         * dispatch path.  Default stays fail-closed: device probes on G16/M4
+         * proved the exchange reads its source from the register CACHE (load-
+         * fed sources read 0, ALU-fed sources read stale ramps; src hint
+         * 1==2==3 identical), and the tiny engine's compact-ALU/load producers
+         * never write that cache.  A full-form dst.cache=1 bitop bridge did not
+         * fix it, so shuffle stays gated until a cache-publish path is proven;
+         * the engine itself still rejects non-constant lane deltas. */
+        const char *e = getenv("KUDACC_M4_SHUFFLE");
+        if (!e || e[0] != '1')
+            return "warp shuffle (shared-memory emulation)";
+    }
     uint32_t local = r->local_size[0] * r->local_size[1] * r->local_size[2];
     if (!r->local_size[0] || !r->local_size[1] || !r->local_size[2] ||
         local > 1024u)
@@ -170,7 +182,7 @@ int main(int argc, char **argv)
         struct m4_pglc_shader sh;
         char log[4096];
         log[0] = 0;
-        if (!m4_pglc_compile_compute(src, 320, true, &sh, log, sizeof log)) {
+        if (!m4_pglc_compile_compute(src, 320, true, false, &sh, log, sizeof log)) {
             /* private-array derefs / barriers / subgroup ops reach the engine
              * and are rejected with a static reason: omit, never miscompile */
             char det[512];
@@ -214,16 +226,26 @@ int main(int argc, char **argv)
             m4_pglc_shader_free(&sh);
             continue;
         }
-        /* every native package argument must resolve: SSBOs to a declared
-         * pointer binding, the params UBO to the reserved AGX binding 3 */
-        for (uint32_t i = 0; i < sh.profile.resource_binding_count; i++) {
-            uint8_t b = sh.profile.resource_binding[i];
-            if (sh.profile.resource_kind[i] == AGX_APPLE9_COMPUTE_RESOURCE_UBO) {
-                if (b != 3u)
-                    die("%s: params UBO at binding %u (expected 3)",
-                        r.name, b);
-            } else if (b >= r.pointer_count) {
-                die("%s: SSBO binding %u out of range", r.name, b);
+        /* every native package argument must resolve: the params UBO to the
+         * reserved AGX binding 3, SSBOs to dense pointer bindings with 3
+         * skipped (mirrors m4_pglc's remap and the agx dispatch ABI) */
+        {
+            uint32_t seen = 0;
+            for (uint32_t i = 0; i < sh.profile.resource_binding_count; i++) {
+                uint8_t b = sh.profile.resource_binding[i];
+                if (sh.profile.resource_kind[i] == AGX_APPLE9_COMPUTE_RESOURCE_UBO) {
+                    if (b != 3u)
+                        die("%s: params UBO at binding %u (expected 3)",
+                            r.name, b);
+                } else {
+                    if (b == 3u || b >= 8u)
+                        die("%s: SSBO binding %u collides with the reserved "
+                            "params binding", r.name, b);
+                    uint32_t ptr = m4_kuda_binding_pointer(b);
+                    if (ptr >= r.pointer_count || (seen & (1u << ptr)))
+                        die("%s: SSBO binding %u out of range", r.name, b);
+                    seen |= 1u << ptr;
+                }
             }
         }
 
@@ -303,8 +325,15 @@ int main(int argc, char **argv)
                 rec->null_mask_present, ngdim, nbdim);
 
         size_t launch_n = 0;
+        /* per-thread frame = max(atomic-return frame, spill scratch): an
+         * undersized frame corrupts SAVE/FILL data (device-verified probe);
+         * the field is 16-bit LE, scratch is RA-capped at 4096B */
+        uint32_t frame_size = sh.profile.atomic_frame_size;
+        if (sh.profile.scratch_size > frame_size)
+            frame_size = sh.profile.scratch_size;
         uint8_t *launch = m4_blob_launch(sh.profile.resource_binding_count,
-                                         0, &launch_n);
+                                         0, (uint16_t)frame_size,
+                                         &launch_n);
         if (!launch || launch_n != lsz)
             die("%s: launch synthesis failed", r.name);
         /* The image carries the per-thread main followed by the minimal

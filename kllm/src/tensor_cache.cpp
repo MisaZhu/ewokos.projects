@@ -93,6 +93,7 @@ void TensorCache::preload(Backend& be, const std::vector<const TensorInfo*>& ten
     }
   }
   if (pending != 0) be.synchronize();
+  be.post_preload();
 }
 
 }  // namespace kllm

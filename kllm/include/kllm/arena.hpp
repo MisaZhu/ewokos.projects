@@ -10,6 +10,11 @@ namespace kllm {
 // and slot addresses stay stable for the lifetime of an entry.
 class Arena {
  public:
+  struct DeviceAllocator {
+    uint8_t* (*alloc)(uint64_t bytes);
+    void (*free)(uint8_t* p);
+  };
+  static void set_device_allocator(const DeviceAllocator* ops);
   static constexpr uint64_t kAlign = 4096;
   // The block itself is aligned and padded to the Metal page size so a backend
   // can wrap it without a copy; slots are still rounded to kAlign.
@@ -47,6 +52,7 @@ class Arena {
   uint64_t block_ = 0;                 // bytes actually reserved, for the free path
   bool superpage_ = false;             // reserved through vm_allocate, not malloc
   bool external_ = false;
+  bool device_ = false;                // allocated through the device allocator
   std::map<uint64_t, uint64_t> free_;  // offset -> length, coalesced
 };
 

@@ -978,3 +978,29 @@ pglc_fe_compile_compute(const char *cs_src,
    return pglc_fe_compile_compute_profile(cs_src, opts, 310, true, 0, 0,
                                           out, log, logsz);
 }
+
+/* Weak default for backends without a real-compile override: fall back to the
+ * fixed-kernel/raw route.  The m4 backend provides a strong definition that
+ * always compiles for real (dynamic v2 dispatch).
+ *
+ * The raw symbol is referenced weakly: the CPU shader-JIT route links this
+ * frontend with no GPU backend (no pglc_compile_compute_raw definition), and
+ * a strong reference here would leave every app link with an undefined symbol
+ * even though pglc_compile_compute_real is never called on that route. */
+#include "pglcompiler.h"
+extern "C" bool pglc_compile_compute_raw(const char *cs_src,
+                                         struct pglc_program *res)
+   __attribute__((weak));
+extern "C" __attribute__((weak)) bool
+pglc_compile_compute_real(const char *cs_src, struct pglc_program *res)
+{
+   if (!pglc_compile_compute_raw) {
+      if (res) {
+         memset(res, 0, sizeof(*res));
+         snprintf(res->log, sizeof(res->log),
+                  "pglc_compile_compute_real: no GPU compiler backend");
+      }
+      return false;
+   }
+   return pglc_compile_compute_raw(cs_src, res);
+}

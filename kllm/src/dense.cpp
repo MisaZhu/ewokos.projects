@@ -1,7 +1,9 @@
 #include "kllm/dense.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -437,8 +439,59 @@ void DenseEngine::repack_upload_tiled(Backend& be, const TensorInfo& t, Buffer& 
   }
 }
 
+bool DenseEngine::ensure_prefill_buffers(Backend& be, uint32_t T) {
+  if (pf_be_ != &be) {
+    pf_xb_.reset(); pf_normb_.reset(); pf_projb_.reset(); pf_qb_.reset();
+    pf_attnb_.reset(); pf_ktb_.reset(); pf_vtb_.reset(); pf_gateb_.reset();
+    pf_upb_.reset(); pf_hb_.reset(); pf_tokb_.reset();
+    pf_be_ = &be;
+    pf_cap_t_ = 0;
+  }
+  if (pf_cap_t_ >= T && pf_xb_ && pf_normb_ && pf_projb_ && pf_qb_ &&
+      pf_attnb_ && pf_ktb_ && pf_vtb_ && pf_gateb_ && pf_upb_ && pf_hb_ &&
+      pf_tokb_)
+    return true;
+  const uint32_t E = cfg_.n_embd;
+  const uint32_t q_dim = cfg_.n_head * cfg_.head_dim;
+  const uint32_t kv_dim = cfg_.n_head_kv * cfg_.head_dim;
+  const uint32_t FF = cfg_.n_ff;
+  const uint32_t cap = T;
+  const size_t f4 = sizeof(float);
+  auto xb = be.alloc(static_cast<size_t>(cap) * E * f4);
+  auto normb = be.alloc(static_cast<size_t>(cap) * E * f4);
+  auto projb = be.alloc(static_cast<size_t>(cap) * E * f4);
+  auto qb = be.alloc(static_cast<size_t>(cap) * q_dim * f4);
+  auto attnb = be.alloc(static_cast<size_t>(cap) * q_dim * f4);
+  auto ktb = be.alloc(static_cast<size_t>(cap) * kv_dim * f4);
+  auto vtb = be.alloc(static_cast<size_t>(cap) * kv_dim * f4);
+  auto gateb = be.alloc(static_cast<size_t>(cap) * FF * f4);
+  auto upb = be.alloc(static_cast<size_t>(cap) * FF * f4);
+  auto hb = be.alloc(static_cast<size_t>(cap) * FF * f4);
+  auto tokb = be.alloc(static_cast<size_t>(cap) * sizeof(int));
+  if (!xb || !normb || !projb || !qb || !attnb || !ktb || !vtb || !gateb ||
+      !upb || !hb || !tokb)
+    return false;
+  for (auto* bp : {&xb, &normb, &projb, &qb, &attnb, &ktb, &vtb, &gateb,
+                   &upb, &hb, &tokb})
+    if (*bp) be.fill_zero((*bp)->data(), (*bp)->size());
+  pf_xb_ = std::move(xb); pf_normb_ = std::move(normb);
+  pf_projb_ = std::move(projb); pf_qb_ = std::move(qb);
+  pf_attnb_ = std::move(attnb); pf_ktb_ = std::move(ktb);
+  pf_vtb_ = std::move(vtb); pf_gateb_ = std::move(gateb);
+  pf_upb_ = std::move(upb); pf_hb_ = std::move(hb); pf_tokb_ = std::move(tokb);
+  pf_cap_t_ = cap;
+  return true;
+}
+
 void DenseEngine::prepare(Backend& be) {
   if (dev_.be == &be) return;
+  if (pf_be_ != &be) {
+    pf_xb_.reset(); pf_normb_.reset(); pf_projb_.reset(); pf_qb_.reset();
+    pf_attnb_.reset(); pf_ktb_.reset(); pf_vtb_.reset(); pf_gateb_.reset();
+    pf_upb_.reset(); pf_hb_.reset(); pf_tokb_.reset();
+    pf_be_ = nullptr;
+    pf_cap_t_ = 0;
+  }
   dev_ = DeviceState{};
   kv_half_ = false;
   persist_checked_ = false;
@@ -552,6 +605,8 @@ void DenseEngine::prepare(Backend& be) {
             static_cast<size_t>(cfg_.n_ctx) * cfg_.n_head_kv * hd * f4;
         dev_.kcache.push_back(be.alloc(kv_bytes));
         dev_.vcache.push_back(be.alloc(kv_bytes));
+        if (dev_.kcache.back()) be.fill_zero(dev_.kcache.back()->data(), kv_bytes);
+        if (dev_.vcache.back()) be.fill_zero(dev_.vcache.back()->data(), kv_bytes);
       } else {
         dev_.kcache.push_back(nullptr);
         dev_.vcache.push_back(nullptr);
@@ -563,6 +618,8 @@ void DenseEngine::prepare(Backend& be) {
     for (uint32_t il = 0; il < cfg_.n_layer; ++il) {
       dev_.kcache.push_back(be.alloc(kv_bytes));
       dev_.vcache.push_back(be.alloc(kv_bytes));
+      if (dev_.kcache.back()) be.fill_zero(dev_.kcache.back()->data(), kv_bytes);
+      if (dev_.vcache.back()) be.fill_zero(dev_.vcache.back()->data(), kv_bytes);
     }
   }
 
@@ -922,6 +979,19 @@ void DenseEngine::preload(Backend& be) {
   if (!persist_checked_) {
     prepare_persist(be);
     persist_checked_ = true;
+  }
+  if (cfg_.arch == ModelArch::Llama && cfg_.n_ctx > 0 &&
+      cfg_.head_dim == 64 && cfg_.n_rot == cfg_.head_dim &&
+      be.has_prefill_batch()) {
+    const uint32_t cap = cfg_.n_ctx < 512u ? cfg_.n_ctx : 512u;
+    ensure_prefill_buffers(be, cap);
+    const uint32_t maxcols = cfg_.n_ff > cfg_.n_embd ? cfg_.n_ff : cfg_.n_embd;
+    be.prefill_reserve_scratch(static_cast<size_t>(cap) * maxcols * 2u,
+                               static_cast<size_t>(cap) * cfg_.n_embd * 4u * 4u);
+    if (dev_.out_packed && pf_xb_ && pf_tokb_)
+      be.embed_rows_q6k16(dev_.out_packed->data(),
+                          static_cast<const int*>(pf_tokb_->data()),
+                          static_cast<float*>(pf_xb_->data()), 1, cfg_.n_embd);
   }
   be.synchronize();
 }
@@ -1826,6 +1896,21 @@ bool DenseEngine::prefill_run(Backend& be, const uint32_t* tokens, uint32_t n_to
   if ((cfg_.n_embd % 256u) != 0 || (cfg_.n_ff % 256u) != 0) return false;
   const uint32_t T = n_tokens;
   if (T > 4u * 65535u) return false;
+  const bool pprof = std::getenv("KLLM_PREFILL_PROF") != nullptr;
+  double ptimes[12] = {0};
+  auto pnow = []() {
+    return std::chrono::duration<double>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+  };
+  double pt = pprof ? pnow() : 0.0;
+  auto plap = [&](int idx) {
+    if (!pprof) return;
+    be.synchronize();
+    const double n = pnow();
+    ptimes[idx] += n - pt;
+    pt = n;
+  };
   prepare(be);
   if (!be.has_prefill_batch() || !cfg_.tied_output || !emb_tensor_ ||
       emb_tensor_->dims.size() != 2 || is_special(*emb_tensor_))
@@ -1855,20 +1940,18 @@ bool DenseEngine::prefill_run(Backend& be, const uint32_t* tokens, uint32_t n_to
   const uint32_t H = cfg_.n_head, KV = cfg_.n_head_kv, HD = cfg_.head_dim;
   const uint32_t q_dim = H * HD, kv_dim = KV * HD, FF = cfg_.n_ff;
   const size_t f4 = sizeof(float);
-  auto xb = be.alloc(static_cast<size_t>(T) * E * f4);
-  auto normb = be.alloc(static_cast<size_t>(T) * E * f4);
-  auto projb = be.alloc(static_cast<size_t>(T) * E * f4);
-  auto qb = be.alloc(static_cast<size_t>(T) * q_dim * f4);
-  auto attnb = be.alloc(static_cast<size_t>(T) * q_dim * f4);
-  auto ktb = be.alloc(static_cast<size_t>(T) * kv_dim * f4);
-  auto vtb = be.alloc(static_cast<size_t>(T) * kv_dim * f4);
-  auto gateb = be.alloc(static_cast<size_t>(T) * FF * f4);
-  auto upb = be.alloc(static_cast<size_t>(T) * FF * f4);
-  auto hb = be.alloc(static_cast<size_t>(T) * FF * f4);
-  auto tokb = be.alloc(static_cast<size_t>(T) * sizeof(int));
-  if (!xb || !normb || !projb || !qb || !attnb || !ktb || !vtb || !gateb ||
-      !upb || !hb || !tokb)
-    return false;
+  if (!ensure_prefill_buffers(be, T)) return false;
+  Buffer* xb = pf_xb_.get();
+  Buffer* normb = pf_normb_.get();
+  Buffer* projb = pf_projb_.get();
+  Buffer* qb = pf_qb_.get();
+  Buffer* attnb = pf_attnb_.get();
+  Buffer* ktb = pf_ktb_.get();
+  Buffer* vtb = pf_vtb_.get();
+  Buffer* gateb = pf_gateb_.get();
+  Buffer* upb = pf_upb_.get();
+  Buffer* hb = pf_hb_.get();
+  Buffer* tokb = pf_tokb_.get();
   be.copy_to_device(tokb->data(), tokens, static_cast<size_t>(T) * sizeof(int));
   bool emb_done = false;
   if (dev_.out_packed)
@@ -1898,11 +1981,13 @@ bool DenseEngine::prefill_run(Backend& be, const uint32_t* tokens, uint32_t n_to
   const float* ff = dev_.ff ? static_cast<const float*>(dev_.ff->data()) : nullptr;
   const float* ropecs = dev_.ropecs ? static_cast<const float*>(dev_.ropecs->data()) : nullptr;
   const float scale = 1.0f / std::sqrt(static_cast<float>(HD));
+  plap(0);
   if (cfg_.n_layer > 0) {
     const float* g0 = static_cast<const float*>(weight(be, *layers_[0].attn_norm));
     be.rms_norm_grouped(static_cast<const float*>(xb->data()), g0,
                         static_cast<float*>(normb->data()), T, E, cfg_.eps, 1);
   }
+  plap(1);
   for (uint32_t il = 0; il < cfg_.n_layer; ++il) {
     const LayerWeights& lw = layers_[il];
     float* kc = static_cast<float*>(dev_.kcache[il]->data());
@@ -1924,6 +2009,7 @@ bool DenseEngine::prefill_run(Backend& be, const uint32_t* tokens, uint32_t n_to
         !be.prefill_gemm(lw.v->type, weight(be, *lw.v), normb->data(),
                          vtb->data(), kv_dim, E, T)))
       return false;
+    plap(2);
     if (!be.prefill_attention_rope_quant(
             static_cast<const float*>(qb->data()),
             static_cast<const float*>(ktb->data()),
@@ -1940,9 +2026,11 @@ bool DenseEngine::prefill_run(Backend& be, const uint32_t* tokens, uint32_t n_to
                                 pos_, scale, kv_half_))
         return false;
     }
+    plap(3);
     if (!be.prefill_gemm(lw.o->type, weight(be, *lw.o), attnb->data(),
                          projb->data(), E, q_dim, T))
       return false;
+    plap(4);
     if (!be.prefill_add_rms_norm_pack_wh(
             static_cast<float*>(xb->data()),
             static_cast<const float*>(projb->data()), ffn_gamma,
@@ -1951,29 +2039,44 @@ bool DenseEngine::prefill_run(Backend& be, const uint32_t* tokens, uint32_t n_to
       be.add_rms_norm_rows(static_cast<float*>(xb->data()),
                            static_cast<const float*>(projb->data()), ffn_gamma,
                            static_cast<float*>(normb->data()), T, E, cfg_.eps);
-    bool gu_done = false;
-    if ((lw.gate->type == GGMLType::Q4_K && lw.up->type == GGMLType::Q4_K) ||
-        (lw.gate->type == GGMLType::NVFP4 && lw.up->type == GGMLType::NVFP4))
-      gu_done = be.prefill_gate_up_silu(
-          lw.gate->type, weight(be, *lw.gate), weight(be, *lw.up),
-          normb->data(), hb->data(), FF, E, T);
-    if (!gu_done) {
-      if (!be.prefill_gemm(lw.gate->type, weight(be, *lw.gate), normb->data(),
-                           gateb->data(), FF, E, T) ||
-          !be.prefill_gemm(lw.up->type, weight(be, *lw.up), normb->data(),
-                           upb->data(), FF, E, T))
-        return false;
+    plap(5);
+    bool gu_pair = false;
+    bool gu_silu = false;
+    if (lw.gate->type == GGMLType::Q4_K && lw.up->type == GGMLType::Q4_K)
+      gu_pair = be.prefill_gate_up_pair(
+          GGMLType::Q4_K, weight(be, *lw.gate), weight(be, *lw.up),
+          normb->data(), gateb->data(), upb->data(), FF, E, T);
+    if (!gu_pair) {
+      if ((lw.gate->type == GGMLType::Q4_K && lw.up->type == GGMLType::Q4_K) ||
+          (lw.gate->type == GGMLType::NVFP4 &&
+           lw.up->type == GGMLType::NVFP4))
+        gu_silu = be.prefill_gate_up_silu(
+            lw.gate->type, weight(be, *lw.gate), weight(be, *lw.up),
+            normb->data(), hb->data(), FF, E, T);
+      if (!gu_silu) {
+        if (!be.prefill_gemm(lw.gate->type, weight(be, *lw.gate),
+                             normb->data(), gateb->data(), FF, E, T) ||
+            !be.prefill_gemm(lw.up->type, weight(be, *lw.up), normb->data(),
+                             upb->data(), FF, E, T))
+          return false;
+      }
+    }
+    plap(6);
+    if (!gu_silu) {
       if (!be.prefill_silu_mul_pack(
               static_cast<const float*>(gateb->data()),
               static_cast<const float*>(upb->data()), hb->data(),
               static_cast<uint64_t>(T) * FF, FF, T, E, lw.down->type))
         be.silu_mul(static_cast<const float*>(gateb->data()),
                     static_cast<const float*>(upb->data()),
-                    static_cast<float*>(hb->data()), static_cast<uint64_t>(T) * FF);
+                    static_cast<float*>(hb->data()),
+                    static_cast<uint64_t>(T) * FF);
+      plap(7);
     }
     if (!be.prefill_gemm(lw.down->type, weight(be, *lw.down), hb->data(), projb->data(),
                          E, FF, T))
       return false;
+    plap(lw.down->type == GGMLType::Q6_K ? 10 : 8);
     if (il + 1u < cfg_.n_layer) {
       const float* ga = static_cast<const float*>(weight(be, *layers_[il + 1u].attn_norm));
       if (!be.prefill_add_rms_norm_pack_wh(
@@ -1989,6 +2092,16 @@ bool DenseEngine::prefill_run(Backend& be, const uint32_t* tokens, uint32_t n_to
                      static_cast<const float*>(projb->data()),
                      static_cast<uint64_t>(T) * E);
     }
+  }
+  plap(9);
+  if (pprof) {
+    std::fprintf(stdout,
+                 "prefill prof: prep %.2f rms0 %.2f qkv %.2f attn %.2f o %.2f "
+                 "add1 %.2f gu %.2f silu %.2f down4 %.2f down6 %.2f add2 %.2f ms\n",
+                 ptimes[0]*1e3, ptimes[1]*1e3, ptimes[2]*1e3, ptimes[3]*1e3,
+                 ptimes[4]*1e3, ptimes[5]*1e3, ptimes[6]*1e3, ptimes[7]*1e3,
+                 ptimes[8]*1e3, ptimes[10]*1e3, ptimes[9]*1e3);
+    std::fflush(stdout);
   }
   const uint8_t* last = static_cast<const uint8_t*>(xb->data()) +
                         static_cast<size_t>(T - 1) * E * f4;

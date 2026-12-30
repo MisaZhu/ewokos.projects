@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cstdio>
 #include <chrono>
 #include <cstring>
 #include <memory>
@@ -153,6 +154,18 @@ Prefetcher::~Prefetcher() {
   ring_free(static_cast<PrefetchRing*>(ring_));
   ring_ = nullptr;
 #endif
+}
+
+void Prefetcher::submit_rows(const ExpertRange* ranges, void* base, uint64_t stride, size_t n) {
+  if (n == 0) return;
+  for (size_t i = 0; i < n; ++i) {
+    if (ranges[i].shard >= store_.shard_count()) throw std::out_of_range("shard index out of range");
+    if (ranges[i].file_offset + ranges[i].nbytes > store_.shard_size(ranges[i].shard)) {
+      throw std::out_of_range("read extends past the end of the shard");
+    }
+  }
+  for (size_t i = 0; i < n; ++i)
+    submit(ranges[i], static_cast<uint8_t*>(base) + i * stride);
 }
 
 void Prefetcher::read_rows(const ExpertRange* ranges, void* base, uint64_t stride, size_t n) {

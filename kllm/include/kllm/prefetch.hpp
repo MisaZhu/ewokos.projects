@@ -81,6 +81,9 @@ class Prefetcher {
   // the batch goes through io_uring so small scattered rows do not pay a worker
   // pool wake-up each; elsewhere it queues on the workers like submit().
   void read_rows(const ExpertRange* ranges, void* base, uint64_t stride, size_t n);
+  // Queues ranges[i] into base + i * stride without waiting; the caller must
+  // keep base valid until wait_idle() returns.
+  void submit_rows(const ExpertRange* ranges, void* base, uint64_t stride, size_t n);
 
   // Blocks until every foreground read has finished. Rethrows the first error
   // from an untracked foreground read.
