@@ -631,7 +631,7 @@ int main(int argc, char** argv) {
   std::string fetch_addr;
   std::string prompt;
   std::string cubin_path = "/models/kllm_ops.cubin";
-#if defined(KLLM_DEFAULT_CPU)
+#if defined(KLLM_DEFAULT_CPU) || defined(KLLM_RASPI5)
   std::string backend_name = "cpu";
 #else
   std::string backend_name = "kuda";

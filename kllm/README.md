@@ -127,6 +127,30 @@ matrices are repacked+uploaded in 4096-row tiles, so the host staging
 footprint stays small (Gemma4's 1.8 GiB PLE table is read one 7392-byte row per
 token directly from the file).
 
+## Raspberry Pi 5 CPU baseline
+
+With the EwokOS AArch64 SDK built for the Pi, run this from the EwokOS root.
+
+```sh
+make -C projects/kllm ARCH=aarch64 HW=raspi5
+file system/build_aarch64/raspi5/rootfs/bin/kllm
+```
+
+The Pi build defaults to the CPU backend and enables Cortex-A76 integer dot
+products. It needs no GPU image. For a quick check on the board, run
+`/bin/kllm matvec q4 4096 2048 3 2`. For a fixed-length dense benchmark,
+use a local GGUF and pin the thread count.
+
+```sh
+/bin/kllm /models/llama.gguf --raw -p Count --threads 2 --ctx 512 --temp 0 -n 65 --ignore-eos --quiet
+```
+
+Expect `device: cpu reference`. For this fixed-length run, the shared CLI
+reports all 65 outputs on its `decode:` line. Prefill produced the first
+one, so the decode timer covers 64 steps. To measure those steps, divide
+64,000 by the elapsed milliseconds on that line. This calculation assumes
+the exact `-n 65 --ignore-eos` options above.
+
 ## Running on Orin Nano
 
 Models on the board: Llama-3.2-1B-Instruct Q4_K_M (`/nvme/models/llama.gguf`),
