@@ -25,7 +25,7 @@ SYSTEM_LIBS = $(foreach lib,ewoksys ewokstl x++ x font graph widget++ cxx,$(SDK_
 # and its tex_mask requires the macglData atlas, so without -DPGL_G3D the engine
 # declines the CPU-only shader and silently drops the whole scene to the slow
 # interpreter.  Gate m4 in exactly like the others (the Vulkan apps already do).
-GPU_HWS := raspi5 raspix 8gen3 orin.nano strix.halo dgx.spark m4
+GPU_HWS := raspi5 raspix 8gen3 orin.nano strix.halo dgx.spark macmini.m4 macbookpro.m4
 ifeq ($(PGL_G3D),yes)
 ifneq ($(filter $(HW),$(GPU_HWS)),)
 CXXFLAGS += -DPGL_G3D

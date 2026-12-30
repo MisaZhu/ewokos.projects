@@ -26,7 +26,7 @@ ifeq ($(HW),dgx.spark)
 GPU_LIBS = -lkudabsp -lbsp
 KUDA_BSP_LIB = $(BUILD_DIR)/lib/libkudabsp.a
 endif
-ifeq ($(HW),m4)
+ifeq ($(HW),macmini.m4)
 GPU_LIBS = -lkudabsp -lg2dclient
 KUDA_BSP_LIB = $(BUILD_DIR)/lib/libkudabsp.a
 endif
@@ -56,7 +56,7 @@ ifeq ($(HW),dgx.spark)
 $(KUDA_LIB) $(KUDA_BSP_LIB):
 	$(MAKE) -C $(EWOKOS_ROOT_DIR)/hardwares/nvidia/dgx.spark/system/libs/kuda HW=$(HW) ARCH=$(ARCH)
 endif
-ifeq ($(HW),m4)
+ifeq ($(HW),macmini.m4)
 .PHONY: $(KUDA_LIB) $(KUDA_BSP_LIB)
 $(KUDA_LIB) $(KUDA_BSP_LIB):
 	$(MAKE) -C $(EWOKOS_ROOT_DIR)/hardwares/apple/m4/system/libs/kuda HW=$(HW) ARCH=$(ARCH)

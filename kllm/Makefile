@@ -49,7 +49,7 @@ ifeq ($(HW),orin.nano)
 GPU_LIBS = -lkudabsp -lga10br -lbsp
 else ifeq ($(HW),strix.halo)
 GPU_LIBS = -lkudabsp -lbsp
-else ifeq ($(HW),m4)
+else ifeq ($(HW),macmini.m4)
 # Apple9 m4: the shared ops_all scalar image (ops.m4) rides g2dd's kllm IPC,
 # so the backend links libkudabsp + libg2dclient (dma_* come from libewoksys).
 GPU_LIBS = -lkudabsp -lg2dclient
@@ -75,7 +75,7 @@ CXXFLAGS += -DKLLM_SHARED_OPS=1 -DKLLM_NO_SHARED_POOL=1
 CUBIN_SRC = $(BUILD_DIR)/rootfs/lib/kuda/ops.m4
 endif
 
-SUPPORTED_HW := orin.nano strix.halo e300 dgx.spark m4
+SUPPORTED_HW := orin.nano strix.halo e300 dgx.spark macmini.m4
 ifeq ($(BOARD_KLLM_SHARED_OPS),1)
 SUPPORTED_HW += $(HW)
 endif
@@ -115,7 +115,7 @@ endif
 # m4: the device image is ops.m4, built by the machine's kuda BSP lib (host
 # kudacc-m4 packs ops_all.cu).  Build it on demand so a standalone kllm build
 # regenerates the image, and gate the CLI link on it so the cp never races it.
-ifeq ($(HW),m4)
+ifeq ($(HW),macmini.m4)
 $(CUBIN_SRC):
 	$(MAKE) -C $(EWOKOS_ROOT_DIR)/hardwares/apple/m4/system/libs/kuda HW=$(HW) ARCH=$(ARCH)
 $(TASK): $(CUBIN_SRC)
