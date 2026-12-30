@@ -63,6 +63,13 @@ class DeltaNetLayer {
   GGMLType qkvz_type() const { return qkvz_type_; }
   GGMLType ba_type() const { return ba_type_; }
   GGMLType out_type() const { return out_type_; }
+  const TensorInfo* qkvz_tensor() const { return qkvz_; }
+  const TensorInfo* ba_tensor() const { return ba_; }
+  const TensorInfo* out_tensor() const { return out_; }
+  const TensorInfo* conv1d_tensor() const { return conv1d_; }
+  const TensorInfo* dt_bias_tensor() const { return dt_bias_; }
+  const TensorInfo* a_tensor() const { return a_; }
+  const TensorInfo* norm_tensor() const { return norm_; }
 
   // x: [n_embd]; out: [n_embd]. Advances `st` by one token. A null `out` leaves
   // the result on the device and does not wait, so a caller that keeps the

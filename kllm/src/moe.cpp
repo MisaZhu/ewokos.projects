@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstring>
 #include <stdexcept>
+#include <cstdio>
 #include <string>
 
 #include "kllm/mufu.hpp"
@@ -77,6 +78,70 @@ void route_topk_fused(const float* logits, int n_experts, int k, ExpertSelection
   const int ept = experts_per_thread(n_experts);
   const bool exact_rows = (n_experts % kWarp) == 0;
   constexpr int kMaxEpt = 18;  // 576 experts / 32 lanes
+
+  if (exact_rows && k <= kWarp) {
+    auto ftz_mul = [](float a, float b) {
+      float v = a * b;
+      const uint32_t bits = mufu::to_bits(v);
+      if ((bits & 0x7F800000u) == 0u) v = mufu::from_bits(bits & 0x80000000u);
+      return v;
+    };
+    float prob[576];
+    for (int e = 0; e < n_experts; ++e) prob[e] = logits[e];
+    float max_val = prob[0];
+    for (int e = 1; e < n_experts; ++e)
+      if (prob[e] > max_val) max_val = prob[e];
+    float lane_sum[kWarp];
+    for (int lane = 0; lane < kWarp; ++lane) {
+      const int e0 = lane;
+      float sum = 0.0f;
+      for (int i = 0; i < ept; ++i) {
+        const int e = e0 + i * kWarp;
+        const float v = mufu::exp_f(prob[e] - max_val);
+        prob[e] = v;
+        sum += v;
+      }
+      lane_sum[lane] = sum;
+    }
+    for (int off = kWarp / 2; off > 0; off >>= 1) {
+      float snap[kWarp];
+      std::memcpy(snap, lane_sum, sizeof snap);
+      for (int i = 0; i < kWarp; ++i) lane_sum[i] += snap[i ^ off];
+    }
+    const float inv_sum = mufu::div_f(1.0f, lane_sum[0]);
+    for (int e = 0; e < n_experts; ++e) {
+      const float v = ftz_mul(prob[e], inv_sum);
+      prob[e] = (v != v) ? -FLT_MAX : v;
+    }
+    float sel_probs[kWarp];
+    float wt_sum[kWarp] = {0.0f};
+    for (int r = 0; r < k; ++r) {
+      int win_exp = 0;
+      float win_val = prob[0];
+      for (int e = 1; e < n_experts; ++e) {
+        if (prob[e] > win_val) {
+          win_val = prob[e];
+          win_exp = e;
+        }
+      }
+      sel.ids[r] = static_cast<uint32_t>(win_exp);
+      sel_probs[r] = win_val;
+      const int lane = win_exp & (kWarp - 1);
+      wt_sum[lane] += win_val;
+      prob[win_exp] = -INFINITY;
+    }
+    for (int off = kWarp / 2; off > 0; off >>= 1) {
+      float snap[kWarp];
+      std::memcpy(snap, wt_sum, sizeof snap);
+      for (int i = 0; i < kWarp; ++i) wt_sum[i] += snap[i ^ off];
+    }
+    const float tot = (wt_sum[0] > kWeightSumFloor ? wt_sum[0] : kWeightSumFloor) + 0.0f;
+    const float inv = mufu::div_f(1.0f, tot);
+    for (int r = 0; r < k; ++r) {
+      sel.weights[r] = ftz_mul(sel_probs[r], inv) * 1.0f;
+    }
+    return;
+  }
 
   float wt[kWarp * kMaxEpt];
   for (int i = 0; i < kWarp * kMaxEpt; ++i) wt[i] = -INFINITY;
@@ -512,6 +577,24 @@ void MoeLayer::prepare_device(Backend& be) const {
   upload_router(be);
 }
 
+void MoeLayer::v3_device_ptrs(Backend& be, const void** router_w,
+                              const void** shexp_gate_inp,
+                              const void** sh_gate, const void** sh_up,
+                              const void** sh_down) const {
+  prepare_device(be);
+  Scratch& s = scratch_;
+  if (!s.shexp_gate) {
+    s.shexp_gate = be.alloc(static_cast<uint64_t>(n_embd_) * sizeof(float));
+    be.copy_to_device(s.shexp_gate->data(), gate_inp_shexp_,
+                      static_cast<uint64_t>(n_embd_) * sizeof(float));
+  }
+  *router_w = s.gate_inp ? s.gate_inp->data() : nullptr;
+  *shexp_gate_inp = s.shexp_gate ? s.shexp_gate->data() : nullptr;
+  *sh_gate = s.sg ? s.sg->data() : nullptr;
+  *sh_up = s.sg ? (static_cast<const uint8_t*>(s.sg->data()) + shexp_gate_bytes_) : nullptr;
+  *sh_down = s.sd ? s.sd->data() : nullptr;
+}
+
 void MoeLayer::upload_shexp(Backend& be) const {
   Scratch& s = scratch_;
   if (s.sg) return;
@@ -521,6 +604,16 @@ void MoeLayer::upload_shexp(Backend& be) const {
   be.copy_host_visible(static_cast<uint8_t*>(s.sg->data()) + shexp_gate_bytes_,
                        shexp_up_, shexp_up_bytes_);
   be.copy_host_visible(s.sd->data(), shexp_down_, shexp_down_bytes_);
+  {
+    const bool p1 = be.pack_aux_weight(s.sg->data(), shexp_gate_type_, n_ff_shared_,
+                                       n_embd_, shexp_gate_bytes_);
+    const bool p2 = be.pack_aux_weight(
+        static_cast<uint8_t*>(s.sg->data()) + shexp_gate_bytes_, shexp_up_type_,
+        n_ff_shared_, n_embd_, shexp_up_bytes_);
+    const bool p3 = be.pack_aux_weight(s.sd->data(), shexp_down_type_, n_embd_,
+                                       n_ff_shared_, shexp_down_bytes_);
+    s.shexp_packed = p1 && p2 && p3;
+  }
   if ((be.kind() == DeviceKind::Cuda || be.kind() == DeviceKind::Metal ||
        be.kind() == DeviceKind::Vulkan) &&
       be.has_device_route() &&
@@ -828,7 +921,16 @@ void MoeLayer::forward_stage(Backend& be, const void* const* slots, const Expert
               g + static_cast<size_t>(begin + n) * n_ff_,
               h + static_cast<size_t>(begin) * n_ff_,
               static_cast<uint64_t>(n) * n_ff_);
-  if (groupable) {
+  bool down_done = false;
+  if (down_packed_q5_) {
+    const void* dptrs[kMaxExpertsUsed];
+    for (uint32_t i = 0; i < n; ++i)
+      dptrs[i] = static_cast<const uint8_t*>(wslot[begin + i]) + gate_bytes_ + up_bytes_;
+    down_done = be.routed_q5_down_packed(dptrs, n,
+        h + static_cast<size_t>(begin) * n_ff_, d + static_cast<size_t>(begin) * n_embd_,
+        n_embd_, n_ff_);
+  }
+  if (!down_done && groupable) {
     for (uint32_t i = 0; i < n; ++i) {
       w_off[i] = static_cast<uint32_t>(static_cast<const uint8_t*>(wslot[begin + i]) - lo) +
                  static_cast<uint32_t>(gate_bytes_ + up_bytes_);
@@ -836,7 +938,7 @@ void MoeLayer::forward_stage(Backend& be, const void* const* slots, const Expert
     }
     be.matvec_group(down_type_, lo, w_off, h + static_cast<size_t>(begin) * n_ff_, x_off, n,
                     d + static_cast<size_t>(begin) * n_embd_, n_embd_, n_ff_);
-  } else {
+  } else if (!down_done) {
     for (uint32_t i = 0; i < n; ++i) {
       be.matvec_device(down_type_,
                        static_cast<const uint8_t*>(wslot[begin + i]) + gate_bytes_ + up_bytes_,
@@ -862,13 +964,293 @@ void MoeLayer::forward_shared(Backend& be, const float* x) const {
   float* gate = static_cast<float*>(s.par_gate->data());
   float* up = gate + n_ff_shared_;
   float* h = static_cast<float*>(s.par_h->data());
-  be.matvec_device(shexp_gate_type_, s.sg->data(), x, gate, n_ff_shared_, n_embd_);
-  be.matvec_device(shexp_up_type_,
-                   static_cast<const uint8_t*>(s.sg->data()) + shexp_gate_bytes_, x, up,
-                   n_ff_shared_, n_embd_);
-  be.silu_mul(gate, up, h, n_ff_shared_);
+  bool shared_gate_done = false;
+  if (shexp_gate_type_ == shexp_up_type_)
+    shared_gate_done = be.matvec_gate_silu(
+        shexp_gate_type_, s.sg->data(),
+        static_cast<const uint8_t*>(s.sg->data()) + shexp_gate_bytes_, h,
+        n_ff_shared_, x, n_embd_);
+  if (!shared_gate_done) {
+    be.matvec_device(shexp_gate_type_, s.sg->data(), x, gate, n_ff_shared_, n_embd_);
+    be.matvec_device(shexp_up_type_,
+                     static_cast<const uint8_t*>(s.sg->data()) + shexp_gate_bytes_, x, up,
+                     n_ff_shared_, n_embd_);
+    be.silu_mul(gate, up, h, n_ff_shared_);
+  }
   be.matvec_device(shexp_down_type_, s.sd->data(), h, s.sout->data(), n_embd_, n_ff_shared_);
   be.matvec_device(GGMLType::F32, s.shexp_gate->data(), x, s.sdot->data(), 1, n_embd_);
+}
+
+bool MoeLayer::forward_shared_async(Backend& be, const float* x) const {
+  Scratch& s = scratch_;
+  if (s.be != &be) {
+    s = Scratch{};
+    s.be = &be;
+  }
+  if (s.batch > 1) {
+    s.gate.reset(); s.up.reset(); s.down.reset(); s.h.reset();
+    s.out.reset(); s.sout.reset(); s.wo.reset(); s.wt.reset();
+    s.rlogits.reset(); s.sh_gate.reset(); s.sh_up.reset(); s.sh_h.reset();
+    s.sh_dot.reset(); s.w.reset(); s.dx.reset();
+    s.batch = 0;
+  }
+  upload_shexp(be);
+  if (!s.shexp_packed || x == nullptr || !be.is_device_addressable(x)) return false;
+  if (shexp_gate_type_ != GGMLType::Q8_0 || shexp_up_type_ != GGMLType::Q8_0 ||
+      shexp_down_type_ != GGMLType::Q8_0)
+    return false;
+  if (s.shexp_async_active) return true;
+  if (!s.shexp_gate) {
+    s.shexp_gate = be.alloc(static_cast<uint64_t>(n_embd_) * sizeof(float));
+    be.copy_to_device(s.shexp_gate->data(), gate_inp_shexp_,
+                      static_cast<uint64_t>(n_embd_) * sizeof(float));
+  }
+  ensure(be, s.sdot, sizeof(float));
+  ensure(be, s.par_gate, 4 * static_cast<uint64_t>(n_ff_shared_) * sizeof(float));
+  ensure(be, s.par_h, static_cast<uint64_t>(n_ff_shared_) * sizeof(float));
+  ensure(be, s.sout, static_cast<uint64_t>(n_embd_) * sizeof(float));
+  if (!s.shexp_bar) {
+    s.shexp_bar = be.alloc(64);
+    uint32_t z[16] = {};
+    be.copy_to_device(s.shexp_bar->data(), z, sizeof(z));
+  }
+  uint32_t token = 0;
+  const uint32_t epoch = ++s.shexp_epoch;
+  if (be.shared_expert_async(
+          s.sg->data(),
+          static_cast<const uint8_t*>(s.sg->data()) + shexp_gate_bytes_,
+          s.sd->data(), x, s.par_gate->data(), s.sout->data(),
+          s.shexp_bar->data(), epoch, (uint32_t)n_embd_, (uint32_t)n_ff_shared_,
+          (uint32_t)n_embd_, &token)) {
+    s.shexp_token = token;
+    s.shexp_async_active = true;
+    s.shexp_fused_active = true;
+    return true;
+  }
+  float* gate = static_cast<float*>(s.par_gate->data());
+  float* up = gate + n_ff_shared_;
+  if (!be.matvec_fused2_async(
+          shexp_gate_type_, s.sg->data(), gate, n_ff_shared_,
+          static_cast<const uint8_t*>(s.sg->data()) + shexp_gate_bytes_, up,
+          n_ff_shared_, x, n_embd_, &token))
+    return false;
+  s.shexp_token = token;
+  s.shexp_async_active = true;
+  s.shexp_fused_active = false;
+  return true;
+}
+
+void MoeLayer::compute_shared_host(Backend& be, const float* x) const {
+  Scratch& s = scratch_;
+  if (s.be != &be) {
+    s = Scratch{};
+    s.be = &be;
+  }
+  ensure(be, s.par_gate, 2 * static_cast<uint64_t>(n_ff_shared_) * sizeof(float));
+  ensure(be, s.par_h, static_cast<uint64_t>(n_ff_shared_) * sizeof(float));
+  ensure(be, s.sout, static_cast<uint64_t>(n_embd_) * sizeof(float));
+  ensure(be, s.sdot, sizeof(float));
+  float* gate = static_cast<float*>(s.par_gate->data());
+  float* up = gate + n_ff_shared_;
+  float* h = static_cast<float*>(s.par_h->data());
+  be.matvec_device(shexp_gate_type_, shexp_gate_, x, gate, n_ff_shared_, n_embd_);
+  be.matvec_device(shexp_up_type_, shexp_up_, x, up, n_ff_shared_, n_embd_);
+  be.silu_mul(gate, up, h, n_ff_shared_);
+  be.matvec_device(shexp_down_type_, shexp_down_, h,
+                   static_cast<float*>(s.sout->data()), n_embd_, n_ff_shared_);
+  be.matvec_device(GGMLType::F32, gate_inp_shexp_, x,
+                   static_cast<float*>(s.sdot->data()), 1, n_embd_);
+}
+
+const float* MoeLayer::forward_q4_gpu_hybrid(Backend& be, const void* const* slots,
+                                             const ExpertSelection& sel, const float* x,
+                                             const uint32_t* reduce_order) const {
+  Scratch& s = scratch_;
+  if (s.be != &be) {
+    s = Scratch{};
+    s.be = &be;
+  }
+  if (s.batch > 1) {
+    s.gate.reset(); s.up.reset(); s.down.reset(); s.h.reset();
+    s.out.reset(); s.sout.reset(); s.wo.reset(); s.wt.reset();
+    s.rlogits.reset(); s.sh_gate.reset(); s.sh_up.reset(); s.sh_h.reset();
+    s.sh_dot.reset(); s.w.reset(); s.dx.reset();
+    s.batch = 0;
+  }
+  const uint32_t k = sel.n;
+  if (k == 0 || k > kMaxExpertsUsed) return nullptr;
+  if (be.packed_q4_gpu_experts(k) != k) return nullptr;
+  ensure(be, s.gate, 2 * static_cast<uint64_t>(k) * n_ff_ * sizeof(float));
+  ensure(be, s.h, static_cast<uint64_t>(k) * n_ff_ * sizeof(float));
+  ensure(be, s.down, static_cast<uint64_t>(k) * n_embd_ * sizeof(float));
+  ensure(be, s.out, static_cast<uint64_t>(n_embd_) * sizeof(float));
+  ensure(be, s.sout, static_cast<uint64_t>(n_embd_) * sizeof(float));
+  float* gate_base = static_cast<float*>(s.gate->data());
+  float* h_base = static_cast<float*>(s.h->data());
+  float* down_base = static_cast<float*>(s.down->data());
+  constexpr uint64_t kMatPacked = 622592ull;
+  const void* packed_slots[kMaxExpertsUsed];
+  for (uint32_t i = 0; i < k; ++i)
+    packed_slots[i] = static_cast<const uint8_t*>(slots[i]);
+
+  uint32_t token = 0;
+  if (!be.routed_q4_gateup_async(packed_slots, k, x, gate_base, n_ff_, n_embd_, &token))
+    return nullptr;
+  if (!be.wait_async(token))
+    throw std::runtime_error("kllm: routed q4 gate/up wait failed");
+  be.invalidate_host_range(gate_base,
+                           2 * static_cast<uint64_t>(k) * n_ff_ * sizeof(float));
+
+  float* g = gate_base;
+  float* u = g + static_cast<size_t>(k) * n_ff_;
+  be.silu_mul(g, u, h_base, static_cast<uint64_t>(k) * n_ff_);
+  const void* down_slots[kMaxExpertsUsed];
+  for (uint32_t i = 0; i < k; ++i)
+    down_slots[i] = static_cast<const uint8_t*>(slots[i]) + 2ull * kMatPacked;
+  if (!be.routed_q5_down_packed(down_slots, k, h_base, down_base, n_embd_, n_ff_))
+    return nullptr;
+  return forward_reduce(be, sel, x, nullptr, reduce_order, false);
+}
+
+const float* MoeLayer::forward_q5_gpu_hybrid(Backend& be, const void* const* slots,
+                                             const ExpertSelection& sel, const float* x,
+                                             const uint32_t* reduce_order) const {
+  Scratch& s = scratch_;
+  if (s.be != &be) {
+    s = Scratch{};
+    s.be = &be;
+  }
+  if (s.batch > 1) {
+    s.gate.reset(); s.up.reset(); s.down.reset(); s.h.reset();
+    s.out.reset(); s.sout.reset(); s.wo.reset(); s.wt.reset();
+    s.rlogits.reset(); s.sh_gate.reset(); s.sh_up.reset(); s.sh_h.reset();
+    s.sh_dot.reset(); s.w.reset(); s.dx.reset();
+    s.batch = 0;
+  }
+  const uint32_t k = sel.n;
+  if (k == 0 || k > kMaxExpertsUsed) return nullptr;
+  ensure(be, s.gate, 2 * static_cast<uint64_t>(k) * n_ff_ * sizeof(float));
+  ensure(be, s.h, static_cast<uint64_t>(k) * n_ff_ * sizeof(float));
+  ensure(be, s.down, static_cast<uint64_t>(k) * n_embd_ * sizeof(float));
+  ensure(be, s.out, static_cast<uint64_t>(n_embd_) * sizeof(float));
+  ensure(be, s.sout, static_cast<uint64_t>(n_embd_) * sizeof(float));
+  float* gate_base = static_cast<float*>(s.gate->data());
+  float* h_base = static_cast<float*>(s.h->data());
+  float* down_base = static_cast<float*>(s.down->data());
+  constexpr uint64_t kMatRaw = 720896ull;
+  constexpr uint64_t kPackedMat = 753664ull;
+  constexpr uint64_t kRawDownOff = 2ull * kPackedMat;
+  const void* packed_slots[kMaxExpertsUsed];
+  for (uint32_t i = 0; i < k; ++i)
+    packed_slots[i] = static_cast<const uint8_t*>(slots[i]);
+
+  uint32_t kg = be.packed_q4_gpu_experts(k);
+  if (kg > k) kg = k;
+  if (kg != k) return nullptr;
+  float* g = gate_base;
+  float* u = g + static_cast<size_t>(k) * n_ff_;
+  bool full_gpu = true;
+  bool gpu_split = false;
+  uint32_t token = 0;
+  void* gtmp = nullptr;
+  if (full_gpu) {
+    if (!be.routed_q5_gateup_async(packed_slots, k, x, gate_base, n_ff_, n_embd_, &token))
+      return nullptr;
+    if (!be.wait_async(token))
+      throw std::runtime_error("kllm: routed q5 gate/up wait failed");
+    be.invalidate_host_range(gate_base,
+                             2 * static_cast<uint64_t>(k) * n_ff_ * sizeof(float));
+  } else if (kg > 0) {
+    const uint64_t gtmp_bytes = 2 * static_cast<uint64_t>(kg) * n_ff_ * sizeof(float);
+    if (s.down && s.down->size() >= gtmp_bytes) {
+      gtmp = s.down->data();
+    } else {
+      ensure(be, s.par_gate, gtmp_bytes);
+      gtmp = s.par_gate->data();
+    }
+    gpu_split = be.routed_q5_gateup_async(packed_slots, kg, x, gtmp, n_ff_,
+                                          n_embd_, &token);
+    if (!gpu_split) kg = 0;
+  }
+
+  auto cpu_gates = [&](uint32_t begin, uint32_t count) -> bool {
+    if (count == 0) return true;
+    const uint8_t* lo = nullptr;
+    const uint8_t* gp[kMaxExpertsUsed];
+    const uint8_t* up[kMaxExpertsUsed];
+    for (uint32_t i = 0; i < count; ++i) {
+      const uint8_t* base = static_cast<const uint8_t*>(slots[begin + i]);
+      gp[i] = base;
+      up[i] = base + kMatRaw;
+      if (lo == nullptr || base < lo) lo = base;
+    }
+    uint32_t wg[kMaxExpertsUsed], wu[kMaxExpertsUsed], xoff[kMaxExpertsUsed];
+    for (uint32_t i = 0; i < count; ++i) {
+      const uint64_t og = (uint64_t)(gp[i] - lo);
+      const uint64_t ou = (uint64_t)(up[i] - lo);
+      if (og > UINT32_MAX || ou > UINT32_MAX) return false;
+      wg[i] = (uint32_t)og;
+      wu[i] = (uint32_t)ou;
+      xoff[i] = 0;
+    }
+    if (!be.matvec_group_cpu(gate_type_, lo, wg, x, xoff, count,
+                             gate_base + static_cast<size_t>(begin) * n_ff_,
+                             n_ff_, n_embd_))
+      return false;
+    return be.matvec_group_cpu(up_type_, lo, wu, x, xoff, count,
+                               gate_base + static_cast<size_t>(k + begin) * n_ff_,
+                               n_ff_, n_embd_);
+  };
+
+  if (!full_gpu) {
+    const uint32_t cpu_begin = gpu_split ? kg : 0;
+    if (!cpu_gates(cpu_begin, k - cpu_begin))
+      return nullptr;
+    if (gpu_split) {
+      if (!be.wait_async(token))
+        throw std::runtime_error("kllm: routed q5 gate/up wait failed");
+      be.invalidate_host_range(gtmp,
+                               2 * static_cast<uint64_t>(kg) * n_ff_ * sizeof(float));
+      const size_t rbytes = static_cast<size_t>(n_ff_) * sizeof(float);
+      for (uint32_t j = 0; j < kg; ++j) {
+        std::memcpy(gate_base + static_cast<size_t>(j) * n_ff_,
+                    static_cast<const float*>(gtmp) + static_cast<size_t>(j) * n_ff_,
+                    rbytes);
+        std::memcpy(gate_base + static_cast<size_t>(k + j) * n_ff_,
+                    static_cast<const float*>(gtmp) +
+                        static_cast<size_t>(kg + j) * n_ff_,
+                    rbytes);
+      }
+    }
+  }
+
+  be.silu_mul(g, u, h_base, static_cast<uint64_t>(k) * n_ff_);
+  const uint8_t* down_slots[kMaxExpertsUsed];
+  const uint8_t* lo = nullptr;
+  for (uint32_t i = 0; i < k; ++i) {
+    down_slots[i] = static_cast<const uint8_t*>(slots[i]) + kRawDownOff;
+    if (lo == nullptr || down_slots[i] < lo) lo = down_slots[i];
+  }
+  uint32_t w_off[kMaxExpertsUsed];
+  uint32_t x_off[kMaxExpertsUsed];
+  bool groupable = true;
+  for (uint32_t i = 0; i < k; ++i) {
+    const uint64_t off = (uint64_t)(down_slots[i] - lo);
+    if (off > UINT32_MAX) { groupable = false; break; }
+    w_off[i] = (uint32_t)off;
+    x_off[i] = i * n_ff_ * static_cast<uint32_t>(sizeof(float));
+  }
+  if (groupable) {
+    be.matvec_group(down_type_, lo, w_off, h_base, x_off, k, down_base, n_embd_, n_ff_);
+  } else {
+    for (uint32_t i = 0; i < k; ++i)
+      be.matvec_device(down_type_, down_slots[i],
+                       h_base + static_cast<size_t>(i) * n_ff_,
+                       down_base + static_cast<size_t>(i) * n_embd_,
+                       n_embd_, n_ff_);
+  }
+  const float* ret = forward_reduce(be, sel, x, nullptr, reduce_order, false);
+  return ret;
 }
 
 const float* MoeLayer::forward_reduce(Backend& be, const ExpertSelection& sel, const float* x,
@@ -882,15 +1264,43 @@ const float* MoeLayer::forward_reduce(Backend& be, const ExpertSelection& sel, c
   float* h = static_cast<float*>(s.h->data());
   const float* dx = be.is_device_addressable(x) ? x : static_cast<const float*>(s.dx->data());
 
+  const bool async_gate = !shared_ready && s.shexp_async_active;
   be.weighted_sum(static_cast<const float*>(s.down->data()), sel.weights, sel.n, n_embd_,
                   static_cast<float*>(s.out->data()), reduce_order);
 
-  if (!shared_ready) {
-    be.matvec_device(shexp_gate_type_, s.sg->data(), dx, g, n_ff_shared_, n_embd_);
-    be.matvec_device(shexp_up_type_,
-                     static_cast<const uint8_t*>(s.sg->data()) + shexp_gate_bytes_,
-                     dx, u, n_ff_shared_, n_embd_);
-    be.silu_mul(g, u, h, n_ff_shared_);
+  if (async_gate) {
+    if (!be.wait_async(s.shexp_token))
+      throw std::runtime_error("kllm: shared expert wait failed");
+    s.shexp_async_active = false;
+    if (s.shexp_fused_active) {
+      s.shexp_fused_active = false;
+      be.invalidate_host_range(s.sout->data(),
+                               static_cast<uint64_t>(n_embd_) * sizeof(float));
+    } else {
+      be.invalidate_host_range(s.par_gate->data(),
+                               2 * static_cast<uint64_t>(n_ff_shared_) * sizeof(float));
+      float* sg = static_cast<float*>(s.par_gate->data());
+      float* su = sg + n_ff_shared_;
+      float* sh = static_cast<float*>(s.par_h->data());
+      be.silu_mul(sg, su, sh, n_ff_shared_);
+      be.matvec_device(shexp_down_type_, s.sd->data(), sh, s.sout->data(), n_embd_,
+                       n_ff_shared_);
+    }
+    be.matvec_device(GGMLType::F32, s.shexp_gate->data(), dx, s.sdot->data(), 1, n_embd_);
+  } else if (!shared_ready) {
+    bool shared_gate_done = false;
+    if (shexp_gate_type_ == shexp_up_type_)
+      shared_gate_done = be.matvec_gate_silu(
+          shexp_gate_type_, s.sg->data(),
+          static_cast<const uint8_t*>(s.sg->data()) + shexp_gate_bytes_, h,
+          n_ff_shared_, dx, n_embd_);
+    if (!shared_gate_done) {
+      be.matvec_device(shexp_gate_type_, s.sg->data(), dx, g, n_ff_shared_, n_embd_);
+      be.matvec_device(shexp_up_type_,
+                       static_cast<const uint8_t*>(s.sg->data()) + shexp_gate_bytes_,
+                       dx, u, n_ff_shared_, n_embd_);
+      be.silu_mul(g, u, h, n_ff_shared_);
+    }
     be.matvec_device(shexp_down_type_, s.sd->data(), h, s.sout->data(), n_embd_, n_ff_shared_);
     be.matvec_device(GGMLType::F32, s.shexp_gate->data(), dx, s.sdot->data(), 1, n_embd_);
   }

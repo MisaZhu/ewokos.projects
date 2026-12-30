@@ -5,6 +5,8 @@
 #include <fstream>
 #include <sstream>
 #include <stdexcept>
+#include <cstring>
+#include <thread>
 
 namespace kllm {
 
@@ -87,6 +89,23 @@ std::vector<uint32_t> parse_layers(const std::string& v) {
   }
   if (out.empty()) bad("pool_layers is empty");
   return out;
+}
+
+constexpr uint64_t kPackedQ4Mat = 622592ull;
+constexpr uint64_t kPackedQ5Mat = 753664ull;
+constexpr uint64_t kPackedQ6DownMat = 1122304ull;
+constexpr uint64_t kPackedQ8GateMat = 1114112ull;
+uint64_t packed_q4_slot_bytes(const ExpertEntry& e) {
+  (void)e;
+  return 2ull * kPackedQ4Mat + kPackedQ5Mat;
+}
+uint64_t packed_q5_slot_bytes(const ExpertEntry& e) {
+  (void)e;
+  return 2ull * kPackedQ5Mat + kPackedQ6DownMat;
+}
+uint64_t packed_down_q5_slot_bytes(const ExpertEntry& e) {
+  (void)e;
+  return 2ull * kPackedQ8GateMat + kPackedQ5Mat;
 }
 
 std::vector<std::pair<uint32_t, double>> parse_shares(const std::string& v) {
@@ -178,13 +197,29 @@ ExpertPool::ExpertPool(const TensorIndex& index, const PoolConfig& cfg)
     : index_(index), cfg_(cfg) {
   decay_ = std::pow(0.5, 1.0 / cfg_.hot_half_life);
   layers_.resize(index_.moe_layers());
+  expert_count_.assign(layers_.size(), 0);
+  for (const ExpertEntry& e : index_.experts())
+    if (e.layer < expert_count_.size()) ++expert_count_[e.layer];
+  packed_q4_.assign(layers_.size(), false);
+  packed_q5_.assign(layers_.size(), false);
+  packed_down_q5_.assign(layers_.size(), false);
+  for (uint32_t l : cfg_.packed_q4_layers)
+    if (l < packed_q4_.size()) packed_q4_[l] = true;
+  for (uint32_t l : cfg_.packed_q5_layers)
+    if (l < packed_q5_.size()) packed_q5_[l] = true;
+  for (uint32_t l : cfg_.packed_down_q5_layers)
+    if (l < packed_down_q5_.size()) packed_down_q5_[l] = true;
   if (cfg_.pool_bytes == 0) return;
 
   // Bytes each layer would need for all of its experts, used to split whatever
   // the explicit shares leave over.
   std::vector<uint64_t> want(layers_.size(), 0);
   for (const ExpertEntry& e : index_.experts()) {
-    if (e.layer < want.size()) want[e.layer] += e.total_bytes();
+    if (e.layer < want.size())
+      want[e.layer] += packed_q5_[e.layer] ? packed_q5_slot_bytes(e)
+                       : (packed_q4_[e.layer] ? packed_q4_slot_bytes(e)
+                          : (packed_down_q5_[e.layer] ? packed_down_q5_slot_bytes(e)
+                                                     : e.total_bytes()));
   }
 
   std::vector<uint32_t> pool_layers = cfg_.layers;
@@ -298,6 +333,79 @@ void* ExpertPool::storage(uint32_t layer) const {
                                                         : nullptr;
 }
 
+bool ExpertPool::layer_packed_q4(uint32_t layer) const {
+  return layer < packed_q4_.size() && packed_q4_[layer];
+}
+bool ExpertPool::layer_packed_q5(uint32_t layer) const {
+  return layer < packed_q5_.size() && packed_q5_[layer];
+}
+bool ExpertPool::layer_packed_down_q5(uint32_t layer) const {
+  return layer < packed_down_q5_.size() && packed_down_q5_[layer];
+}
+
+bool ExpertPool::layer_full(uint32_t layer) const {
+  std::lock_guard<std::mutex> lock(mu_);
+  if (layer >= layers_.size() || expert_count_[layer] == 0) return false;
+  return layers_[layer].entries.size() >= expert_count_[layer];
+}
+
+bool ExpertPool::all_ready(uint32_t layer) const {
+  std::lock_guard<std::mutex> lock(mu_);
+  if (layer >= layers_.size() || !layers_[layer].arena) return false;
+  uint32_t want = 0;
+  for (const ExpertEntry& e : index_.experts())
+    if (e.layer == layer) ++want;
+  uint32_t ready = 0;
+  for (const auto& kv : layers_[layer].entries)
+    if (kv.second.ready) ++ready;
+  return want != 0 && ready == want;
+}
+
+void ExpertPool::repack_q4_layer(uint32_t layer,
+                                 void (*pack_fn)(const uint8_t*, uint8_t*)) {
+  std::lock_guard<std::mutex> lock(mu_);
+  if (layer >= layers_.size() || !layers_[layer].arena)
+    return;
+  const bool packed = (layer < packed_q4_.size() && packed_q4_[layer]) ||
+                      (layer < packed_q5_.size() && packed_q5_[layer]) ||
+                      (layer < packed_down_q5_.size() && packed_down_q5_[layer]);
+  if (!packed) return;
+  uint8_t* base = layers_[layer].arena->base();
+  struct Job { const uint8_t* src; uint8_t* dst; uint64_t raw; };
+  std::vector<Job> jobs;
+  jobs.reserve(layers_[layer].entries.size());
+  for (const auto& kv : layers_[layer].entries) {
+    if (!kv.second.ready) continue;
+    const uint32_t expert = kv.first & 0xffffu;
+    const ExpertEntry& e = index_.expert(layer, expert);
+    const uint64_t raw = e.total_bytes();
+    if (raw == 0 || kv.second.bytes < raw) continue;
+    jobs.push_back(Job{base + kv.second.offset, base + kv.second.offset, raw});
+  }
+  if (jobs.empty()) return;
+  unsigned nt = static_cast<unsigned>(std::thread::hardware_concurrency());
+  if (nt == 0) nt = 4;
+  if (nt > 8) nt = 8;
+  if (jobs.size() < (size_t)nt) nt = (unsigned)jobs.size();
+  auto work = [&](unsigned tid, unsigned nthreads) {
+    std::vector<uint8_t> tmp;
+    for (size_t i = tid; i < jobs.size(); i += nthreads) {
+      tmp.resize((size_t)jobs[i].raw);
+      std::memcpy(tmp.data(), jobs[i].src, (size_t)jobs[i].raw);
+      pack_fn(tmp.data(), jobs[i].dst);
+    }
+  };
+  if (nt <= 1) {
+    work(0, 1);
+  } else {
+    std::vector<std::thread> th;
+    th.reserve(nt - 1);
+    for (unsigned i = 1; i < nt; ++i) th.emplace_back(work, i, nt);
+    work(0, nt);
+    for (auto& t : th) t.join();
+  }
+}
+
 void ExpertPool::rebind_storage(uint32_t layer, void* base) {
   std::lock_guard<std::mutex> lock(mu_);
   if (layer >= layers_.size() || !layers_[layer].arena) return;
@@ -340,7 +448,14 @@ uint64_t ExpertPool::span(uint32_t layer) const {
 }
 
 uint64_t ExpertPool::slot_bytes(uint32_t layer, uint32_t expert) const {
-  const uint64_t n = index_.expert(layer, expert).total_bytes();
+  const ExpertEntry& e = index_.expert(layer, expert);
+  const uint64_t n = (layer < packed_q5_.size() && packed_q5_[layer])
+                         ? packed_q5_slot_bytes(e)
+                         : ((layer < packed_q4_.size() && packed_q4_[layer])
+                                ? packed_q4_slot_bytes(e)
+                                : ((layer < packed_down_q5_.size() && packed_down_q5_[layer])
+                                       ? packed_down_q5_slot_bytes(e)
+                                       : e.total_bytes()));
   return (n + Arena::kAlign - 1) / Arena::kAlign * Arena::kAlign;
 }
 

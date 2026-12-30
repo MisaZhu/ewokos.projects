@@ -9,8 +9,10 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
-#if defined(__aarch64__) && defined(__ARM_FEATURE_DOTPROD)
+#if defined(__aarch64__)
 #include <arm_neon.h>
+#endif
+#if defined(__aarch64__) && defined(__ARM_FEATURE_DOTPROD)
 #include <pthread.h>
 #include <sched.h>
 #include <unistd.h>
@@ -18,8 +20,12 @@
 #endif
 
 #include "kllm/iquant_tables.hpp"
+#include "kllm/ops.hpp"
 #include "kllm/q4k_layout.hpp"
 
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC optimize("O3")
+#endif
 namespace kllm {
 
 int g_cpu_matvec_threads = 0;
@@ -493,17 +499,97 @@ struct Q8KBlock { float d; int8_t qs[256]; int16_t bsums[16]; };
 
 void quantize_row_q8_0(const float* x, Q8_0Block* y, uint64_t k) {
   for (uint64_t i = 0; i < k / 32; ++i) {
+#if defined(__aarch64__)
+    const float* xb = x + i * 32;
+    float32x4_t mx = vdupq_n_f32(0.0f);
+    for (int j = 0; j < 32; j += 8) {
+      mx = vmaxq_f32(mx, vabsq_f32(vld1q_f32(xb + j)));
+      mx = vmaxq_f32(mx, vabsq_f32(vld1q_f32(xb + j + 4)));
+    }
+    const float amax = vmaxvq_f32(mx);
+    const float d = amax / 127.0f;
+    const float id = d ? 1.0f / d : 0.0f;
+    y[i].d = half_to_float(float_to_half(d));
+    const float32x4_t vid = vdupq_n_f32(id);
+    int16x8_t s0, s1;
+    {
+      const int32x4_t q0 = vcvtaq_s32_f32(vmulq_f32(vld1q_f32(xb), vid));
+      const int32x4_t q1 = vcvtaq_s32_f32(vmulq_f32(vld1q_f32(xb + 4), vid));
+      const int32x4_t q2 = vcvtaq_s32_f32(vmulq_f32(vld1q_f32(xb + 8), vid));
+      const int32x4_t q3 = vcvtaq_s32_f32(vmulq_f32(vld1q_f32(xb + 12), vid));
+      s0 = vcombine_s16(vmovn_s32(q0), vmovn_s32(q1));
+      s1 = vcombine_s16(vmovn_s32(q2), vmovn_s32(q3));
+    }
+    vst1q_s8(y[i].qs, vcombine_s8(vmovn_s16(s0), vmovn_s16(s1)));
+    {
+      const int32x4_t q0 = vcvtaq_s32_f32(vmulq_f32(vld1q_f32(xb + 16), vid));
+      const int32x4_t q1 = vcvtaq_s32_f32(vmulq_f32(vld1q_f32(xb + 20), vid));
+      const int32x4_t q2 = vcvtaq_s32_f32(vmulq_f32(vld1q_f32(xb + 24), vid));
+      const int32x4_t q3 = vcvtaq_s32_f32(vmulq_f32(vld1q_f32(xb + 28), vid));
+      s0 = vcombine_s16(vmovn_s32(q0), vmovn_s32(q1));
+      s1 = vcombine_s16(vmovn_s32(q2), vmovn_s32(q3));
+    }
+    vst1q_s8(y[i].qs + 16, vcombine_s8(vmovn_s16(s0), vmovn_s16(s1)));
+#else
     float amax = 0.0f;
     for (int j = 0; j < 32; ++j) amax = std::max(amax, std::fabs(x[i * 32 + j]));
     const float d = amax / 127.0f;
     const float id = d ? 1.0f / d : 0.0f;
     y[i].d = half_to_float(float_to_half(d));
     for (int j = 0; j < 32; ++j) y[i].qs[j] = static_cast<int8_t>(std::round(x[i * 32 + j] * id));
+#endif
   }
 }
 
 void quantize_row_q8_k(const float* x, Q8KBlock* y, uint64_t k) {
   for (uint64_t i = 0; i < k / 256; ++i) {
+#if defined(__aarch64__) && defined(__ARM_FEATURE_DOTPROD)
+    const float* xb = x + i * 256;
+    float32x4_t vpmax0 = vdupq_n_f32(0.0f), vpmax1 = vdupq_n_f32(0.0f);
+    float32x4_t vnmin0 = vdupq_n_f32(0.0f), vnmin1 = vdupq_n_f32(0.0f);
+    for (int j = 0; j < 256; j += 8) {
+      const float32x4_t xv0 = vld1q_f32(xb + j);
+      const float32x4_t xv1 = vld1q_f32(xb + j + 4);
+      vpmax0 = vmaxq_f32(vpmax0, xv0);
+      vpmax1 = vmaxq_f32(vpmax1, xv1);
+      vnmin0 = vminq_f32(vnmin0, xv0);
+      vnmin1 = vminq_f32(vnmin1, xv1);
+    }
+    const float pos = vmaxvq_f32(vmaxq_f32(vpmax0, vpmax1));
+    const float neg = vminvq_f32(vminq_f32(vnmin0, vnmin1));
+    if (pos == 0.0f && neg == 0.0f) {
+      y[i].d = 0.0f;
+      std::memset(y[i].qs, 0, 256);
+      std::memset(y[i].bsums, 0, sizeof(y[i].bsums));
+      continue;
+    }
+    float max;
+    if (pos > -neg) {
+      max = pos;
+    } else if (-neg > pos) {
+      max = neg;
+    } else {
+      const float amax = pos;
+      max = 0.0f;
+      for (int j = 0; j < 256; ++j) {
+        if (std::fabs(xb[j]) == amax) { max = xb[j]; break; }
+      }
+    }
+    const float iscale = -127.0f / max;
+    const float32x4_t vis = vdupq_n_f32(iscale);
+    for (int j = 0; j < 256; j += 16) {
+      const int32x4_t i0 = vcvtaq_s32_f32(vmulq_f32(vis, vld1q_f32(xb + j)));
+      const int32x4_t i1 = vcvtaq_s32_f32(vmulq_f32(vis, vld1q_f32(xb + j + 4)));
+      const int32x4_t i2 = vcvtaq_s32_f32(vmulq_f32(vis, vld1q_f32(xb + j + 8)));
+      const int32x4_t i3 = vcvtaq_s32_f32(vmulq_f32(vis, vld1q_f32(xb + j + 12)));
+      int16x8_t s01 = vcombine_s16(vmovn_s32(i0), vmovn_s32(i1));
+      int16x8_t s23 = vcombine_s16(vmovn_s32(i2), vmovn_s32(i3));
+      int8x16_t b = vcombine_s8(vmovn_s16(s01), vmovn_s16(s23));
+      vst1q_s8(y[i].qs + j, b);
+      y[i].bsums[j / 16] = static_cast<int16_t>(vaddlvq_s8(b));
+    }
+    y[i].d = 1.0f / iscale;
+#else
     float max = 0.0f, amax = 0.0f;
     for (int j = 0; j < 256; ++j) {
       float ax = std::fabs(x[i * 256 + j]);
@@ -514,6 +600,7 @@ void quantize_row_q8_k(const float* x, Q8KBlock* y, uint64_t k) {
     for (int j = 0; j < 256; ++j) y[i].qs[j] = static_cast<int8_t>(std::min(127, static_cast<int>(std::lround(iscale * x[i * 256 + j]))));
     for (int j = 0; j < 16; ++j) { int s = 0; for (int ii = 0; ii < 16; ++ii) s += y[i].qs[j * 16 + ii]; y[i].bsums[j] = static_cast<int16_t>(s); }
     y[i].d = 1.0f / iscale;
+#endif
   }
 }
 
@@ -648,6 +735,7 @@ static inline void cpu_pause() {
   __asm__ volatile("yield" ::: "memory");
 }
 
+
 static std::atomic<uint64_t> g_mv_ns{0};
 static std::atomic<uint64_t> g_mv_quant_ns{0};
 static std::atomic<uint64_t> g_mv_calls{0};
@@ -657,6 +745,29 @@ static inline uint64_t mv_now_ns() {
   return static_cast<uint64_t>(
       std::chrono::duration_cast<std::chrono::nanoseconds>(
           std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+
+struct RowCursor {
+  std::atomic<uint64_t> next{0};
+};
+
+static inline uint64_t row_chunk(uint64_t units) {
+  uint64_t c = units >> 8;
+  if (c < 1) c = 1;
+  if (c > 64) c = 64;
+  return c;
+}
+
+static inline bool next_row_range(RowCursor* cur, uint64_t units,
+                                  uint64_t* r0, uint64_t* r1) {
+  const uint64_t chunk = row_chunk(units);
+  const uint64_t start = cur->next.fetch_add(chunk, std::memory_order_relaxed);
+  if (start >= units) return false;
+  uint64_t end = start + chunk;
+  if (end > units) end = units;
+  *r0 = start;
+  *r1 = end;
+  return true;
 }
 
 class RowPool {
@@ -674,12 +785,12 @@ class RowPool {
     }
     fn_ = fn;
     arg_ = arg;
-    done_.store(0, std::memory_order_release);
-    seq_.fetch_add(1, std::memory_order_release);
+    const uint64_t round = ++round_;
+    for (int i = 1; i < nthreads_; ++i)
+      go_[i].v.store(round, std::memory_order_release);
     fn(arg, 0, nthreads_);
-    while (done_.load(std::memory_order_acquire) <
-           static_cast<uint64_t>(nthreads_ - 1)) {
-      cpu_pause();
+    for (int i = 1; i < nthreads_; ++i) {
+      while (done_[i].v.load(std::memory_order_acquire) != round) cpu_pause();
     }
   }
 
@@ -687,6 +798,9 @@ class RowPool {
   struct WorkerArg {
     RowPool* pool;
     int tid;
+  };
+  struct alignas(64) Flag {
+    std::atomic<uint64_t> v{0};
   };
   static constexpr int kMaxThreads = 16;
 
@@ -722,8 +836,10 @@ class RowPool {
                    g_mv_ns.load() / 1e6, g_mv_quant_ns.load() / 1e6);
     }
     stop_.store(true, std::memory_order_release);
-    seq_.fetch_add(1, std::memory_order_release);
-    for (int i = 1; i < total_; ++i) pthread_join(workers_[i], nullptr);
+    const uint64_t round = ++round_;
+    for (int i = 1; i < nthreads_; ++i)
+      go_[i].v.store(round, std::memory_order_release);
+    for (int i = 1; i < nthreads_; ++i) pthread_join(workers_[i], nullptr);
   }
 
   static void* worker_entry(void* p) {
@@ -735,24 +851,22 @@ class RowPool {
   void worker(int tid) {
     uint64_t seen = 0;
     for (;;) {
-      uint64_t s = seq_.load(std::memory_order_acquire);
-      while (s == seen) {
-        cpu_pause();
-        s = seq_.load(std::memory_order_acquire);
-      }
+      uint64_t s;
+      while ((s = go_[tid].v.load(std::memory_order_acquire)) == seen) cpu_pause();
       seen = s;
       if (stop_.load(std::memory_order_acquire)) break;
       fn_(arg_, tid, nthreads_);
-      done_.fetch_add(1, std::memory_order_release);
+      done_[tid].v.store(s, std::memory_order_release);
     }
   }
 
   int total_ = 1;
   int nthreads_ = 1;
+  uint64_t round_ = 0;
   pthread_t workers_[kMaxThreads];
   WorkerArg wargs_[kMaxThreads];
-  std::atomic<uint64_t> seq_{0};
-  std::atomic<uint64_t> done_{0};
+  Flag go_[kMaxThreads];
+  Flag done_[kMaxThreads];
   std::atomic<bool> stop_{false};
   Fn fn_ = nullptr;
   void* arg_ = nullptr;
@@ -964,33 +1078,52 @@ static inline void dot_q4_k_q8_k_arm_x2(const uint8_t* x0, const uint8_t* x1,
   *o1 = sumf1;
 }
 
-static inline float dot_q4_k_q8_k_arm_opt(const uint8_t* x, const Q8KBlock* y,
-                                         uint64_t n) {
+static inline float h2f_hw(uint16_t h) {
+#if defined(__aarch64__)
+  float f;
+  __asm__("fcvt %s0, %h1" : "=w"(f) : "w"(h));
+  return f;
+#else
+  return half_to_float(h);
+#endif
+}
+
+static inline __attribute__((always_inline)) float dot_q4_k_q8_k_arm_opt(
+    const uint8_t* x, const Q8KBlock* y, uint64_t n) {
   float sumf = 0.0f;
   const uint8x16_t m0f = vdupq_n_u8(0x0f);
   for (uint64_t i = 0; i < n / 256; ++i) {
     const uint8_t* blk = x + i * 144;
-    const float dw = half_to_float(read_le16(blk));
-    const float dminw = half_to_float(read_le16(blk + 2));
-    uint8_t sc[8], mn[8];
-    unpack_scales_k4(blk + 4, sc, mn);
+    const float dw = h2f_hw(read_le16(blk));
+    const float dminw = h2f_hw(read_le16(blk + 2));
+    uint32_t a, b, c;
+    __builtin_memcpy(&a, blk + 4, 4);
+    __builtin_memcpy(&b, blk + 8, 4);
+    __builtin_memcpy(&c, blk + 12, 4);
+    const uint32_t sc_lo4 = a & 0x3f3f3f3fu;
+    const uint32_t mn_lo4 = b & 0x3f3f3f3fu;
+    const uint32_t sc_hi4 = (c & 0x0f0f0f0fu) | (((a >> 6) & 0x03030303u) << 4);
+    const uint32_t mn_hi4 = ((c >> 4) & 0x0f0f0f0fu) | (((b >> 6) & 0x03030303u) << 4);
     const int16x8_t b0 = vld1q_s16(reinterpret_cast<const int16_t*>(&y[i].bsums[0]));
     const int16x8_t b1 = vld1q_s16(reinterpret_cast<const int16_t*>(&y[i].bsums[8]));
     const int16x8_t bp = vpaddq_s16(b0, b1);
-    const int16x8_t mn16 = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(mn)));
+    const uint64_t mn64 = (uint64_t)mn_lo4 | ((uint64_t)mn_hi4 << 32);
+    const int16x8_t mn16 = vreinterpretq_s16_u16(vmovl_u8(vcreate_u8(mn64)));
     const int32x4_t s0 = vmull_s16(vget_low_s16(bp), vget_low_s16(mn16));
     const int32x4_t s1 = vmull_s16(vget_high_s16(bp), vget_high_s16(mn16));
     const int sumi = vaddvq_s32(vaddq_s32(s0, s1));
     const uint8_t* q = blk + 16;
     const uint8_t* yq = reinterpret_cast<const uint8_t*>(y[i].qs);
     int32x4_t acc0 = vdupq_n_s32(0), acc1 = vdupq_n_s32(0);
+#pragma GCC unroll 4
     for (int j = 0; j < 4; ++j) {
-      const uint8x16_t yv0 = vld1q_u8(yq + j * 64);
-      const uint8x16_t yv1 = vld1q_u8(yq + j * 64 + 16);
-      const uint8x16_t yv2 = vld1q_u8(yq + j * 64 + 32);
-      const uint8x16_t yv3 = vld1q_u8(yq + j * 64 + 48);
-      const uint8x16_t q0v = vld1q_u8(q + j * 32);
-      const uint8x16_t q1v = vld1q_u8(q + j * 32 + 16);
+      const uint32_t scw = (j < 2) ? (sc_lo4 >> (16 * j)) : (sc_hi4 >> (16 * (j - 2)));
+      const int sce = (int)(scw & 0xffu), sco = (int)((scw >> 8) & 0xffu);
+      const uint8x16x4_t yv = vld1q_u8_x4(yq + j * 64);
+      const uint8x16x2_t qv = vld1q_u8_x2(q + j * 32);
+      const uint8x16_t yv0 = yv.val[0], yv1 = yv.val[1];
+      const uint8x16_t yv2 = yv.val[2], yv3 = yv.val[3];
+      const uint8x16_t q0v = qv.val[0], q1v = qv.val[1];
       const int8x16_t lo0 = vreinterpretq_s8_u8(vandq_u8(q0v, m0f));
       const int8x16_t lo1 = vreinterpretq_s8_u8(vandq_u8(q1v, m0f));
       const int8x16_t hi0 = vreinterpretq_s8_u8(vshrq_n_u8(q0v, 4));
@@ -999,12 +1132,10 @@ static inline float dot_q4_k_q8_k_arm_opt(const uint8_t* x, const Q8KBlock* y,
       const int8x16_t y1s = vreinterpretq_s8_u8(yv1);
       const int8x16_t y2s = vreinterpretq_s8_u8(yv2);
       const int8x16_t y3s = vreinterpretq_s8_u8(yv3);
-      acc0 = vmlaq_s32(acc0,
-          vdot_pair(vdupq_n_s32(0), lo0, y0s, lo1, y1s),
-          vdupq_n_s32(sc[2 * j]));
-      acc1 = vmlaq_s32(acc1,
-          vdot_pair(vdupq_n_s32(0), hi0, y2s, hi1, y3s),
-          vdupq_n_s32(sc[2 * j + 1]));
+      acc0 = vmlaq_n_s32(acc0,
+          vdot_pair(vdupq_n_s32(0), lo0, y0s, lo1, y1s), sce);
+      acc1 = vmlaq_n_s32(acc1,
+          vdot_pair(vdupq_n_s32(0), hi0, y2s, hi1, y3s), sco);
     }
     const int32x4_t acc = vaddq_s32(acc0, acc1);
     const float d = dw * y[i].d;
@@ -1012,6 +1143,145 @@ static inline float dot_q4_k_q8_k_arm_opt(const uint8_t* x, const Q8KBlock* y,
             (dminw * y[i].d) * static_cast<float>(sumi);
   }
   return sumf;
+}
+
+static inline __attribute__((always_inline)) float dot_q5_k_q8_k_arm_opt(
+    const uint8_t* x, const Q8KBlock* y, uint64_t n) {
+  float sumf = 0.0f;
+  const uint8x16_t m0f = vdupq_n_u8(0x0f);
+  const uint8x16_t b10 = vdupq_n_u8(0x10);
+  for (uint64_t i = 0; i < n / 256; ++i) {
+    const uint8_t* blk = x + i * 176;
+    const float dw = h2f_hw(read_le16(blk));
+    const float dminw = h2f_hw(read_le16(blk + 2));
+    uint32_t a, b, c;
+    __builtin_memcpy(&a, blk + 4, 4);
+    __builtin_memcpy(&b, blk + 8, 4);
+    __builtin_memcpy(&c, blk + 12, 4);
+    const uint32_t sc_lo4 = a & 0x3f3f3f3fu;
+    const uint32_t mn_lo4 = b & 0x3f3f3f3fu;
+    const uint32_t sc_hi4 = (c & 0x0f0f0f0fu) | (((a >> 6) & 0x03030303u) << 4);
+    const uint32_t mn_hi4 = ((c >> 4) & 0x0f0f0f0fu) | (((b >> 6) & 0x03030303u) << 4);
+    const int16x8_t bs0 = vld1q_s16(reinterpret_cast<const int16_t*>(&y[i].bsums[0]));
+    const int16x8_t bs1 = vld1q_s16(reinterpret_cast<const int16_t*>(&y[i].bsums[8]));
+    const int16x8_t bp = vpaddq_s16(bs0, bs1);
+    const uint64_t mn64 = (uint64_t)mn_lo4 | ((uint64_t)mn_hi4 << 32);
+    const int16x8_t mn16 = vreinterpretq_s16_u16(vmovl_u8(vcreate_u8(mn64)));
+    const int sumi = vaddvq_s32(vaddq_s32(
+        vmull_s16(vget_low_s16(bp), vget_low_s16(mn16)),
+        vmull_s16(vget_high_s16(bp), vget_high_s16(mn16))));
+    const uint8_t* qh = blk + 16;
+    const uint8_t* ql = blk + 48;
+    const uint8_t* yq = reinterpret_cast<const uint8_t*>(y[i].qs);
+    const uint8x16_t qh0 = vld1q_u8(qh);
+    const uint8x16_t qh1 = vld1q_u8(qh + 16);
+    int32x4_t acc0 = vdupq_n_s32(0), acc1 = vdupq_n_s32(0);
+#pragma GCC unroll 4
+    for (int j = 0; j < 4; ++j) {
+      const uint32_t scw = (j < 2) ? (sc_lo4 >> (16 * j))
+                                   : (sc_hi4 >> (16 * (j - 2)));
+      const int sce = (int)(scw & 0xffu);
+      const int sco = (int)((scw >> 8) & 0xffu);
+      const uint8x16_t ql0 = vld1q_u8(ql + j * 32);
+      const uint8x16_t ql1 = vld1q_u8(ql + j * 32 + 16);
+      const uint8x16_t bitlo = vdupq_n_u8(static_cast<uint8_t>(1u << (2 * j)));
+      const uint8x16_t bithi = vdupq_n_u8(static_cast<uint8_t>(1u << (2 * j + 1)));
+      const uint8_t* yb = yq + j * 64;
+      const uint8x16_t ml0 = vceqq_u8(vandq_u8(qh0, bitlo), bitlo);
+      const uint8x16_t ml1 = vceqq_u8(vandq_u8(qh1, bitlo), bitlo);
+      const uint8x16_t wl0 = vorrq_u8(vandq_u8(ql0, m0f), vandq_u8(ml0, b10));
+      const uint8x16_t wl1 = vorrq_u8(vandq_u8(ql1, m0f), vandq_u8(ml1, b10));
+      int32x4_t dl = vdotq_s32(vdupq_n_s32(0), vreinterpretq_s8_u8(wl0),
+                               vreinterpretq_s8_u8(vld1q_u8(yb)));
+      dl = vdotq_s32(dl, vreinterpretq_s8_u8(wl1),
+                     vreinterpretq_s8_u8(vld1q_u8(yb + 16)));
+      acc0 = vmlaq_n_s32(acc0, dl, sce);
+      const uint8x16_t mh0 = vceqq_u8(vandq_u8(qh0, bithi), bithi);
+      const uint8x16_t mh1 = vceqq_u8(vandq_u8(qh1, bithi), bithi);
+      const uint8x16_t wh0 = vorrq_u8(vshrq_n_u8(ql0, 4), vandq_u8(mh0, b10));
+      const uint8x16_t wh1 = vorrq_u8(vshrq_n_u8(ql1, 4), vandq_u8(mh1, b10));
+      int32x4_t dh = vdotq_s32(vdupq_n_s32(0), vreinterpretq_s8_u8(wh0),
+                               vreinterpretq_s8_u8(vld1q_u8(yb + 32)));
+      dh = vdotq_s32(dh, vreinterpretq_s8_u8(wh1),
+                     vreinterpretq_s8_u8(vld1q_u8(yb + 48)));
+      acc1 = vmlaq_n_s32(acc1, dh, sco);
+    }
+    const float d = dw * y[i].d;
+    sumf += d * static_cast<float>(vaddvq_s32(vaddq_s32(acc0, acc1))) -
+            (dminw * y[i].d) * static_cast<float>(sumi);
+  }
+  return sumf;
+}
+
+static inline __attribute__((always_inline)) float dot_iq4_xs_q8_k_arm_opt(
+    const uint8_t* x, const Q8KBlock* y, uint64_t n) {
+  float sumf = 0.0f;
+  const uint8x16_t m0f = vdupq_n_u8(0x0f);
+  const int8x16_t lut = vld1q_s8(kIq4Nl);
+  for (uint64_t i = 0; i < n / 256; ++i) {
+    const uint8_t* blk = x + i * 136;
+    const float dw = h2f_hw(read_le16(blk));
+    const uint16_t sh = read_le16(blk + 2);
+    const uint8_t* sl = blk + 4;
+    const uint8_t* qs = blk + 8;
+    const uint8_t* yq = reinterpret_cast<const uint8_t*>(y[i].qs);
+    int ls[8];
+    for (int ib = 0; ib < 8; ++ib) {
+      ls[ib] = static_cast<int>(
+          ((sl[ib >> 1] >> (4 * (ib & 1))) & 0xf) |
+          (((sh >> (2 * ib)) & 3) << 4)) - 32;
+    }
+    int32x4_t acc0 = vdupq_n_s32(0), acc1 = vdupq_n_s32(0);
+#pragma GCC unroll 8
+    for (int ib = 0; ib < 8; ++ib) {
+      const uint8x16_t q = vld1q_u8(qs + 16 * ib);
+      const int8x16_t wl = vqtbl1q_s8(lut, vandq_u8(q, m0f));
+      const int8x16_t wh = vqtbl1q_s8(lut, vshrq_n_u8(q, 4));
+      const int8x16_t yl = vreinterpretq_s8_u8(vld1q_u8(yq + 32 * ib));
+      const int8x16_t yh = vreinterpretq_s8_u8(vld1q_u8(yq + 32 * ib + 16));
+      int32x4_t d = vdotq_s32(vdupq_n_s32(0), wl, yl);
+      d = vdotq_s32(d, wh, yh);
+      if (ib & 1) acc1 = vmlaq_n_s32(acc1, d, ls[ib]);
+      else acc0 = vmlaq_n_s32(acc0, d, ls[ib]);
+    }
+    sumf += (dw * y[i].d) *
+            static_cast<float>(vaddvq_s32(vaddq_s32(acc0, acc1)));
+  }
+  return sumf;
+}
+
+static inline __attribute__((always_inline)) float dot_q8_0_q8_0_arm_opt(
+    const uint8_t* x, const Q8_0Block* y, uint64_t n) {
+  float32x4_t acc0 = vdupq_n_f32(0.0f);
+  float32x4_t acc1 = vdupq_n_f32(0.0f);
+  const uint64_t nb = n / 32;
+  uint64_t ib = 0;
+  for (; ib + 2 <= nb; ib += 2) {
+    const uint8_t* b0 = x + ib * 34;
+    const uint8_t* b1 = b0 + 34;
+    const float dw0 = h2f_hw(read_le16(b0));
+    const float dw1 = h2f_hw(read_le16(b1));
+    const int8x16_t w00 = vreinterpretq_s8_u8(vld1q_u8(b0 + 2));
+    const int8x16_t w01 = vreinterpretq_s8_u8(vld1q_u8(b0 + 18));
+    const int8x16_t w10 = vreinterpretq_s8_u8(vld1q_u8(b1 + 2));
+    const int8x16_t w11 = vreinterpretq_s8_u8(vld1q_u8(b1 + 18));
+    int32x4_t d0 = vdotq_s32(vdupq_n_s32(0), w00, vld1q_s8(y[ib].qs));
+    d0 = vdotq_s32(d0, w01, vld1q_s8(y[ib].qs + 16));
+    int32x4_t d1 = vdotq_s32(vdupq_n_s32(0), w10, vld1q_s8(y[ib + 1].qs));
+    d1 = vdotq_s32(d1, w11, vld1q_s8(y[ib + 1].qs + 16));
+    acc0 = vmlaq_n_f32(acc0, vcvtq_f32_s32(d0), dw0 * y[ib].d);
+    acc1 = vmlaq_n_f32(acc1, vcvtq_f32_s32(d1), dw1 * y[ib + 1].d);
+  }
+  if (ib < nb) {
+    const uint8_t* b0 = x + ib * 34;
+    const float dw0 = h2f_hw(read_le16(b0));
+    const int8x16_t w00 = vreinterpretq_s8_u8(vld1q_u8(b0 + 2));
+    const int8x16_t w01 = vreinterpretq_s8_u8(vld1q_u8(b0 + 18));
+    int32x4_t d0 = vdotq_s32(vdupq_n_s32(0), w00, vld1q_s8(y[ib].qs));
+    d0 = vdotq_s32(d0, w01, vld1q_s8(y[ib].qs + 16));
+    acc0 = vmlaq_n_f32(acc0, vcvtq_f32_s32(d0), dw0 * y[ib].d);
+  }
+  return vaddvq_f32(vaddq_f32(acc0, acc1));
 }
 
 static inline void unpack_q6_group16(uint8x16_t ql0, uint8x16_t ql1,
@@ -1033,9 +1303,9 @@ static inline void unpack_q6_group16(uint8x16_t ql0, uint8x16_t ql1,
   *q4 = vreinterpretq_s8_u8(vsubq_u8(vorrq_u8(lo4, h4), b32));
 }
 
-static inline void dot_q6_k_q8_k_arm_x2(const uint8_t* x0, const uint8_t* x1,
-                                        const Q8KBlock* y, uint64_t n,
-                                        float* o0, float* o1) {
+static inline __attribute__((always_inline)) void dot_q6_k_q8_k_arm_x2(
+    const uint8_t* x0, const uint8_t* x1, const Q8KBlock* y, uint64_t n,
+    float* o0, float* o1) {
   float sumf0 = 0.0f, sumf1 = 0.0f;
   const uint8x16_t m0f = vdupq_n_u8(0x0f);
   const uint8x16_t m30 = vdupq_n_u8(0x30);
@@ -1043,8 +1313,8 @@ static inline void dot_q6_k_q8_k_arm_x2(const uint8_t* x0, const uint8_t* x1,
   for (uint64_t i = 0; i < n / 256; ++i) {
     const uint8_t* blk0 = x0 + i * 210;
     const uint8_t* blk1 = x1 + i * 210;
-    const float dw0 = half_to_float(read_le16(blk0 + 208));
-    const float dw1 = half_to_float(read_le16(blk1 + 208));
+    const float dw0 = h2f_hw(read_le16(blk0 + 208));
+    const float dw1 = h2f_hw(read_le16(blk1 + 208));
     const int8_t* sc0 = reinterpret_cast<const int8_t*>(blk0 + 192);
     const int8_t* sc1 = reinterpret_cast<const int8_t*>(blk1 + 192);
     const int8_t* yqs = y[i].qs;
@@ -1110,41 +1380,287 @@ struct Q8KMatvecJob {
   uint64_t cols;
   uint64_t row_bytes;
   uint32_t n_tokens;
+  RowCursor* cur = nullptr;
 };
 
 static void q8k_matvec_rows(void* vp, int tid, int nthreads) {
   Q8KMatvecJob* j = static_cast<Q8KMatvecJob*>(vp);
+  (void)tid; (void)nthreads;
   const uint64_t nb = j->cols / 256;
-  const uint64_t nt = static_cast<uint64_t>(nthreads);
-  const uint64_t utid = static_cast<uint64_t>(tid);
   if (j->type == GGMLType::Q4_K) {
-    const uint64_t r0 = j->rows * utid / nt;
-    const uint64_t r1 = j->rows * (utid + 1) / nt;
-    for (uint64_t r = r0; r < r1; ++r) {
-      const uint8_t* row = j->w + r * j->row_bytes;
-      for (uint32_t t = 0; t < j->n_tokens; ++t) {
-        const Q8KBlock* xq = j->xq + static_cast<uint64_t>(t) * nb;
-        j->y[static_cast<uint64_t>(t) * j->rows + r] =
-            dot_q4_k_q8_k_arm_opt(row, xq, j->cols);
+    uint64_t r0, r1;
+    while (next_row_range(j->cur, j->rows, &r0, &r1)) {
+      for (uint64_t r = r0; r < r1; ++r) {
+        const uint8_t* row = j->w + r * j->row_bytes;
+        for (uint32_t t = 0; t < j->n_tokens; ++t) {
+          const Q8KBlock* xq = j->xq + static_cast<uint64_t>(t) * nb;
+          j->y[static_cast<uint64_t>(t) * j->rows + r] =
+              dot_q4_k_q8_k_arm_opt(row, xq, j->cols);
+        }
+      }
+    }
+    return;
+  }
+  if (j->type == GGMLType::Q5_K || j->type == GGMLType::IQ4_XS) {
+    uint64_t r0, r1;
+    while (next_row_range(j->cur, j->rows, &r0, &r1)) {
+      for (uint64_t r = r0; r < r1; ++r) {
+        const uint8_t* row = j->w + r * j->row_bytes;
+        for (uint32_t t = 0; t < j->n_tokens; ++t) {
+          const Q8KBlock* xq = j->xq + static_cast<uint64_t>(t) * nb;
+          float v;
+          if (j->type == GGMLType::Q5_K)
+            v = dot_q5_k_q8_k_arm_opt(row, xq, j->cols);
+          else
+            v = dot_iq4_xs_q8_k_arm_opt(row, xq, j->cols);
+          j->y[static_cast<uint64_t>(t) * j->rows + r] = v;
+        }
       }
     }
     return;
   }
   const uint64_t pairs = (j->rows + 1) / 2;
-  const uint64_t p0 = pairs * utid / nt;
-  const uint64_t p1 = pairs * (utid + 1) / nt;
-  for (uint64_t p = p0; p < p1; ++p) {
-    const uint64_t r = p * 2;
-    const uint8_t* row0 = j->w + r * j->row_bytes;
-    const bool has1 = (r + 1 < j->rows);
-    const uint8_t* row1 = has1 ? row0 + j->row_bytes : row0;
+  uint64_t p0, p1;
+  while (next_row_range(j->cur, pairs, &p0, &p1)) {
+    for (uint64_t p = p0; p < p1; ++p) {
+      const uint64_t r = p * 2;
+      const uint8_t* row0 = j->w + r * j->row_bytes;
+      const bool has1 = (r + 1 < j->rows);
+      const uint8_t* row1 = has1 ? row0 + j->row_bytes : row0;
+      for (uint32_t t = 0; t < j->n_tokens; ++t) {
+        const Q8KBlock* xq = j->xq + static_cast<uint64_t>(t) * nb;
+        float o0, o1;
+        dot_q6_k_q8_k_arm_x2(row0, row1, xq, j->cols, &o0, &o1);
+        float* dst = j->y + static_cast<uint64_t>(t) * j->rows + r;
+        dst[0] = o0;
+        if (has1) dst[1] = o1;
+      }
+    }
+  }
+}
+
+struct Q8MatvecJob {
+  const uint8_t* w;
+  const Q8_0Block* xq;
+  float* y;
+  uint64_t rows;
+  uint64_t cols;
+  uint64_t row_bytes;
+  uint32_t n_tokens;
+  RowCursor* cur = nullptr;
+};
+
+static void q8_matvec_rows(void* vp, int tid, int nthreads) {
+  Q8MatvecJob* j = static_cast<Q8MatvecJob*>(vp);
+  (void)tid; (void)nthreads;
+  const uint64_t nb = j->cols / 32;
+  uint64_t r0, r1;
+  while (next_row_range(j->cur, j->rows, &r0, &r1)) {
+    for (uint64_t r = r0; r < r1; ++r) {
+      const uint8_t* row = j->w + r * j->row_bytes;
+      for (uint32_t t = 0; t < j->n_tokens; ++t) {
+        const Q8_0Block* xq = j->xq + static_cast<uint64_t>(t) * nb;
+        j->y[static_cast<uint64_t>(t) * j->rows + r] =
+            dot_q8_0_q8_0_arm_opt(row, xq, j->cols);
+      }
+    }
+  }
+}
+
+struct ArmFloatMatvecJob {
+  GGMLType type;
+  const uint8_t* w;
+  const float* x;
+  float* y;
+  uint64_t rows;
+  uint64_t cols;
+  uint64_t row_bytes;
+  uint32_t n_tokens;
+  RowCursor* cur = nullptr;
+};
+
+static inline float bf16_to_f32_arm(uint16_t h) {
+  const uint32_t bits = static_cast<uint32_t>(h) << 16;
+  float f;
+  __builtin_memcpy(&f, &bits, sizeof(f));
+  return f;
+}
+
+static void arm_float_matvec_rows(void* vp, int tid, int nthreads) {
+  ArmFloatMatvecJob* j = static_cast<ArmFloatMatvecJob*>(vp);
+  (void)tid; (void)nthreads;
+#if defined(__aarch64__)
+  if (j->type == GGMLType::F32) {
+    const uint64_t pairs = (j->rows + 1) / 2;
+    uint64_t p0, p1;
+    while (next_row_range(j->cur, pairs, &p0, &p1)) {
+      for (uint64_t p = p0; p < p1; ++p) {
+        const uint64_t r = p * 2;
+        const bool has1 = r + 1 < j->rows;
+        const float* w0 = reinterpret_cast<const float*>(j->w + r * j->row_bytes);
+        const float* w1 = has1
+            ? reinterpret_cast<const float*>(j->w + (r + 1) * j->row_bytes) : w0;
+        for (uint32_t t = 0; t < j->n_tokens; ++t) {
+          const float* x = j->x + static_cast<uint64_t>(t) * j->cols;
+          float32x4_t a0 = vdupq_n_f32(0.0f), a1 = vdupq_n_f32(0.0f);
+          float32x4_t a2 = vdupq_n_f32(0.0f), a3 = vdupq_n_f32(0.0f);
+          float32x4_t b0 = a0, b1 = a0, b2 = a0, b3 = a0;
+          uint64_t c = 0;
+          for (; c + 16 <= j->cols; c += 16) {
+            const float32x4_t x0 = vld1q_f32(x + c);
+            const float32x4_t x1 = vld1q_f32(x + c + 4);
+            const float32x4_t x2 = vld1q_f32(x + c + 8);
+            const float32x4_t x3 = vld1q_f32(x + c + 12);
+            a0 = vmlaq_f32(a0, vld1q_f32(w0 + c), x0);
+            a1 = vmlaq_f32(a1, vld1q_f32(w0 + c + 4), x1);
+            a2 = vmlaq_f32(a2, vld1q_f32(w0 + c + 8), x2);
+            a3 = vmlaq_f32(a3, vld1q_f32(w0 + c + 12), x3);
+            b0 = vmlaq_f32(b0, vld1q_f32(w1 + c), x0);
+            b1 = vmlaq_f32(b1, vld1q_f32(w1 + c + 4), x1);
+            b2 = vmlaq_f32(b2, vld1q_f32(w1 + c + 8), x2);
+            b3 = vmlaq_f32(b3, vld1q_f32(w1 + c + 12), x3);
+          }
+          float acc0 = vaddvq_f32(vaddq_f32(vaddq_f32(a0, a1), vaddq_f32(a2, a3)));
+          float acc1 = vaddvq_f32(vaddq_f32(vaddq_f32(b0, b1), vaddq_f32(b2, b3)));
+          for (; c < j->cols; ++c) {
+            acc0 += w0[c] * x[c];
+            acc1 += w1[c] * x[c];
+          }
+          float* dst = j->y + static_cast<uint64_t>(t) * j->rows + r;
+          dst[0] = acc0;
+          if (has1) dst[1] = acc1;
+        }
+      }
+    }
+    return;
+  }
+#endif
+  uint64_t r0, r1;
+  while (next_row_range(j->cur, j->rows, &r0, &r1)) {
+  for (uint64_t r = r0; r < r1; ++r) {
+    const uint8_t* row = j->w + r * j->row_bytes;
     for (uint32_t t = 0; t < j->n_tokens; ++t) {
-      const Q8KBlock* xq = j->xq + static_cast<uint64_t>(t) * nb;
-      float o0, o1;
-      dot_q6_k_q8_k_arm_x2(row0, row1, xq, j->cols, &o0, &o1);
-      float* dst = j->y + static_cast<uint64_t>(t) * j->rows + r;
-      dst[0] = o0;
-      if (has1) dst[1] = o1;
+      const float* x = j->x + static_cast<uint64_t>(t) * j->cols;
+      float acc = 0.0f;
+#if defined(__aarch64__)
+      if (j->type == GGMLType::F32) {
+        const float* wf = reinterpret_cast<const float*>(row);
+        float32x4_t a0 = vdupq_n_f32(0.0f), a1 = vdupq_n_f32(0.0f);
+        float32x4_t a2 = vdupq_n_f32(0.0f), a3 = vdupq_n_f32(0.0f);
+        uint64_t c = 0;
+        for (; c + 16 <= j->cols; c += 16) {
+          a0 = vmlaq_f32(a0, vld1q_f32(wf + c), vld1q_f32(x + c));
+          a1 = vmlaq_f32(a1, vld1q_f32(wf + c + 4), vld1q_f32(x + c + 4));
+          a2 = vmlaq_f32(a2, vld1q_f32(wf + c + 8), vld1q_f32(x + c + 8));
+          a3 = vmlaq_f32(a3, vld1q_f32(wf + c + 12), vld1q_f32(x + c + 12));
+        }
+        a0 = vaddq_f32(vaddq_f32(a0, a1), vaddq_f32(a2, a3));
+        acc = vaddvq_f32(a0);
+        for (; c < j->cols; ++c) acc += wf[c] * x[c];
+      } else if (j->type == GGMLType::BF16) {
+        const uint16_t* wh = reinterpret_cast<const uint16_t*>(row);
+        float32x4_t a0 = vdupq_n_f32(0.0f), a1 = vdupq_n_f32(0.0f);
+        uint64_t c = 0;
+        for (; c + 8 <= j->cols; c += 8) {
+          const uint16x8_t h = vld1q_u16(wh + c);
+          const float32x4_t w0 = vreinterpretq_f32_u32(vshlq_n_u32(vmovl_u16(vget_low_u16(h)), 16));
+          const float32x4_t w1 = vreinterpretq_f32_u32(vshlq_n_u32(vmovl_u16(vget_high_u16(h)), 16));
+          a0 = vmlaq_f32(a0, w0, vld1q_f32(x + c));
+          a1 = vmlaq_f32(a1, w1, vld1q_f32(x + c + 4));
+        }
+        acc = vaddvq_f32(vaddq_f32(a0, a1));
+        for (; c < j->cols; ++c) acc += bf16_to_f32_arm(wh[c]) * x[c];
+      } else {
+        const uint16_t* wh = reinterpret_cast<const uint16_t*>(row);
+        float32x4_t a0 = vdupq_n_f32(0.0f), a1 = vdupq_n_f32(0.0f);
+        uint64_t c = 0;
+        for (; c + 8 <= j->cols; c += 8) {
+          const uint16x8_t h = vld1q_u16(wh + c);
+          const float32x4_t w0 = vcvt_f32_f16(vreinterpret_f16_u16(vget_low_u16(h)));
+          const float32x4_t w1 = vcvt_f32_f16(vreinterpret_f16_u16(vget_high_u16(h)));
+          a0 = vmlaq_f32(a0, w0, vld1q_f32(x + c));
+          a1 = vmlaq_f32(a1, w1, vld1q_f32(x + c + 4));
+        }
+        acc = vaddvq_f32(vaddq_f32(a0, a1));
+        for (; c < j->cols; ++c) acc += h2f_hw(wh[c]) * x[c];
+      }
+#else
+      if (j->type == GGMLType::F32) {
+        const float* wf = reinterpret_cast<const float*>(row);
+        for (uint64_t c = 0; c < j->cols; ++c) acc += wf[c] * x[c];
+      } else if (j->type == GGMLType::BF16) {
+        const uint16_t* wh = reinterpret_cast<const uint16_t*>(row);
+        for (uint64_t c = 0; c < j->cols; ++c)
+          acc += bf16_to_f32_arm(wh[c]) * x[c];
+      } else {
+        const uint16_t* wh = reinterpret_cast<const uint16_t*>(row);
+        for (uint64_t c = 0; c < j->cols; ++c)
+          acc += h2f_hw(wh[c]) * x[c];
+      }
+#endif
+      j->y[static_cast<uint64_t>(t) * j->rows + r] = acc;
+    }
+  }
+  }
+}
+
+struct Q4FullJob {
+  const uint8_t* w;
+  const Q8KBlock* xq;
+  float* y;
+  uint64_t rows;
+  uint64_t cols;
+  RowCursor* cur = nullptr;
+};
+
+static void q4_full_rows(void* vp, int tid, int nthreads) {
+  Q4FullJob* j = static_cast<Q4FullJob*>(vp);
+  (void)tid; (void)nthreads;
+  const uint64_t nb = j->cols / 256;
+  const uint64_t row_bytes = nb * 144;
+  uint64_t r0, r1;
+  while (next_row_range(j->cur, j->rows, &r0, &r1)) {
+    for (uint64_t r = r0; r < r1; ++r)
+      j->y[r] = dot_q4_k_q8_k_arm_opt(j->w + r * row_bytes, j->xq, j->cols);
+  }
+}
+
+struct QkvJob {
+  CpuMatvecOp op[3];
+  uint64_t row_bytes[3];
+  const Q8KBlock* xq;
+  uint64_t cols;
+  RowCursor* cur = nullptr;
+};
+
+static void qkv_rows(void* vp, int tid, int nthreads) {
+  QkvJob* j = static_cast<QkvJob*>(vp);
+  (void)tid; (void)nthreads;
+  for (int i = 0; i < 3; ++i) {
+    const CpuMatvecOp& op = j->op[i];
+    const uint8_t* w = static_cast<const uint8_t*>(op.w);
+    float* y = static_cast<float*>(op.y);
+    if (op.type == GGMLType::Q4_K) {
+      uint64_t r0, r1;
+      while (next_row_range(&j->cur[i], op.rows, &r0, &r1)) {
+        for (uint64_t r = r0; r < r1; ++r)
+          y[r] = dot_q4_k_q8_k_arm_opt(w + r * j->row_bytes[i], j->xq, j->cols);
+      }
+    } else {
+      const uint64_t pairs = (op.rows + 1) / 2;
+      uint64_t p0, p1;
+      while (next_row_range(&j->cur[i], pairs, &p0, &p1)) {
+        for (uint64_t p = p0; p < p1; ++p) {
+          const uint64_t r = p * 2;
+          const uint8_t* r0 = w + r * j->row_bytes[i];
+          const bool has1 = r + 1 < op.rows;
+          const uint8_t* r1 = has1 ? r0 + j->row_bytes[i] : r0;
+          float o0, o1;
+          dot_q6_k_q8_k_arm_x2(r0, r1, j->xq, j->cols, &o0, &o1);
+          y[r] = o0;
+          if (has1) y[r + 1] = o1;
+        }
+      }
     }
   }
 }
@@ -1162,65 +1678,142 @@ struct MultiMatvecJob {
   uint64_t cols;
   int nops;
   MultiMatvecOp ops[3];
+  RowCursor* cur = nullptr;
 };
 
 static void multi_matvec_rows(void* vp, int tid, int nthreads) {
   MultiMatvecJob* j = static_cast<MultiMatvecJob*>(vp);
-  const uint64_t nt = static_cast<uint64_t>(nthreads);
-  const uint64_t utid = static_cast<uint64_t>(tid);
+  (void)tid; (void)nthreads;
   for (int oi = 0; oi < j->nops; ++oi) {
     const MultiMatvecOp& op = j->ops[oi];
     if (op.type == GGMLType::Q4_K) {
-      const uint64_t r0 = op.rows * utid / nt;
-      const uint64_t r1 = op.rows * (utid + 1) / nt;
-      for (uint64_t r = r0; r < r1; ++r) {
-        op.y[r] = dot_q4_k_q8_k_arm_opt(
-            op.w + r * op.row_bytes, j->xq, j->cols);
+      uint64_t r0, r1;
+      while (next_row_range(&j->cur[oi], op.rows, &r0, &r1)) {
+        for (uint64_t r = r0; r < r1; ++r)
+          op.y[r] = dot_q4_k_q8_k_arm_opt(op.w + r * op.row_bytes, j->xq, j->cols);
+      }
+    } else if (op.type == GGMLType::Q5_K || op.type == GGMLType::IQ4_XS) {
+      uint64_t r0, r1;
+      while (next_row_range(&j->cur[oi], op.rows, &r0, &r1)) {
+        for (uint64_t r = r0; r < r1; ++r) {
+          const uint8_t* row = op.w + r * op.row_bytes;
+          op.y[r] = (op.type == GGMLType::Q5_K)
+                        ? dot_q5_k_q8_k_arm_opt(row, j->xq, j->cols)
+                        : dot_iq4_xs_q8_k_arm_opt(row, j->xq, j->cols);
+        }
       }
     } else {
       const uint64_t pairs = (op.rows + 1) / 2;
-      const uint64_t p0 = pairs * utid / nt;
-      const uint64_t p1 = pairs * (utid + 1) / nt;
-      for (uint64_t p = p0; p < p1; ++p) {
-        const uint64_t r = p * 2;
-        const uint8_t* row0 = op.w + r * op.row_bytes;
-        const bool has1 = (r + 1 < op.rows);
-        const uint8_t* row1 = has1 ? row0 + op.row_bytes : row0;
-        float o0, o1;
-        dot_q6_k_q8_k_arm_x2(row0, row1, j->xq, j->cols, &o0, &o1);
-        op.y[r] = o0;
-        if (has1) op.y[r + 1] = o1;
+      uint64_t p0, p1;
+      while (next_row_range(&j->cur[oi], pairs, &p0, &p1)) {
+        for (uint64_t p = p0; p < p1; ++p) {
+          const uint64_t r = p * 2;
+          const uint8_t* row0 = op.w + r * op.row_bytes;
+          const bool has1 = (r + 1 < op.rows);
+          const uint8_t* row1 = has1 ? row0 + op.row_bytes : row0;
+          float o0, o1;
+          dot_q6_k_q8_k_arm_x2(row0, row1, j->xq, j->cols, &o0, &o1);
+          op.y[r] = o0;
+          if (has1) op.y[r + 1] = o1;
+        }
       }
+    }
+  }
+}
+
+struct Q8MultiMatvecOp {
+  const uint8_t* w;
+  float* y;
+  uint64_t rows;
+  uint64_t row_bytes;
+};
+
+struct Q8MultiMatvecJob {
+  const Q8_0Block* xq;
+  uint64_t cols;
+  int nops;
+  Q8MultiMatvecOp ops[3];
+  RowCursor* cur = nullptr;
+};
+
+static void q8_multi_matvec_rows(void* vp, int tid, int nthreads) {
+  Q8MultiMatvecJob* j = static_cast<Q8MultiMatvecJob*>(vp);
+  (void)tid; (void)nthreads;
+  for (int oi = 0; oi < j->nops; ++oi) {
+    const Q8MultiMatvecOp& op = j->ops[oi];
+    uint64_t r0, r1;
+    while (next_row_range(&j->cur[oi], op.rows, &r0, &r1)) {
+      for (uint64_t r = r0; r < r1; ++r)
+        op.y[r] = dot_q8_0_q8_0_arm_opt(op.w + r * op.row_bytes, j->xq, j->cols);
     }
   }
 }
 
 static bool matvec_multi_arm(const CpuMatvecOp* ops, int nops,
                              const float* x, uint64_t cols) {
-  if (nops <= 0 || nops > 3 || (cols % 256) != 0 || x == nullptr)
-    return false;
+  if (nops <= 0 || nops > 3 || cols == 0 || x == nullptr) return false;
+  bool all_q8 = true;
+  for (int i = 0; i < nops; ++i) {
+    const CpuMatvecOp& src = ops[i];
+    if (src.rows == 0 || src.w == nullptr || src.y == nullptr) return false;
+    if (src.type == GGMLType::Q8_0) {
+      if ((cols % 32) != 0) return false;
+    } else if (src.type == GGMLType::Q4_K || src.type == GGMLType::Q5_K ||
+               src.type == GGMLType::Q6_K || src.type == GGMLType::IQ4_XS) {
+      if ((cols % 256) != 0) return false;
+      all_q8 = false;
+    } else {
+      return false;
+    }
+  }
+  const uint64_t t0 = g_cpu_matvec_profile ? mv_now_ns() : 0;
+  if (all_q8) {
+    const uint64_t nb = cols / 32;
+    const uint64_t row_bytes = nb * 34;
+    std::vector<Q8_0Block> xq(static_cast<size_t>(nb));
+    quantize_row_q8_0(x, xq.data(), cols);
+    const uint64_t t1 = g_cpu_matvec_profile ? mv_now_ns() : 0;
+    Q8MultiMatvecJob job{};
+    job.xq = xq.data();
+    job.cols = cols;
+    job.nops = nops;
+    for (int i = 0; i < nops; ++i) {
+      const CpuMatvecOp& src = ops[i];
+      job.ops[i] = Q8MultiMatvecOp{static_cast<const uint8_t*>(src.w),
+                                   static_cast<float*>(src.y), src.rows, row_bytes};
+    }
+    RowCursor cursors[3];
+    job.cur = cursors;
+    RowPool::get().run(q8_multi_matvec_rows, &job);
+    if (g_cpu_matvec_profile) {
+      const uint64_t t2 = mv_now_ns();
+      g_mv_quant_ns.fetch_add(t1 - t0, std::memory_order_relaxed);
+      g_mv_ns.fetch_add(t2 - t1, std::memory_order_relaxed);
+      g_mv_calls.fetch_add(1, std::memory_order_relaxed);
+    }
+    return true;
+  }
   const uint64_t nb = cols / 256;
   MultiMatvecJob job{};
   job.cols = cols;
   job.nops = nops;
   for (int i = 0; i < nops; ++i) {
     const CpuMatvecOp& src = ops[i];
-    if (src.rows == 0 || src.w == nullptr || src.y == nullptr)
-      return false;
-    if (src.type != GGMLType::Q4_K && src.type != GGMLType::Q6_K)
-      return false;
     MultiMatvecOp& dst = job.ops[i];
     dst.type = src.type;
     dst.w = static_cast<const uint8_t*>(src.w);
     dst.y = static_cast<float*>(src.y);
     dst.rows = src.rows;
-    dst.row_bytes = nb * (src.type == GGMLType::Q4_K ? 144 : 210);
+    dst.row_bytes = nb * (src.type == GGMLType::Q4_K ? 144
+                          : src.type == GGMLType::Q5_K ? 176
+                          : src.type == GGMLType::Q6_K ? 210 : 136);
   }
-  const uint64_t t0 = g_cpu_matvec_profile ? mv_now_ns() : 0;
   std::vector<Q8KBlock> xq(static_cast<size_t>(nb));
   quantize_row_q8_k(x, xq.data(), cols);
   const uint64_t t1 = g_cpu_matvec_profile ? mv_now_ns() : 0;
   job.xq = xq.data();
+  RowCursor cursors[3];
+  job.cur = cursors;
   RowPool::get().run(multi_matvec_rows, &job);
   if (g_cpu_matvec_profile) {
     const uint64_t t2 = mv_now_ns();
@@ -1233,11 +1826,82 @@ static bool matvec_multi_arm(const CpuMatvecOp* ops, int nops,
 
 static bool matvec_quant_arm(GGMLType type, const void* w, const float* xs, float* y,
                              uint64_t rows, uint64_t cols, uint32_t n_tokens) {
-  if (type != GGMLType::Q4_K && type != GGMLType::Q6_K) return false;
-  if ((cols % 256) != 0 || rows == 0 || n_tokens == 0) return false;
-  const uint64_t nb = cols / 256;
-  const uint64_t row_bytes = nb * (type == GGMLType::Q4_K ? 144 : 210);
+  if (rows == 0 || n_tokens == 0) return false;
   const uint64_t t0 = g_cpu_matvec_profile ? mv_now_ns() : 0;
+  if (type == GGMLType::F32 || type == GGMLType::F16 || type == GGMLType::BF16) {
+    const uint64_t elem = (type == GGMLType::F32) ? 4 : 2;
+    if ((type != GGMLType::F32 && (cols % 2) != 0)) return false;
+    const uint64_t row_bytes = cols * elem;
+    if (rows == 1 && n_tokens == 1) {
+      const float* wf = static_cast<const float*>(w);
+      if (type == GGMLType::F32 && wf != nullptr) {
+        float acc = 0.0f;
+#if defined(__aarch64__)
+        float32x4_t a0 = vdupq_n_f32(0.0f), a1 = vdupq_n_f32(0.0f);
+        float32x4_t a2 = vdupq_n_f32(0.0f), a3 = vdupq_n_f32(0.0f);
+        uint64_t c = 0;
+        for (; c + 16 <= cols; c += 16) {
+          a0 = vmlaq_f32(a0, vld1q_f32(wf + c), vld1q_f32(xs + c));
+          a1 = vmlaq_f32(a1, vld1q_f32(wf + c + 4), vld1q_f32(xs + c + 4));
+          a2 = vmlaq_f32(a2, vld1q_f32(wf + c + 8), vld1q_f32(xs + c + 8));
+          a3 = vmlaq_f32(a3, vld1q_f32(wf + c + 12), vld1q_f32(xs + c + 12));
+        }
+        acc = vaddvq_f32(vaddq_f32(vaddq_f32(a0, a1), vaddq_f32(a2, a3)));
+        for (; c < cols; ++c) acc += wf[c] * xs[c];
+#else
+        for (uint64_t c = 0; c < cols; ++c) acc += wf[c] * xs[c];
+#endif
+        y[0] = acc;
+        if (g_cpu_matvec_profile) {
+          const uint64_t t2 = mv_now_ns();
+          g_mv_ns.fetch_add(t2 - t0, std::memory_order_relaxed);
+          g_mv_calls.fetch_add(1, std::memory_order_relaxed);
+        }
+        return true;
+      }
+    }
+    ArmFloatMatvecJob job{type, static_cast<const uint8_t*>(w), xs, y, rows, cols,
+                          row_bytes, n_tokens};
+    RowCursor cursor;
+    job.cur = &cursor;
+    RowPool::get().run(arm_float_matvec_rows, &job);
+    if (g_cpu_matvec_profile) {
+      const uint64_t t2 = mv_now_ns();
+      g_mv_ns.fetch_add(t2 - t0, std::memory_order_relaxed);
+      g_mv_calls.fetch_add(1, std::memory_order_relaxed);
+    }
+    return true;
+  }
+  if (type == GGMLType::Q8_0) {
+    if ((cols % 32) != 0) return false;
+    const uint64_t nb = cols / 32;
+    const uint64_t row_bytes = nb * 34;
+    std::vector<Q8_0Block> xq(static_cast<size_t>(n_tokens * nb));
+    for (uint32_t t = 0; t < n_tokens; ++t)
+      quantize_row_q8_0(xs + static_cast<uint64_t>(t) * cols,
+                        xq.data() + static_cast<uint64_t>(t) * nb, cols);
+    const uint64_t t1 = g_cpu_matvec_profile ? mv_now_ns() : 0;
+    Q8MatvecJob job{static_cast<const uint8_t*>(w), xq.data(), y, rows, cols,
+                    row_bytes, n_tokens};
+    RowCursor cursor;
+    job.cur = &cursor;
+    RowPool::get().run(q8_matvec_rows, &job);
+    if (g_cpu_matvec_profile) {
+      const uint64_t t2 = mv_now_ns();
+      g_mv_quant_ns.fetch_add(t1 - t0, std::memory_order_relaxed);
+      g_mv_ns.fetch_add(t2 - t1, std::memory_order_relaxed);
+      g_mv_calls.fetch_add(1, std::memory_order_relaxed);
+    }
+    return true;
+  }
+  if (type != GGMLType::Q4_K && type != GGMLType::Q6_K &&
+      type != GGMLType::Q5_K && type != GGMLType::IQ4_XS)
+    return false;
+  if ((cols % 256) != 0) return false;
+  const uint64_t nb = cols / 256;
+  const uint64_t row_bytes =
+      nb * (type == GGMLType::Q4_K ? 144 : type == GGMLType::Q6_K ? 210
+          : type == GGMLType::Q5_K ? 176 : 136);
   std::vector<Q8KBlock> xq(static_cast<size_t>(n_tokens * nb));
   for (uint32_t t = 0; t < n_tokens; ++t)
     quantize_row_q8_k(xs + static_cast<uint64_t>(t) * cols,
@@ -1245,6 +1909,8 @@ static bool matvec_quant_arm(GGMLType type, const void* w, const float* xs, floa
   const uint64_t t1 = g_cpu_matvec_profile ? mv_now_ns() : 0;
   Q8KMatvecJob job{type, static_cast<const uint8_t*>(w), xq.data(), y, rows, cols,
                    row_bytes, n_tokens};
+  RowCursor cursor;
+  job.cur = &cursor;
   RowPool::get().run(q8k_matvec_rows, &job);
   if (g_cpu_matvec_profile) {
     const uint64_t t2 = mv_now_ns();
@@ -1252,8 +1918,216 @@ static bool matvec_quant_arm(GGMLType type, const void* w, const float* xs, floa
     g_mv_ns.fetch_add(t2 - t1, std::memory_order_relaxed);
     g_mv_calls.fetch_add(1, std::memory_order_relaxed);
     if (type == GGMLType::Q4_K) g_mv_q4_ns.fetch_add(t2 - t1, std::memory_order_relaxed);
-    else g_mv_q6_ns.fetch_add(t2 - t1, std::memory_order_relaxed);
+    else if (type == GGMLType::Q6_K) g_mv_q6_ns.fetch_add(t2 - t1, std::memory_order_relaxed);
   }
+  return true;
+}
+
+struct ArmGroupJob {
+  GGMLType type;
+  const uint8_t* const* w;
+  const void* const* xq;
+  float* y;
+  uint64_t rows;
+  uint64_t cols;
+  uint64_t row_bytes;
+  uint32_t count;
+  RowCursor* cur = nullptr;
+};
+
+static void arm_group_rows(void* vp, int tid, int nthreads) {
+  ArmGroupJob* j = static_cast<ArmGroupJob*>(vp);
+  (void)tid; (void)nthreads;
+  if (j->type == GGMLType::Q6_K) {
+    const uint64_t pair_rows = (j->rows + 1) / 2;
+    const uint64_t total_pairs = static_cast<uint64_t>(j->count) * pair_rows;
+    uint64_t p0, p1;
+    while (next_row_range(j->cur, total_pairs, &p0, &p1)) {
+      for (uint64_t p = p0; p < p1; ++p) {
+        const uint32_t m = static_cast<uint32_t>(p / pair_rows);
+        const uint64_t lp = p - static_cast<uint64_t>(m) * pair_rows;
+        const uint64_t r = lp * 2;
+        const uint8_t* wbase = j->w[m];
+        float* ybase = j->y + static_cast<uint64_t>(m) * j->rows;
+        const uint8_t* row0 = wbase + r * j->row_bytes;
+        const bool has1 = (r + 1 < j->rows);
+        const uint8_t* row1 = has1 ? row0 + j->row_bytes : row0;
+        float o0, o1;
+        dot_q6_k_q8_k_arm_x2(row0, row1, static_cast<const Q8KBlock*>(j->xq[m]),
+                             j->cols, &o0, &o1);
+        ybase[r] = o0;
+        if (has1) ybase[r + 1] = o1;
+      }
+    }
+    return;
+  }
+  const uint64_t total = static_cast<uint64_t>(j->count) * j->rows;
+  uint64_t r0, r1;
+  while (next_row_range(j->cur, total, &r0, &r1)) {
+    for (uint64_t r = r0; r < r1; ++r) {
+      const uint32_t m = static_cast<uint32_t>(r / j->rows);
+      const uint64_t lr = r - static_cast<uint64_t>(m) * j->rows;
+      const uint8_t* wbase = j->w[m];
+      float* ybase = j->y + static_cast<uint64_t>(m) * j->rows;
+      if (j->type == GGMLType::Q8_0) {
+        const Q8_0Block* xq = static_cast<const Q8_0Block*>(j->xq[m]);
+        ybase[lr] = dot_q8_0_q8_0_arm_opt(wbase + lr * j->row_bytes, xq, j->cols);
+      } else if (j->type == GGMLType::Q4_K) {
+        const Q8KBlock* xq = static_cast<const Q8KBlock*>(j->xq[m]);
+        ybase[lr] = dot_q4_k_q8_k_arm_opt(wbase + lr * j->row_bytes, xq, j->cols);
+      } else if (j->type == GGMLType::Q5_K) {
+        const Q8KBlock* xq = static_cast<const Q8KBlock*>(j->xq[m]);
+        ybase[lr] = dot_q5_k_q8_k_arm_opt(wbase + lr * j->row_bytes, xq, j->cols);
+      } else {
+        const Q8KBlock* xq = static_cast<const Q8KBlock*>(j->xq[m]);
+        ybase[lr] = dot_iq4_xs_q8_k_arm_opt(wbase + lr * j->row_bytes, xq, j->cols);
+      }
+    }
+  }
+}
+
+static constexpr uint32_t kAgMaxCount = 64u;
+static constexpr uint64_t kAgMaxBlocks = 64ull * 32ull;
+static const uint8_t* g_ag_ws[kAgMaxCount];
+static const void* g_ag_xqs[kAgMaxCount];
+static Q8KBlock g_ag_xk[kAgMaxBlocks];
+static Q8_0Block g_ag_x8[kAgMaxBlocks];
+static Q8_0Block g_hc_xq[512];
+
+static bool matvec_group_arm(GGMLType type, const void* w, const uint32_t* w_off,
+                             const void* x, const uint32_t* x_off, uint32_t count,
+                             void* y, uint64_t rows, uint64_t cols) {
+  if (w == nullptr || x == nullptr || y == nullptr || count == 0 || rows == 0 ||
+      cols == 0)
+    return false;
+  if (type != GGMLType::Q8_0 && type != GGMLType::Q4_K &&
+      type != GGMLType::Q5_K && type != GGMLType::Q6_K &&
+      type != GGMLType::IQ4_XS)
+    return false;
+  if (type == GGMLType::Q8_0) {
+    if ((cols % 32) != 0) return false;
+  } else if ((cols % 256) != 0) {
+    return false;
+  }
+  const uint64_t nb = (type == GGMLType::Q8_0) ? cols / 32 : cols / 256;
+  const uint64_t row_bytes =
+      (type == GGMLType::Q8_0) ? nb * 34
+      : nb * (type == GGMLType::Q4_K ? 144
+              : type == GGMLType::Q5_K ? 176
+              : type == GGMLType::Q6_K ? 210 : 136);
+  if (count > kAgMaxCount || static_cast<uint64_t>(count) * nb > kAgMaxBlocks)
+    return false;
+  const uint8_t* wbase = static_cast<const uint8_t*>(w);
+  const uint8_t* xbase = static_cast<const uint8_t*>(x);
+  for (uint32_t i = 0; i < count; ++i) g_ag_ws[i] = wbase + w_off[i];
+  if (type == GGMLType::Q8_0) {
+    for (uint32_t i = 0; i < count; ++i) {
+      const float* xi = reinterpret_cast<const float*>(xbase + x_off[i]);
+      quantize_row_q8_0(xi, g_ag_x8 + static_cast<uint64_t>(i) * nb, cols);
+      g_ag_xqs[i] = g_ag_x8 + static_cast<uint64_t>(i) * nb;
+    }
+  } else {
+    for (uint32_t i = 0; i < count; ++i) {
+      const float* xi = reinterpret_cast<const float*>(xbase + x_off[i]);
+      quantize_row_q8_k(xi, g_ag_xk + static_cast<uint64_t>(i) * nb, cols);
+      g_ag_xqs[i] = g_ag_xk + static_cast<uint64_t>(i) * nb;
+    }
+  }
+  const uint64_t t0 = g_cpu_matvec_profile ? mv_now_ns() : 0;
+  ArmGroupJob job{type, g_ag_ws, g_ag_xqs, static_cast<float*>(y), rows, cols,
+                  row_bytes, count};
+  RowCursor cursor;
+  job.cur = &cursor;
+  RowPool::get().run(arm_group_rows, &job);
+  if (g_cpu_matvec_profile) {
+    const uint64_t t2 = mv_now_ns();
+    g_mv_ns.fetch_add(t2 - t0, std::memory_order_relaxed);
+    g_mv_calls.fetch_add(1, std::memory_order_relaxed);
+  }
+  return true;
+}
+
+struct HcDownJob {
+  const uint8_t* w;
+  const Q8_0Block* xq;
+  float* lo;
+  uint64_t rows;
+  uint64_t cols;
+  uint64_t row_bytes;
+  uint32_t n_lo;
+  float scale;
+};
+
+static void hc_down_worker(void* vp, int tid, int nthreads) {
+  const HcDownJob* j = static_cast<const HcDownJob*>(vp);
+  const uint64_t nt = static_cast<uint64_t>(nthreads);
+  const uint64_t utid = static_cast<uint64_t>(tid);
+  const uint64_t r0 = j->rows * utid / nt;
+  const uint64_t r1 = j->rows * (utid + 1) / nt;
+  for (uint64_t r = r0; r < r1; ++r) {
+    const float v = dot_q8_0_q8_0_arm_opt(j->w + r * j->row_bytes, j->xq, j->cols);
+    j->lo[r] = (r < j->n_lo) ? silu(v * j->scale) : (v * j->scale);
+  }
+}
+
+static bool hc_down_post_impl(GGMLType type, const void* w, const float* x, float* lo,
+                              uint64_t rows, uint64_t cols, uint32_t n_lo, float scale) {
+  if (type != GGMLType::Q8_0 || w == nullptr || x == nullptr || lo == nullptr ||
+      rows == 0 || (cols % 32) != 0 || n_lo > rows)
+    return false;
+  const uint64_t nb = cols / 32;
+  if (nb > 512) return false;
+  quantize_row_q8_0(x, g_hc_xq, cols);
+  HcDownJob job{static_cast<const uint8_t*>(w), g_hc_xq, lo, rows, cols,
+                nb * 34, n_lo, scale};
+  RowPool::get().run(hc_down_worker, &job);
+  return true;
+}
+
+struct HcUpMixJob {
+  const uint8_t* w;
+  const Q8_0Block* xq;
+  const float* xn;
+  float* out;
+  uint64_t cols;
+  uint64_t row_bytes;
+  uint32_t hc;
+  uint32_t n_embd;
+  float scale;
+};
+
+static void hc_up_mix_worker(void* vp, int tid, int nthreads) {
+  const HcUpMixJob* j = static_cast<const HcUpMixJob*>(vp);
+  const uint64_t nt = static_cast<uint64_t>(nthreads);
+  const uint64_t utid = static_cast<uint64_t>(tid);
+  const uint32_t n = j->n_embd;
+  const uint32_t i0 = static_cast<uint32_t>(static_cast<uint64_t>(n) * utid / nt);
+  const uint32_t i1 = static_cast<uint32_t>(static_cast<uint64_t>(n) * (utid + 1) / nt);
+  for (uint32_t i = i0; i < i1; ++i) {
+    float acc = 0.0f;
+    for (uint32_t c = 0; c < j->hc; ++c) {
+      const uint64_t row = static_cast<uint64_t>(c) * n + i;
+      const float g =
+          dot_q8_0_q8_0_arm_opt(j->w + row * j->row_bytes, j->xq, j->cols);
+      acc += j->xn[row] * sigmoid(g);
+    }
+    j->out[i] = acc * j->scale;
+  }
+}
+
+static bool hc_up_mix_impl(GGMLType type, const void* w, const float* lo, const float* xn,
+                           float* out, uint64_t rows, uint64_t cols, uint32_t hc,
+                           uint32_t n_embd, float scale) {
+  if (type != GGMLType::Q8_0 || w == nullptr || lo == nullptr || xn == nullptr ||
+      out == nullptr || hc == 0 || n_embd == 0 || (cols % 32) != 0 ||
+      rows != static_cast<uint64_t>(hc) * n_embd)
+    return false;
+  const uint64_t nb = cols / 32;
+  if (nb > 512) return false;
+  quantize_row_q8_0(lo, g_hc_xq, cols);
+  HcUpMixJob job{static_cast<const uint8_t*>(w), g_hc_xq, xn, out, cols,
+                 nb * 34, hc, n_embd, scale};
+  RowPool::get().run(hc_up_mix_worker, &job);
   return true;
 }
 #endif
@@ -1261,12 +2135,119 @@ static bool matvec_quant_arm(GGMLType type, const void* w, const float* xs, floa
 
 }  // namespace
 
+bool cpu_hc_down_post(GGMLType type, const void* w, const float* x, float* lo,
+                      uint64_t rows, uint64_t cols, uint32_t n_lo, float scale) {
+#if defined(__aarch64__) && defined(__ARM_FEATURE_DOTPROD)
+  return hc_down_post_impl(type, w, x, lo, rows, cols, n_lo, scale);
+#else
+  (void)type; (void)w; (void)x; (void)lo; (void)rows; (void)cols; (void)n_lo; (void)scale;
+  return false;
+#endif
+}
+
+bool cpu_hc_up_mix(GGMLType type, const void* w, const float* lo, const float* xn,
+                   float* out, uint64_t rows, uint64_t cols, uint32_t hc,
+                   uint32_t n_embd, float scale) {
+#if defined(__aarch64__) && defined(__ARM_FEATURE_DOTPROD)
+  return hc_up_mix_impl(type, w, lo, xn, out, rows, cols, hc, n_embd, scale);
+#else
+  (void)type; (void)w; (void)lo; (void)xn; (void)out; (void)rows; (void)cols;
+  (void)hc; (void)n_embd; (void)scale;
+  return false;
+#endif
+}
+
+void cpu_matvec_init() {
+#if defined(__aarch64__) && defined(__ARM_FEATURE_DOTPROD)
+  RowPool::get();
+#endif
+}
+
+bool cpu_parallel_run(void (*fn)(void*, int, int), void* arg) {
+#if defined(__aarch64__) && defined(__ARM_FEATURE_DOTPROD)
+  RowPool::get().run(fn, arg);
+  return true;
+#else
+  (void)fn; (void)arg;
+  return false;
+#endif
+}
+
+bool cpu_matvec_q4_full(const void* w, const float* x, float* y,
+                        uint64_t rows, uint64_t cols) {
+#if defined(__aarch64__) && defined(__ARM_FEATURE_DOTPROD)
+  if (w == nullptr || x == nullptr || y == nullptr || rows == 0 ||
+      (cols % 256) != 0)
+    return false;
+  const uint64_t nb = cols / 256;
+  if (nb > 32) return false;
+  Q8KBlock xq[32];
+  quantize_row_q8_k(x, xq, cols);
+  Q4FullJob job{static_cast<const uint8_t*>(w), xq, y, rows, cols};
+  RowCursor cursor;
+  job.cur = &cursor;
+  RowPool::get().run(q4_full_rows, &job);
+  return true;
+#else
+  (void)w; (void)x; (void)y; (void)rows; (void)cols;
+  return false;
+#endif
+}
+
+bool cpu_matvec_qkv_full(const void* wq, GGMLType tq, float* yq, uint64_t nq,
+                         const void* wk, GGMLType tk, float* yk, uint64_t nk,
+                         const void* wv, GGMLType tv, float* yv, uint64_t nv,
+                         const float* x, uint64_t cols) {
+#if defined(__aarch64__) && defined(__ARM_FEATURE_DOTPROD)
+  if (wq == nullptr || wk == nullptr || wv == nullptr || x == nullptr ||
+      yq == nullptr || yk == nullptr || yv == nullptr ||
+      (cols % 256) != 0 || nq == 0 || nk == 0 || nv == 0)
+    return false;
+  const uint64_t nb = cols / 256;
+  if (nb > 32) return false;
+  const GGMLType ts[3] = {tq, tk, tv};
+  const void* ws[3] = {wq, wk, wv};
+  float* ys[3] = {yq, yk, yv};
+  const uint64_t ns[3] = {nq, nk, nv};
+  QkvJob job{};
+  for (int i = 0; i < 3; ++i) {
+    if (ts[i] != GGMLType::Q4_K && ts[i] != GGMLType::Q6_K) return false;
+    job.op[i] = CpuMatvecOp{ts[i], ws[i], ys[i], ns[i]};
+    job.row_bytes[i] = nb * (ts[i] == GGMLType::Q4_K ? 144 : 210);
+  }
+  job.cols = cols;
+  Q8KBlock xq[32];
+  quantize_row_q8_k(x, xq, cols);
+  job.xq = xq;
+  RowCursor cursors[3];
+  job.cur = cursors;
+  RowPool::get().run(qkv_rows, &job);
+  return true;
+#else
+  (void)wq; (void)tq; (void)yq; (void)nq; (void)wk; (void)tk; (void)yk; (void)nk;
+  (void)wv; (void)tv; (void)yv; (void)nv; (void)x; (void)cols;
+  return false;
+#endif
+}
+
 bool cpu_matvec_multi(const CpuMatvecOp* ops, int nops, const float* x,
                       uint64_t cols) {
 #if defined(__aarch64__) && defined(__ARM_FEATURE_DOTPROD)
   return matvec_multi_arm(ops, nops, x, cols);
 #else
   (void)ops; (void)nops; (void)x; (void)cols;
+  return false;
+#endif
+}
+
+bool cpu_matvec_group(GGMLType type, const void* w, const uint32_t* w_off,
+                      const void* x, const uint32_t* x_off, uint32_t count,
+                      void* y, uint64_t rows, uint64_t cols) {
+#if defined(__aarch64__) && defined(__ARM_FEATURE_DOTPROD)
+  return matvec_group_arm(type, w, w_off, x, x_off, count, y, rows, cols);
+#else
+  (void)type; (void)w; (void)w_off; (void)x; (void)x_off; (void)count;
+  (void)y; (void)rows; (void)cols;
   return false;
 #endif
 }

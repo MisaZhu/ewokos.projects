@@ -129,12 +129,12 @@ endif
 ifeq ($(KLLM_CPU_ONLY),1)
 $(TASK): $(TASK_OBJ) $(KLLM_LIB) $(SDK_DIR)/lib/libewoksys.a
 	mkdir -p $(TASK_DIR)
-	$(LD) -z norelro -Ttext=100 $(TASK_OBJ) --start-group $(GPU_LIBS) $(KLLM_LIB) --end-group -o $(TASK_DIR)/$(TASK) $(LDFLAGS) -lsocket -lopenlibm $(EWOK_LIBC) -lewokstl -lcxx
+	$(LD) -z norelro -Ttext=100 $(TASK_OBJ) --start-group $(GPU_LIBS) $(KLLM_LIB) --end-group -o $(TASK_DIR)/$(TASK) $(LDFLAGS) -lsocket -lopenlibm -lewokstl -lcxx $(EWOK_LIBC)
 else
 $(TASK): $(TASK_OBJ) $(KLLM_LIB) $(KUDA_LIB) $(SDK_DIR)/lib/libewoksys.a
 	mkdir -p $(TASK_DIR) $(dir $(CUBIN_OUT))
 	cp -f $(CUBIN_SRC) $(CUBIN_OUT)
-	$(LD) -z norelro -Ttext=100 $(TASK_OBJ) -u kuda_backend_bsp --start-group $(GPU_LIBS) $(KUDA_LIB) $(KLLM_LIB) --end-group -o $(TASK_DIR)/$(TASK) $(LDFLAGS) -lsocket -lopenlibm $(EWOK_LIBC) -lewokstl -lcxx
+	$(LD) -z norelro -Ttext=100 $(TASK_OBJ) -u kuda_backend_bsp --start-group $(GPU_LIBS) $(KUDA_LIB) $(KLLM_LIB) --end-group -o $(TASK_DIR)/$(TASK) $(LDFLAGS) -lsocket -lopenlibm -lewokstl -lcxx $(EWOK_LIBC)
 endif
 
 # Device cubins: compiled offline with nvcc (sm_87) via scripts/build_cubins.sh.

@@ -106,6 +106,50 @@ uint32_t argmax_host(const float* v, uint32_t n) {
   return best;
 }
 
+static float h_e2m1_val(int code) {
+  static const float mag[8] = {0.f, 0.5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f};
+  float v = mag[code & 7];
+  return (code & 8) ? -v : v;
+}
+static uint32_t h_e2m1_enc(float v) {
+  float a = std::fabs(v);
+  uint32_t sg = (v < 0.0f) ? 8u : 0u;
+  uint32_t ms = 0u;
+  if (a >= 0.25f) ms = 1u;
+  if (a >= 0.75f) ms = 2u;
+  uint32_t u;
+  std::memcpy(&u, &a, 4);
+  u += 0x00200000u;
+  int mbig = (int)(u >> 22) - 252;
+  uint32_t mb = (uint32_t)((mbig > 7) ? 7 : mbig);
+  uint32_t mag = (a >= 1.0f) ? mb : ms;
+  return sg | (mag & 7u);
+}
+static float h_ue4m3_val(uint32_t b) {
+  b &= 0x7fu;
+  uint32_t e = b >> 3, m = b & 7u;
+  if (e == 0u) return (float)m * (1.0f / 512.0f);
+  uint32_t bits = ((e + 120u) << 23) | (m << 20);
+  float v;
+  std::memcpy(&v, &bits, 4);
+  return v;
+}
+static uint32_t h_ue4m3_enc(float s) {
+  if (!(s > 0.0f)) return 0u;
+  if (s > 448.0f) return 0x7eu;
+  if (s < 0.015625f) {
+    int m = (int)std::lround(s * 512.0f);
+    if (m < 0) m = 0;
+    if (m > 7) m = 7;
+    return (uint32_t)m;
+  }
+  uint32_t u;
+  std::memcpy(&u, &s, 4);
+  u += 0x00080000u;
+  uint32_t code = (u >> 20) - 0x3c0u;
+  return (code > 0x7eu) ? 0x7eu : code;
+}
+
 #if !defined(__ewokos__)
 static bool recv_exact(int fd, void* dst, size_t n) {
   uint8_t* p = static_cast<uint8_t*>(dst);
@@ -301,6 +345,8 @@ struct LegacyOptions {
   bool preload = false;
   bool profile = false;
   bool host_route = false;
+  bool ple_cache = true;
+  bool pack_routed = false;
 };
 
 int run_qwen4(const std::vector<std::string>& shards, const Tokenizer& tk,
@@ -320,6 +366,7 @@ int run_qwen4(const std::vector<std::string>& shards, const Tokenizer& tk,
   eopt.kv_pool_blocks = lopt.kv_pool_blocks;
   eopt.prefetch_depth = lopt.prefetch_depth;
   eopt.preload_experts = lopt.preload;
+  eopt.ple_cache = lopt.ple_cache;
   eopt.profile = lopt.profile;
   eopt.device_route_off = true;
   if (const char* v = std::getenv("KLLM_PREWARM_DEPTH")) eopt.prewarm_depth = std::atoi(v);
@@ -354,6 +401,7 @@ int run_qwen4(const std::vector<std::string>& shards, const Tokenizer& tk,
   }
 
   if (be->supports_shared_pool()) eopt.pool_slot_bytes = 64ull << 20;
+  eopt.pack_routed_q4 = lopt.pack_routed;
   const double t_eng = now_ms();
   Engine engine(shards, eopt);
   const auto m0 = engine.memory();
@@ -381,6 +429,7 @@ int run_qwen4(const std::vector<std::string>& shards, const Tokenizer& tk,
                 static_cast<unsigned long long>(placed), now_ms() - p0);
     engine.build_route_table(*be);
   }
+  engine.wait_ple_cache();
   std::printf("ready in %.1f ms (device router %s)\n", now_ms() - t_load,
               engine.device_routed() ? "on" : "off");
   std::fflush(stdout);
@@ -426,19 +475,33 @@ int run_qwen4(const std::vector<std::string>& shards, const Tokenizer& tk,
   std::vector<uint32_t> history;
   history.reserve(ids.size() + static_cast<size_t>(max_tokens));
 
+  const bool v3_early = ids.size() == 1 && be->supports_routed_q4_gateup() &&
+                        std::getenv("KLLM_NO_Q4_HYBRID") == nullptr;
+  if (v3_early) engine.enable_routed_q4_gpu(*be);
   const double t_pre0 = now_ms();
+  uint32_t next = 0;
   for (size_t i = 0; i < ids.size(); ++i) {
     const bool last = i + 1 == ids.size();
     engine.set_head_enabled(last);
-    engine.decode(*be, ids[i], last ? logits.data() : nullptr);
+    if (last && greedy) next = engine.decode_argmax(*be, ids[i]);
+    else engine.decode(*be, ids[i], last ? logits.data() : nullptr);
     history.push_back(ids[i]);
   }
   engine.set_head_enabled(true);
-  uint32_t next = greedy ? argmax_host(logits.data(), engine.n_vocab())
-                         : sampler.sample(logits.data(), engine.n_vocab(), history);
+  if (!greedy) next = sampler.sample(logits.data(), engine.n_vocab(), history);
+  if (next >= engine.n_vocab()) {
+    std::fprintf(stderr, "kllm: invalid token after prefill: %u\n", next);
+    return 1;
+  }
   const double prefill_ms = now_ms() - t_pre0;
+  if (!be->musa_v3_ready() && be->supports_routed_q4_gateup() &&
+      std::getenv("KLLM_NO_Q4_HYBRID") == nullptr)
+    engine.enable_routed_q4_gpu(*be);
 
+  be->warmup_gpu();
   const EngineStats st_pre = engine.stats();
+  const bool tok_times = std::getenv("KLLM_TOK_TIMES") != nullptr;
+  std::vector<double> tok_step_ms, tok_elapsed_ms;
   std::vector<uint32_t> out_ids;
   const double t_dec0 = now_ms();
   for (int step = 0; step < max_tokens; ++step) {
@@ -454,11 +517,30 @@ int run_qwen4(const std::vector<std::string>& shards, const Tokenizer& tk,
     }
     if (step + 1 >= max_tokens) break;
     if (engine.pos() + 1 >= engine.n_ctx()) break;
-    engine.decode(*be, next, logits.data());
-    next = greedy ? argmax_host(logits.data(), engine.n_vocab())
-                  : sampler.sample(logits.data(), engine.n_vocab(), history);
+    const double t_step0 = now_ms();
+    if (greedy) {
+      next = engine.decode_argmax(*be, next);
+    } else {
+      engine.decode(*be, next, logits.data());
+      next = sampler.sample(logits.data(), engine.n_vocab(), history);
+    }
+    if (tok_times) {
+      const double tn = now_ms();
+      tok_step_ms.push_back(tn - t_step0);
+      tok_elapsed_ms.push_back(tn - t_dec0);
+    }
+    if (next >= engine.n_vocab()) {
+      std::fprintf(stderr, "kllm: invalid token at step %d: %u\n", step, next);
+      return 1;
+    }
+
   }
   const double decode_ms = now_ms() - t_dec0;
+  if (tok_times) {
+    for (size_t i = 0; i < tok_step_ms.size(); ++i)
+      std::fprintf(stderr, "KLLM_TOK %zu %.2f %.2f\n", i + 1,
+                   tok_step_ms[i], tok_elapsed_ms[i]);
+  }
   if (!quiet) std::printf("\n");
   if (quiet) {
     const std::string reply = tk.decode(out_ids);
@@ -514,6 +596,12 @@ int run_qwen4(const std::vector<std::string>& shards, const Tokenizer& tk,
     std::printf("prof: mix %.3f dn %.3f attn %.3f router %.3f moe %.3f head %.3f\n",
                 st.prof_mix_seconds, st.prof_dn_seconds, st.prof_attn_seconds,
                 st.prof_router_seconds, st.prof_moe_seconds, st.prof_head_seconds);
+    std::printf("prof v3: ple %.3f attn_mix %.3f attn_layer %.3f attn_moe %.3f dn_range %.3f\n",
+                st.prof_v3_ple_seconds, st.prof_v3_attn_mix_seconds,
+                st.prof_v3_attn_layer_seconds, st.prof_v3_attn_moe_seconds,
+                st.prof_v3_dn_range_seconds);
+    std::printf("prof attn: forward %.3f combine %.3f\n",
+                st.prof_v3_attn_forward_seconds, st.prof_v3_attn_combine_seconds);
     std::printf("prefetch: jobs %llu bytes %.3f GiB io %.3f busy %.3f | tokens %llu decode_s %.3f\n",
                 static_cast<unsigned long long>(st.prefetch.jobs),
                 st.prefetch.bytes / 1073741824.0, st.prefetch.io_seconds,
@@ -543,7 +631,11 @@ int main(int argc, char** argv) {
   std::string fetch_addr;
   std::string prompt;
   std::string cubin_path = "/models/kllm_ops.cubin";
+#if defined(KLLM_DEFAULT_CPU)
+  std::string backend_name = "cpu";
+#else
   std::string backend_name = "kuda";
+#endif
   std::string system_prompt = "You are a helpful assistant.";
   int max_tokens = 64;
   uint32_t ctx = 2048;
@@ -567,6 +659,8 @@ int main(int argc, char** argv) {
   bool preload = false;
   bool profile = false;
   bool host_route = false;
+  bool ple_cache_flag = true;
+  bool pack_routed_flag = false;
   if (const char* e = std::getenv("KLLM_PLE_SHARD")) {
     if (*e) extra_shards.push_back(e);
   }
@@ -624,6 +718,553 @@ int main(int argc, char** argv) {
     std::free(w); std::free(x); std::free(y);
     return 0;
   }
+  if (argc >= 2 && std::string(argv[1]) == "nvfp4bw") {
+    const char* cubin = argc > 2 ? argv[2] : "/models/kllm_ops.cubin";
+    try {
+      std::unique_ptr<Backend> be = make_kuda_backend(cubin);
+      if (!be) { std::printf("nvfp4bw: FAIL no kuda backend\n"); return 1; }
+      uint64_t rows = 8192, cols = 2048;
+      int reps = 20;
+      if (argc > 3) rows = std::strtoull(argv[3], nullptr, 10);
+      if (argc > 4) cols = std::strtoull(argv[4], nullptr, 10);
+      if (argc > 5) reps = std::max(1, std::atoi(argv[5]));
+      const size_t wb_bytes = (size_t)(rows * (cols / 64) * 36);
+      std::vector<uint8_t> wb(wb_bytes);
+      for (size_t i = 0; i < wb_bytes; i += 36) {
+        wb[i] = 0x28; wb[i + 1] = 0x28; wb[i + 2] = 0x28; wb[i + 3] = 0x28;
+        for (int j = 0; j < 32; ++j) wb[i + 4 + j] = 0x33;
+      }
+      std::vector<float> xv(cols, 0.125f);
+      std::unique_ptr<Buffer> w = be->alloc(wb_bytes);
+      std::unique_ptr<Buffer> x = be->alloc(cols * sizeof(float));
+      std::unique_ptr<Buffer> y = be->alloc(rows * sizeof(float));
+      be->copy_to_device(*w, wb.data(), wb_bytes);
+      be->copy_to_device(*x, xv.data(), cols * sizeof(float));
+      if (be->repacks_weights())
+        be->prepare_weight(w->data(), GGMLType::NVFP4, rows, cols, wb_bytes);
+      be->synchronize();
+      if (std::getenv("KLLM_RP_DBG")) {
+        std::vector<uint8_t> rb(64);
+        be->copy_to_host(rb.data(), w->data(), rb.size());
+        std::printf("nvfp4bw: rp bytes:");
+        for (size_t i = 0; i < rb.size(); ++i) std::printf(" %02x", rb[i]);
+        std::printf("\n");
+      }
+      double t0 = now_ms();
+      for (int i = 0; i < reps; ++i)
+        be->matvec_device(GGMLType::NVFP4, w->data(), x->data(), y->data(), rows, cols);
+      be->synchronize();
+      double ms = (now_ms() - t0) / reps;
+      std::printf("nvfp4bw: nvfp4 %llux%llu %.3f ms  %.1f GB/s (%.1f us/launch)\n",
+                  (unsigned long long)rows, (unsigned long long)cols, ms,
+                  (double)wb_bytes / (ms * 1e6),
+                  ms * 1000.0);
+      {
+        float yh[4] = {0, 0, 0, 0};
+        const size_t ncopy = rows < 4 ? static_cast<size_t>(rows) : 4;
+        be->copy_to_host(yh, y->data(), ncopy * sizeof(float));
+        std::printf("nvfp4bw: y0=%.6f y1=%.6f y2=%.6f y3=%.6f\n",
+                    yh[0], yh[1], yh[2], yh[3]);
+      }
+      {
+        double tr0 = now_ms();
+        bool bok = true;
+        for (int i = 0; i < reps; ++i)
+          if (!be->bw_probe(w->data(), wb_bytes, y->data())) { bok = false; break; }
+        be->synchronize();
+        double rms = (now_ms() - tr0) / reps;
+        if (bok)
+          std::printf("nvfp4bw: rawread %llu bytes %.3f ms  %.1f GB/s\n",
+                      (unsigned long long)wb_bytes, rms,
+                      (double)wb_bytes / (rms * 1e6));
+        else
+          std::printf("nvfp4bw: rawread unavailable\n");
+      }
+      /* same byte count in F32 for the f32 gemv kernel */
+      uint64_t frows = (uint64_t)(wb_bytes / (cols * sizeof(float)));
+      if (frows >= 8) {
+        std::vector<float> fw(frows * cols, 0.1f);
+        frows = (frows / 8) * 8;
+        std::unique_ptr<Buffer> fbuf = be->alloc(frows * cols * sizeof(float));
+        be->copy_to_device(*fbuf, fw.data(), frows * cols * sizeof(float));
+        be->synchronize();
+        t0 = now_ms();
+        for (int i = 0; i < reps; ++i)
+          be->matvec_device(GGMLType::F32, fbuf->data(), x->data(), y->data(), frows, cols);
+        be->synchronize();
+        ms = (now_ms() - t0) / reps;
+        double fbytes = (double)frows * cols * sizeof(float);
+        std::printf("nvfp4bw: f32 %llux%llu %.3f ms  %.1f GB/s (%.1f us/launch)\n",
+                    (unsigned long long)frows, (unsigned long long)cols, ms,
+                    fbytes / (ms * 1e6), ms * 1000.0);
+      }
+      {
+        const uint64_t tr = 8, tc = 256;
+        std::vector<uint8_t> tw((size_t)(tr * (tc / 64) * 36), 0x28);
+        for (size_t i = 0; i < tw.size(); i += 36)
+          for (int j = 0; j < 32; ++j) tw[i + 4 + j] = (j & 1) ? 0xcc : 0x44;
+        std::vector<float> tx((size_t)tc, 0.1f), ty((size_t)tr, 0.f);
+        std::unique_ptr<Buffer> tb = be->alloc(tr * (tc / 64) * 36);
+        std::unique_ptr<Buffer> txb = be->alloc(tc * 4);
+        std::unique_ptr<Buffer> tyb = be->alloc(tr * 4);
+        be->copy_to_device(*tb, tw.data(), tw.size());
+        be->copy_to_device(*txb, tx.data(), tc * 4);
+        be->synchronize();
+        t0 = now_ms();
+        for (int i = 0; i < 200; ++i)
+          be->matvec_device(GGMLType::NVFP4, tb->data(), txb->data(), tyb->data(), tr, tc);
+        double tenq = now_ms() - t0;
+        be->synchronize();
+        double ttot = now_ms() - t0;
+        std::printf("nvfp4bw: tiny nvfp4 enqueue %.1f us total %.1f us\n",
+                    tenq * 1000.0 / 200.0, ttot * 1000.0 / 200.0);
+        std::unique_ptr<Buffer> tfw = be->alloc(tr * tc * 4);
+        std::unique_ptr<Buffer> tfy = be->alloc(tr * 4);
+        std::vector<float> tfv((size_t)(tr * tc), 0.1f);
+        be->copy_to_device(*tfw, tfv.data(), tfv.size() * 4);
+        be->synchronize();
+        t0 = now_ms();
+        for (int i = 0; i < 200; ++i)
+          be->matvec_device(GGMLType::F32, tfw->data(), txb->data(), tfy->data(), tr, tc);
+        be->synchronize();
+        double tms = (now_ms() - t0) / 200.0;
+        std::printf("nvfp4bw: tiny f32 launch %.1f us\n", tms * 1000.0);
+      }
+      return 0;
+    } catch (const std::exception& e) {
+      std::printf("nvfp4bw: FAIL %s\n", e.what());
+      return 1;
+    }
+  }
+  if (argc >= 2 && std::string(argv[1]) == "pfbw") {
+    const char* cubin = argc > 2 ? argv[2] : "/models/kllm_ops.cubin";
+    uint64_t rows = argc > 3 ? std::strtoull(argv[3], nullptr, 10) : 8192;
+    uint64_t cols = argc > 4 ? std::strtoull(argv[4], nullptr, 10) : 2048;
+    uint32_t T = argc > 5 ? static_cast<uint32_t>(std::atoi(argv[5])) : 5;
+    int reps = argc > 6 ? std::max(1, std::atoi(argv[6])) : 10;
+    try {
+      std::unique_ptr<Backend> be = make_kuda_backend(cubin);
+      if (!be) { std::printf("pfbw: FAIL no kuda backend\n"); return 1; }
+      const size_t wb_bytes = (size_t)(rows * (cols / 64) * 36);
+      const bool pw_rand = std::getenv("PFW_RAND") != nullptr;
+      const uint8_t pw_sc = std::getenv("PFW_SCALE") ? (uint8_t)std::strtoul(std::getenv("PFW_SCALE"), nullptr, 0) : (uint8_t)0x28;
+      const uint8_t pw_data = std::getenv("PFW_DATA") ? (uint8_t)std::strtoul(std::getenv("PFW_DATA"), nullptr, 0) : (uint8_t)0x33;
+      const float pw_x = std::getenv("PFW_X") ? (float)std::atof(std::getenv("PFW_X")) : 0.125f;
+      std::vector<uint8_t> wb(wb_bytes);
+      uint64_t pw_seed = 0x123456789abcdefULL;
+      auto pw_rnd = [&]() -> uint32_t {
+        pw_seed = pw_seed * 6364136223846793005ULL + 1442695040888963407ULL;
+        return (uint32_t)(pw_seed >> 32);
+      };
+      for (size_t i = 0; i < wb_bytes; i += 36) {
+        if (pw_rand) {
+          for (int j = 0; j < 4; ++j) wb[i + j] = (uint8_t)(0x30u + (pw_rnd() % 8u));
+          for (int j = 0; j < 32; ++j) wb[i + 4 + j] = (uint8_t)(pw_rnd() & 0xffu);
+        } else {
+          wb[i] = pw_sc; wb[i + 1] = pw_sc; wb[i + 2] = pw_sc; wb[i + 3] = pw_sc;
+          for (int j = 0; j < 32; ++j) wb[i + 4 + j] = pw_data;
+        }
+      }
+      std::vector<float> xv((size_t)T * cols, pw_x);
+      if (pw_rand) {
+        for (size_t i = 0; i < xv.size(); ++i)
+          xv[i] = ((int)(pw_rnd() % 4001u) - 2000) * 0.001f;
+      }
+      std::unique_ptr<Buffer> w = be->alloc(wb_bytes);
+      std::unique_ptr<Buffer> x = be->alloc((size_t)T * cols * sizeof(float));
+      std::unique_ptr<Buffer> y = be->alloc((size_t)T * rows * sizeof(float));
+      be->copy_to_device(*w, wb.data(), wb_bytes);
+      be->copy_to_device(*x, xv.data(), xv.size() * sizeof(float));
+      be->synchronize();
+      double t0 = now_ms();
+      for (int r = 0; r < reps; ++r) {
+        if (!be->prefill_gemm(GGMLType::NVFP4, w->data(), x->data(), y->data(),
+                              rows, cols, T)) {
+          std::printf("pfbw: prefill_gemm unsupported\n");
+          return 1;
+        }
+      }
+      double tenq = (now_ms() - t0) / reps;
+      be->synchronize();
+      double ms = (now_ms() - t0) / reps;
+      std::printf("pfbw: %llux%llu T=%u %.3f ms  %.1f GB/s weight, %.3f ms/token enq=%.3f\n",
+                  (unsigned long long)rows, (unsigned long long)cols, T, ms,
+                  (double)wb_bytes * reps / (ms * 1e6 * reps), ms / T, tenq);
+      std::vector<float> yh((size_t)T * rows);
+      be->copy_to_host(yh.data(), y->data(), yh.size() * sizeof(float));
+      std::printf("pfbw: y[0]=%.3f y[last]=%.3f (expect %.3f)\n",
+                  yh[0], yh[(size_t)(T - 1) * rows], 96.0);
+      if (pw_rand) {
+        const size_t nb = (size_t)(cols / 64u);
+        const size_t rb = nb * 36u;
+        std::vector<float> xdq((size_t)T * cols);
+        for (uint32_t tok = 0; tok < T; ++tok) {
+          for (size_t eb = 0; eb < nb * 4u; ++eb) {
+            const float *xs = &xv[(size_t)tok * cols + eb * 16u];
+            float amax = 0.0f;
+            for (int i = 0; i < 16; ++i) amax = std::max(amax, std::fabs(xs[i]));
+            uint32_t sb = h_ue4m3_enc(amax / 6.0f);
+            float sv = h_ue4m3_val(sb);
+            float qinv = (sv > 0.0f) ? (1.0f / sv) : 0.0f;
+            for (int i = 0; i < 16; ++i)
+              xdq[(size_t)tok * cols + eb * 16u + i] =
+                  h_e2m1_val((int)h_e2m1_enc(xs[i] * qinv)) * sv;
+          }
+        }
+        double max_abs = 0.0, max_ref = 0.0, sumsq = 0.0;
+        for (uint32_t tok = 0; tok < T; ++tok) {
+          for (uint64_t r = 0; r < rows; ++r) {
+            double acc = 0.0;
+            for (size_t b = 0; b < nb; ++b) {
+              const uint8_t *blk = &wb[(size_t)r * rb + b * 36u];
+              for (int kb = 0; kb < 4; ++kb) {
+                float ws = h_ue4m3_val(blk[kb]);
+                for (int i = 0; i < 16; ++i) {
+                  uint8_t byte = blk[4 + kb * 8 + (i & 7)];
+                  int nib = (i < 8) ? (byte & 15) : (byte >> 4);
+                  double w = (double)(h_e2m1_val(nib) * ws);
+                  double xq = (double)xdq[(size_t)tok * cols + b * 64u + kb * 16 + i];
+                  acc += w * xq;
+                }
+              }
+            }
+            double got = yh[(size_t)tok * rows + r];
+            double e = std::fabs(got - acc);
+            if (e > max_abs) max_abs = e;
+            if (std::fabs(acc) > max_ref) max_ref = std::fabs(acc);
+            sumsq += e * e;
+          }
+        }
+        std::printf("pfbw: RAND max_abs=%.6g rel=%.6g\n", max_abs,
+                    max_ref > 0 ? max_abs / max_ref : max_abs);
+      }
+      return 0;
+    } catch (const std::exception& e) {
+      std::printf("pfbw: FAIL %s\n", e.what());
+      return 1;
+    }
+  }
+  if (argc >= 2 && std::string(argv[1]) == "qkvtest") {
+    const char* cubin = argc > 2 ? argv[2] : "/models/kllm_ops.cubin";
+    const uint64_t nq = 2048, nk = 512, nv = 512, cols = 2048, hd = 64;
+    const int pos = 7;
+    const float base = 500000.0f;
+    try {
+      std::unique_ptr<Backend> be = make_kuda_backend(cubin);
+      if (!be) { std::printf("qkvtest: FAIL no kuda backend\n"); return 1; }
+      uint64_t seed = 12345;
+      auto rnd = [&]() -> uint32_t {
+        seed = seed * 6364136223846793005ULL + 1442695040888963407ULL;
+        return (uint32_t)(seed >> 32);
+      };
+      auto mk = [&](uint64_t rows) {
+        size_t nb = (size_t)rows * (cols / 64) * 36;
+        std::vector<uint8_t> wb(nb);
+        for (size_t i = 0; i < nb; i += 36) {
+          for (int j = 0; j < 4; ++j) wb[i + j] = (uint8_t)((rnd() % 0x60) + 1);
+          for (int j = 0; j < 32; ++j) wb[i + 4 + j] = (uint8_t)rnd();
+        }
+        std::unique_ptr<Buffer> w = be->alloc(nb);
+        be->copy_to_device(*w, wb.data(), nb);
+        if (be->repacks_weights())
+          be->prepare_weight(w->data(), GGMLType::NVFP4, rows, cols, nb);
+        return w;
+      };
+      std::unique_ptr<Buffer> wq = mk(nq);
+      std::unique_ptr<Buffer> wk = mk(nk);
+      std::unique_ptr<Buffer> wv = mk(nv);
+      std::vector<float> xv(cols);
+      for (uint64_t i = 0; i < cols; ++i) xv[i] = ((float)(int)(rnd() % 2001) - 1000.0f) * 0.001f;
+      std::unique_ptr<Buffer> x = be->alloc(cols * sizeof(float));
+      be->copy_to_device(*x, xv.data(), cols * sizeof(float));
+      std::vector<float> tab(512 * hd, 0.0f);
+      for (int p = 0; p < 512; ++p)
+        for (int j = 0; j < (int)(hd / 2); ++j) {
+          float freq = std::pow(base, -(float)(2 * j) / (float)hd);
+          float ang = (float)p * freq;
+          tab[(size_t)p * hd + j] = std::cos(ang);
+          tab[(size_t)p * hd + (hd / 2) + j] = std::sin(ang);
+        }
+      std::unique_ptr<Buffer> tabd = be->alloc(tab.size() * sizeof(float));
+      be->copy_to_device(*tabd, tab.data(), tab.size() * sizeof(float));
+      be->set_rope_lut(tabd->data(), 512, hd);
+      std::unique_ptr<Buffer> qf = be->alloc(nq * 4), kf = be->alloc(nk * 4), vf = be->alloc(nv * 4);
+      std::unique_ptr<Buffer> qr = be->alloc(nq * 4), kr = be->alloc(nk * 4), vr = be->alloc(nv * 4);
+      bool okf = be->matvec_qkv_norm_rope(GGMLType::NVFP4, wq->data(), qf->data(), nq,
+                                          wk->data(), kf->data(), nk,
+                                          wv->data(), vf->data(), nv,
+                                          x->data(), nullptr, x->data(), cols, 0.0f,
+                                          (uint32_t)pos, base, nullptr, (uint32_t)hd);
+      bool okr = be->matvec_fused3(GGMLType::NVFP4, wq->data(), qr->data(), nq,
+                                   wk->data(), kr->data(), nk,
+                                   wv->data(), vr->data(), nv, x->data(), cols);
+      if (okr) okr = be->rope_qk_fused(static_cast<float*>(qr->data()), (uint32_t)(nq / hd),
+                                       static_cast<float*>(kr->data()), (uint32_t)(nk / hd),
+                                       (uint32_t)hd, (uint32_t)pos, base, nullptr, false);
+      be->synchronize();
+      std::printf("qkvtest: fused=%d ref=%d\n", (int)okf, (int)okr);
+      if (!okf || !okr) return 1;
+      std::vector<float> a(nq), b(nq), akv(nk), bkv(nk), av(nv), bv(nv);
+      be->copy_to_host(a.data(), qf->data(), nq * 4);
+      be->copy_to_host(b.data(), qr->data(), nq * 4);
+      be->copy_to_host(akv.data(), kf->data(), nk * 4);
+      be->copy_to_host(bkv.data(), kr->data(), nk * 4);
+      be->copy_to_host(av.data(), vf->data(), nv * 4);
+      be->copy_to_host(bv.data(), vr->data(), nv * 4);
+      auto md = [](const std::vector<float>& u, const std::vector<float>& v) {
+        double m = 0.0, mx = 0.0;
+        for (size_t i = 0; i < u.size(); ++i) {
+          double d = std::fabs((double)u[i] - (double)v[i]);
+          if (d > m) m = d;
+          double a2 = std::fabs((double)u[i]);
+          if (a2 > mx) mx = a2;
+        }
+        return std::make_pair(m, mx);
+      };
+      auto dq = md(a, b); auto dk = md(akv, bkv); auto dv = md(av, bv);
+      std::printf("qkvtest: q maxdiff=%.3e (max=%.3e) k maxdiff=%.3e (max=%.3e) "
+                  "v maxdiff=%.3e (max=%.3e) %s\n",
+                  dq.first, dq.second, dk.first, dk.second, dv.first, dv.second,
+                  (dq.first < 1e-2 && dk.first < 1e-2 && dv.first < 1e-2) ? "PASS" : "FAIL");
+      return 0;
+    } catch (const std::exception& e) {
+      std::printf("qkvtest: FAIL %s\n", e.what());
+      return 1;
+    }
+  }
+  if (argc >= 2 && std::string(argv[1]) == "fusedbw") {
+    const char* cubin = argc > 2 ? argv[2] : "/models/kllm_ops.cubin";
+    int nm = argc > 3 ? std::atoi(argv[3]) : 2;
+    uint64_t n0 = argc > 4 ? std::strtoull(argv[4], nullptr, 10) : 8192;
+    uint64_t n1 = argc > 5 ? std::strtoull(argv[5], nullptr, 10) : 8192;
+    uint64_t n2 = argc > 6 ? std::strtoull(argv[6], nullptr, 10) : 0;
+    uint64_t cols = argc > 7 ? std::strtoull(argv[7], nullptr, 10) : 2048;
+    int reps = argc > 8 ? std::max(1, std::atoi(argv[8])) : 20;
+    try {
+      std::unique_ptr<Backend> be = make_kuda_backend(cubin);
+      if (!be) { std::printf("fusedbw: FAIL no kuda backend\n"); return 1; }
+      auto mk = [&](uint64_t rows) {
+        size_t nb = (size_t)rows * (cols / 64) * 36;
+        std::vector<uint8_t> wb(nb);
+        for (size_t i = 0; i < nb; i += 36) {
+          wb[i] = 0x28; wb[i + 1] = 0x28; wb[i + 2] = 0x28; wb[i + 3] = 0x28;
+          for (int j = 0; j < 32; ++j) wb[i + 4 + j] = 0x33;
+        }
+        std::unique_ptr<Buffer> w = be->alloc(nb);
+        be->copy_to_device(*w, wb.data(), nb);
+        if (be->repacks_weights())
+          be->prepare_weight(w->data(), GGMLType::NVFP4, rows, cols, nb);
+        return w;
+      };
+      std::unique_ptr<Buffer> w0 = mk(n0);
+      std::unique_ptr<Buffer> w1 = mk(n1);
+      std::unique_ptr<Buffer> w2 = (nm >= 3 && n2 > 0) ? mk(n2) : nullptr;
+      std::vector<float> xv(cols, 0.125f);
+      std::unique_ptr<Buffer> x = be->alloc(cols * sizeof(float));
+      std::unique_ptr<Buffer> y0 = be->alloc(n0 * sizeof(float));
+      std::unique_ptr<Buffer> y1 = be->alloc(n1 * sizeof(float));
+      std::unique_ptr<Buffer> y2 = (nm >= 3 && n2 > 0) ? be->alloc(n2 * sizeof(float)) : nullptr;
+      be->copy_to_device(*x, xv.data(), cols * sizeof(float));
+      be->synchronize();
+      double t0 = now_ms();
+      for (int r = 0; r < reps; ++r) {
+        bool ok = be->matvec_fused3(GGMLType::NVFP4, w0->data(), y0->data(), n0,
+                                    w1->data(), y1->data(), n1,
+                                    w2 ? w2->data() : nullptr,
+                                    y2 ? y2->data() : nullptr,
+                                    w2 ? n2 : 0, x->data(), cols);
+        if (!ok) { std::printf("fusedbw: FAIL matvec_fused3 returned false\n"); return 1; }
+      }
+      be->synchronize();
+      double ms = (now_ms() - t0) / reps;
+      double bytes = 0;
+      bytes += (double)n0 * (cols / 64) * 36;
+      bytes += (double)n1 * (cols / 64) * 36;
+      if (w2) bytes += (double)n2 * (cols / 64) * 36;
+      float yh = 0; be->copy_to_host(&yh, y0->data(), sizeof(float));
+      std::printf("fusedbw: nm=%d rows=%llu+%llu+%llu cols=%llu %.3f ms %.1f GB/s y0=%.3f\n",
+                  nm, (unsigned long long)n0, (unsigned long long)n1,
+                  (unsigned long long)n2, (unsigned long long)cols, ms,
+                  bytes / (ms * 1e6), yh);
+      return 0;
+    } catch (const std::exception& e) {
+      std::printf("fusedbw: FAIL %s\n", e.what());
+      return 1;
+    }
+  }
+  if (argc >= 2 && std::string(argv[1]) == "gatebw") {
+    const char* cubin = argc > 2 ? argv[2] : "/models/kllm_ops.cubin";
+    try {
+      std::unique_ptr<Backend> be = make_kuda_backend(cubin);
+      if (!be) { std::printf("gatebw: FAIL no kuda backend\n"); return 1; }
+      uint64_t rows = 8192, cols = 2048;
+      int reps = 20;
+      if (argc > 3) rows = std::strtoull(argv[3], nullptr, 10);
+      if (argc > 4) cols = std::strtoull(argv[4], nullptr, 10);
+      if (argc > 5) reps = std::max(1, std::atoi(argv[5]));
+      const size_t nb = (size_t)rows * (cols / 64) * 36;
+      std::vector<uint8_t> wb(nb);
+      for (size_t i = 0; i < nb; i += 36) {
+        wb[i] = 0x08; wb[i + 1] = 0x08; wb[i + 2] = 0x08; wb[i + 3] = 0x08;
+        for (int j = 0; j < 32; ++j) wb[i + 4 + j] = 0x11;
+      }
+      std::vector<float> xv(cols, 0.125f);
+      std::unique_ptr<Buffer> wg = be->alloc(nb);
+      std::unique_ptr<Buffer> wu = be->alloc(nb);
+      std::unique_ptr<Buffer> x = be->alloc(cols * sizeof(float));
+      std::unique_ptr<Buffer> h = be->alloc(rows * sizeof(float));
+      std::unique_ptr<Buffer> g = be->alloc(rows * sizeof(float));
+      std::unique_ptr<Buffer> u = be->alloc(rows * sizeof(float));
+      be->copy_to_device(*wg, wb.data(), nb);
+      be->copy_to_device(*wu, wb.data(), nb);
+      be->copy_to_device(*x, xv.data(), cols * sizeof(float));
+      if (be->repacks_weights()) {
+        be->prepare_weight(wg->data(), GGMLType::NVFP4, rows, cols, nb);
+        be->prepare_weight(wu->data(), GGMLType::NVFP4, rows, cols, nb);
+      }
+      be->synchronize();
+      double t0 = now_ms();
+      for (int i = 0; i < reps; ++i)
+        be->matvec_gate_silu(GGMLType::NVFP4, wg->data(), wu->data(), h->data(),
+                             rows, x->data(), cols);
+      be->synchronize();
+      double ms = (now_ms() - t0) / reps;
+      std::printf("gatebw: gate_silu %llux%llu %.3f ms  %.1f GB/s (%.1f us/launch)\n",
+                  (unsigned long long)rows, (unsigned long long)cols, ms,
+                  (double)(2 * nb) / (ms * 1e6), ms * 1000.0);
+      be->matvec_device(GGMLType::NVFP4, wg->data(), x->data(), g->data(), rows, cols);
+      be->matvec_device(GGMLType::NVFP4, wu->data(), x->data(), u->data(), rows, cols);
+      be->synchronize();
+      std::vector<float> hv(16), gv(16), uv(16);
+      be->copy_to_host(hv.data(), h->data(), hv.size() * sizeof(float));
+      be->copy_to_host(gv.data(), g->data(), gv.size() * sizeof(float));
+      be->copy_to_host(uv.data(), u->data(), uv.size() * sizeof(float));
+      double maxd = 0.0;
+      for (int i = 0; i < 16; ++i) {
+        const double gd = gv[i];
+        const double exp_ref = gd / (1.0 + std::exp(-gd)) * uv[i];
+        const double d = std::fabs(hv[i] - exp_ref);
+        if (d > maxd) maxd = d;
+      }
+      std::printf("gatebw: check h0=%.5f ref0=%.5f max_diff=%.3e %s\n",
+                  hv[0], gv[0] / (1.0 + std::exp(-gv[0])) * uv[0], maxd,
+                  maxd < 1e-2 ? "PASS" : "FAIL");
+      return 0;
+    } catch (const std::exception& e) {
+      std::printf("gatebw: FAIL %s\n", e.what());
+      return 1;
+    }
+  }
+  if (argc >= 2 && std::string(argv[1]) == "backendtest") {
+    const char* cubin = argc > 2 ? argv[2] : "/models/kllm_ops.cubin";
+    try {
+      std::unique_ptr<Backend> be = make_kuda_backend(cubin);
+      if (!be) {
+        std::printf("kllm backendtest: FAIL no kuda backend (%s)\n", cubin);
+        return 1;
+      }
+      std::printf("kllm backendtest: device=%s\n", be->describe().c_str());
+      const uint64_t rows = 4, cols = 16;
+      std::vector<float> w(rows * cols), x(cols), y(rows, 0.0f), ref(rows, 0.0f);
+      for (uint64_t i = 0; i < rows * cols; ++i)
+        w[i] = static_cast<float>((int)(i % 7) - 3) * 0.25f;
+      for (uint64_t k = 0; k < cols; ++k)
+        x[k] = static_cast<float>((int)(k % 5) - 2) * 0.5f;
+      for (uint64_t r = 0; r < rows; ++r)
+        for (uint64_t k = 0; k < cols; ++k)
+          ref[r] += w[r * cols + k] * x[k];
+      std::unique_ptr<Buffer> dw = be->alloc(w.size() * sizeof(float));
+      std::unique_ptr<Buffer> dy = be->alloc(y.size() * sizeof(float));
+      be->copy_to_device(*dw, w.data(), w.size() * sizeof(float));
+      be->matvec(GGMLType::F32, *dw, x.data(), *dy, rows, cols);
+      be->copy_to_host(y.data(), *dy, y.size() * sizeof(float));
+      float maxdiff = 0.0f;
+      for (uint64_t r = 0; r < rows; ++r) {
+        const float d = std::fabs(y[r] - ref[r]);
+        if (d > maxdiff) maxdiff = d;
+      }
+      std::printf("kllm backendtest: f32 gemv max_diff=%.3e %s\n", maxdiff,
+                  maxdiff <= 1e-4f ? "PASS" : "FAIL");
+      if (maxdiff > 1e-4f) return 1;
+      {
+        const uint64_t nr = 8, nc = 256;
+        const uint64_t nb = nr * (nc / 64);
+        std::vector<uint8_t> wb(nb * 36);
+        for (uint64_t b = 0; b < nb; ++b) {
+          uint8_t* blk = &wb[b * 36];
+          blk[0] = (uint8_t)(0x38 + (b & 3));
+          blk[1] = (uint8_t)(0x3c + (b & 1));
+          blk[2] = (uint8_t)(0x40 + (b & 3));
+          blk[3] = (uint8_t)(0x44 + (b & 1));
+          for (int i = 0; i < 32; ++i)
+            blk[4 + i] = (uint8_t)(((b * 7 + i * 5) & 0x0f) |
+                ((((b * 3 + i * 11 + 2) & 0x0f)) << 4));
+        }
+        std::vector<float> xv(nc), yv(nr, 0.0f), yref(nr, 0.0f);
+        std::vector<float> wf(nr * nc);
+        for (uint64_t k = 0; k < nc; ++k)
+          xv[k] = (float)((int)(k % 13) - 6) * 0.125f;
+        dequantize(GGMLType::NVFP4, wb.data(), wf.data(), nr * nc);
+        for (uint64_t r = 0; r < nr; ++r)
+          for (uint64_t k = 0; k < nc; ++k)
+            yref[r] += wf[r * nc + k] * xv[k];
+        std::unique_ptr<Buffer> wnb = be->alloc(wb.size());
+        std::unique_ptr<Buffer> ynb = be->alloc(yv.size() * sizeof(float));
+        be->copy_to_device(*wnb, wb.data(), wb.size());
+        be->matvec(GGMLType::NVFP4, *wnb, xv.data(), *ynb, nr, nc);
+        be->copy_to_host(yv.data(), *ynb, yv.size() * sizeof(float));
+        float ndiff = 0.0f;
+        for (uint64_t r = 0; r < nr; ++r) {
+          const float d = std::fabs(yv[r] - yref[r]);
+          if (d > ndiff) ndiff = d;
+        }
+        std::printf("kllm backendtest: nvfp4 gemv max_diff=%.3e %s\n", ndiff,
+                    ndiff <= 1e-3f ? "PASS" : "FAIL");
+        if (ndiff > 1e-3f) return 1;
+      }
+      {
+        const uint64_t nr = 1, nc = 256;
+        std::vector<float> xv(nc), gv(nc), yv(nc, 0.0f), yref(nc, 0.0f);
+        for (uint64_t i = 0; i < nc; ++i) {
+          xv[i] = (float)((int)(i % 11) - 5) * 0.25f;
+          gv[i] = 1.0f + (float)(i % 5) * 0.125f;
+        }
+        double ss = 0.0;
+        for (uint64_t i = 0; i < nc; ++i) ss += (double)xv[i] * xv[i];
+        const float inv = 1.0f / std::sqrt((float)(ss / (double)nc) + 1e-5f);
+        for (uint64_t i = 0; i < nc; ++i) yref[i] = xv[i] * inv * gv[i];
+        std::unique_ptr<Buffer> bx = be->alloc(nc * sizeof(float));
+        std::unique_ptr<Buffer> bg = be->alloc(nc * sizeof(float));
+        std::unique_ptr<Buffer> by = be->alloc(nc * sizeof(float));
+        be->copy_to_device(*bx, xv.data(), nc * sizeof(float));
+        be->copy_to_device(*bg, gv.data(), nc * sizeof(float));
+        be->rms_norm_grouped(static_cast<const float*>(bx->data()),
+                             static_cast<const float*>(bg->data()),
+                             static_cast<float*>(by->data()), 1, (uint32_t)nc,
+                             1e-5f, 1);
+        be->synchronize();
+        be->copy_to_host(yv.data(), *by, nc * sizeof(float));
+        float rdiff = 0.0f;
+        for (uint64_t i = 0; i < nc; ++i) {
+          const float d = std::fabs(yv[i] - yref[i]);
+          if (d > rdiff) rdiff = d;
+        }
+        std::printf("kllm backendtest: rmsnorm max_diff=%.3e %s\n", rdiff,
+                    rdiff <= 1e-3f ? "PASS" : "FAIL");
+        if (rdiff > 1e-3f) return 1;
+      }
+      return 0;
+    } catch (const std::exception& e) {
+      std::printf("kllm backendtest: FAIL %s\n", e.what());
+      return 1;
+    }
+  }
+  if (argc >= 2 && std::string(argv[1]) == "musabw") {
+    return musa_bench_driver(argc - 2, argv + 2);
+  }
+  if (argc >= 2 && std::string(argv[1]) == "gpuprobe") {
+    return musa_probe_driver(argc - 2, argv + 2);
+  }
   if (argc >= 2 && std::string(argv[1]) == "membw") {
     uint64_t mb = argc > 2 ? std::strtoull(argv[2], nullptr, 10) : 512;
     int th = argc > 3 ? std::atoi(argv[3]) : 0;
@@ -649,6 +1290,13 @@ int main(int argc, char** argv) {
     else if (a == "--system") system_prompt = next();
     else if (a == "--cubin") cubin_path = next();
     else if (a == "--backend") backend_name = next();
+    else if (a == "--musa-split") {
+      const int v = std::atoi(next());
+      if (v >= 0) set_musa_expert_split(v);
+    }
+    else if (a == "--musa-mask") {
+      set_musa_group_mask(std::atoi(next()));
+    }
     else if (a == "--threads" || a == "-t") {
       const int v = std::atoi(next());
       if (v > 0) set_cpu_matvec_threads(v);
@@ -662,6 +1310,8 @@ int main(int argc, char** argv) {
     }
     else if (a == "--prefetch") prefetch_depth = std::atoi(next());
     else if (a == "--preload") preload = true;
+    else if (a == "--pack-routed") pack_routed_flag = true;
+    else if (a == "--ple-cache") ple_cache_flag = true;
     else if (a == "--no-preload") preload = false;
     else if (a == "--profile" || a == "-P") { profile = true; set_cpu_matvec_profile(true); }
     else if (a == "--host-route") host_route = true;
@@ -724,6 +1374,7 @@ int main(int argc, char** argv) {
     const GGUFSet peek = GGUFSet::open(shards);
     arch = peek.meta_str("general.architecture", "");
   }
+  set_cpu_matvec_profile(profile);
   if (arch == "qwen4exp") {
     if (extra_shards.empty()) {
       const size_t slash = model_path.find_last_of('/');
@@ -752,6 +1403,8 @@ int main(int argc, char** argv) {
     lopt.preload = preload;
     lopt.profile = profile;
     lopt.host_route = host_route;
+    lopt.ple_cache = ple_cache_flag;
+    lopt.pack_routed = pack_routed_flag;
     return run_qwen4(shards, tk, prompt, system_prompt, raw, max_tokens, ctx, ignore_eos,
                      show_tokens, quiet, scfg, backend_name, cubin_path, lopt);
   }
@@ -938,6 +1591,7 @@ int main(int argc, char** argv) {
   }
   const double prefill_ms = now_ms() - t_pre0;
 
+  be->warmup_gpu();
   std::vector<uint32_t> out_ids;
   const double t_dec0 = now_ms();
   double decode_ms = 0.0;
@@ -1001,6 +1655,11 @@ int main(int argc, char** argv) {
   std::printf("prefill: %zu tokens in %.1f ms (%.2f tok/s)\n", ids.size(), prefill_ms, pre_tps);
   std::printf("decode: %zu tokens in %.1f ms (%.2f tok/s, %.2f ms/token)\n", out_ids.size(),
               decode_ms, dec_tps, out_ids.empty() ? 0.0 : decode_ms / out_ids.size());
+  if (std::getenv("KLLM_PRINT_TOKENS")) {
+    std::printf("tokens:");
+    for (uint32_t id : out_ids) std::printf(" %u", id);
+    std::printf("\n");
+  }
   cpu_matvec_print_profile();
   return 0;
 }

@@ -127,6 +127,12 @@ class AttnLayer {
   GGMLType o_type() const { return o_->type; }
   GGMLType idx_q_type() const { return idx_q_proj_->type; }
   GGMLType idx_k_type() const { return idx_k_proj_->type; }
+  const TensorInfo* q_tensor() const { return q_; }
+  const TensorInfo* k_tensor() const { return k_; }
+  const TensorInfo* v_tensor() const { return v_; }
+  const TensorInfo* o_tensor() const { return o_; }
+  const TensorInfo* idx_q_tensor() const { return idx_q_proj_; }
+  const TensorInfo* idx_k_tensor() const { return idx_k_proj_; }
 
   // Accumulated over every forward() since the last reset_times().
   // Accumulated over every forward() since the last reset_times(), and what the
@@ -141,6 +147,12 @@ class AttnLayer {
   // A null `out` leaves the projection on the device and does not wait.
   const float* forward(Backend& be, TensorCache& cache, const float* x, float* out,
                        AttnState& st, uint32_t pos) const;
+
+  // MUSA v3 fast path: the backend queues HC + Q/K/V/indexer projections into
+  // the CDM stream and flushes once; this does the host indexer/GQA and queues
+  // the output projection + HC combine back into the stream. Returns false
+  // before touching state when the backend cannot take this path.
+  bool forward_v3(Backend& be, float* res_dev, AttnState& st, uint32_t pos) const;
 
   // Windowed projections; packed KV retains single-token K/V arithmetic.
   // Returns null when the layer cannot take the device path for every token in

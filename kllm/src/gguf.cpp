@@ -69,7 +69,7 @@ const TypeEntry* find_type(GGMLType t) {
 // entries that no consumer here needs, so large ones are skipped rather than
 // materialised.
 constexpr uint64_t kMaxStringArrayKeep = 4096;
-constexpr uint64_t kMaxNumericArrayKeep = 1u << 20;
+constexpr uint64_t kMaxNumericArrayKeep = 4096;
 
 class Reader {
  public:
@@ -266,7 +266,6 @@ GGUFShard GGUFShard::open(const std::string& path) {
   }
   const uint64_t n_tensors = r.pod<uint64_t>();
   const uint64_t n_kv = r.pod<uint64_t>();
-
   for (uint64_t i = 0; i < n_kv; ++i) {
     const std::string key = r.str();
     const MetaType t = static_cast<MetaType>(r.pod<uint32_t>());

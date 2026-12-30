@@ -1,4 +1,5 @@
 #include "kllm/engine.hpp"
+#include "kllm/quant.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -17,6 +18,7 @@
 #endif
 
 namespace kllm {
+static double g_lt_ms[32]; static uint64_t g_lt_cnt[32];
 
 namespace {
 
@@ -43,6 +45,202 @@ void softmax(const float* logits, uint32_t n, float* out) {
   }
   const float inv = sum > 0.0 ? static_cast<float>(1.0 / sum) : 0.0f;
   for (uint32_t i = 0; i < n; ++i) out[i] *= inv;
+}
+
+void routed_scmn(const uint8_t* scp, uint32_t j, int& sc, int& mn) {
+  if (j < 4u) {
+    sc = (int)(scp[j] & 63u);
+    mn = (int)(scp[j + 4u] & 63u);
+  } else {
+    sc = (int)((scp[j + 4u] & 0xFu) | ((uint32_t)(scp[j - 4u] >> 6) << 4));
+    mn = (int)((scp[j + 4u] >> 4) | ((uint32_t)(scp[j] >> 6) << 4));
+  }
+}
+void pack_routed_q4_matrix(const uint8_t* raw, uint8_t* dst, uint32_t rows,
+                           uint32_t cols) {
+  const uint32_t nb = cols / 256u;
+  const uint32_t groups = (rows + 127u) / 128u;
+  std::memset(dst, 0, (size_t)groups * nb * 19456u);
+  for (uint32_t g = 0; g < groups; ++g) {
+    for (uint32_t b = 0; b < nb; ++b) {
+      uint8_t* bbase = dst + ((size_t)g * nb + b) * 19456u;
+      for (uint32_t lane = 0; lane < 128u; ++lane) {
+        const uint32_t r = g * 128u + lane;
+        if (r >= rows) continue;
+        const uint8_t* blk = raw + ((size_t)r * nb + b) * 144u;
+        uint8_t* db = bbase + lane * 16u;
+        uint8_t* dd = bbase + 18432u + lane * 8u;
+        int sc[8], mn[8];
+        for (uint32_t j = 0; j < 8u; ++j) routed_scmn(blk + 4, j, sc[j], mn[j]);
+        for (uint32_t p0 = 0; p0 < 4u; ++p0) {
+          db[p0 * 4 + 0] = (uint8_t)sc[2 * p0];
+          db[p0 * 4 + 1] = (uint8_t)sc[2 * p0 + 1];
+          db[p0 * 4 + 2] = (uint8_t)mn[2 * p0];
+          db[p0 * 4 + 3] = (uint8_t)mn[2 * p0 + 1];
+          std::memcpy(db + (size_t)(1 + 2 * p0) * 2048u, blk + 16 + p0 * 32, 16);
+          std::memcpy(db + (size_t)(2 + 2 * p0) * 2048u, blk + 32 + p0 * 32, 16);
+        }
+        float bias = 0.0f;
+        for (uint32_t p0 = 0; p0 < 4u; ++p0) {
+          int slo = 0, shi = 0;
+          for (uint32_t l = 0; l < 32u; ++l) {
+            const uint8_t qv = blk[16 + p0 * 32 + l];
+            slo += qv & 0xF;
+            shi += qv >> 4;
+          }
+          bias += 128.0f * ((float)sc[2 * p0] * (float)slo +
+                            (float)sc[2 * p0 + 1] * (float)shi);
+        }
+        std::memcpy(dd, &bias, 4);
+        std::memcpy(dd + 4, blk, 4);
+      }
+    }
+  }
+}
+void pack_routed_q5_matrix(const uint8_t* raw, uint8_t* dst, uint32_t rows,
+                           uint32_t cols) {
+  const uint32_t nb = cols / 256u;
+  const uint32_t groups = (rows + 127u) / 128u;
+  constexpr uint32_t kQ5Chunk = 23552u;
+  std::memset(dst, 0, (size_t)groups * nb * kQ5Chunk);
+  for (uint32_t g = 0; g < groups; ++g) {
+    for (uint32_t b = 0; b < nb; ++b) {
+      uint8_t* bbase = dst + ((size_t)g * nb + b) * kQ5Chunk;
+      for (uint32_t lane = 0; lane < 128u; ++lane) {
+        const uint32_t r = g * 128u + lane;
+        if (r >= rows) continue;
+        const uint8_t* blk = raw + ((size_t)r * nb + b) * 176u;
+        int sc[8], mn[8];
+        for (uint32_t j = 0; j < 8u; ++j) routed_scmn(blk + 4, j, sc[j], mn[j]);
+        uint8_t* db = bbase + lane * 16u;
+        for (uint32_t p0 = 0; p0 < 4u; ++p0) {
+          db[p0 * 4 + 0] = (uint8_t)sc[2 * p0];
+          db[p0 * 4 + 1] = (uint8_t)sc[2 * p0 + 1];
+          db[p0 * 4 + 2] = (uint8_t)mn[2 * p0];
+          db[p0 * 4 + 3] = (uint8_t)mn[2 * p0 + 1];
+        }
+        std::memcpy(bbase + 2048u + lane * 16u, blk + 16, 16);
+        std::memcpy(bbase + 4096u + lane * 16u, blk + 32, 16);
+        for (uint32_t idx = 0; idx < 8u; ++idx)
+          std::memcpy(bbase + (6144u + idx * 2048u) + lane * 16u,
+                      blk + 48 + idx * 16, 16);
+        int sumq[8] = {};
+        for (uint32_t j = 0; j < 4u; ++j) {
+          const uint8_t* qw = blk + 48 + j * 32;
+          const uint8_t* qh = blk + 16;
+          for (uint32_t cc = 0; cc < 2u; ++cc) {
+            for (uint32_t t = 0; t < 16u; ++t) {
+              const uint8_t lo = (uint8_t)((qw[cc * 16 + t] & 0xF) |
+                  (((qh[cc * 16 + t] >> (2 * j)) & 1u) << 4));
+              const uint8_t hi = (uint8_t)((qw[cc * 16 + t] >> 4) |
+                  (((qh[cc * 16 + t] >> (2 * j + 1)) & 1u) << 4));
+              sumq[2 * j] += (int)lo;
+              sumq[2 * j + 1] += (int)hi;
+            }
+          }
+        }
+        float bias = 0.0f;
+        for (uint32_t j = 0; j < 8u; ++j)
+          bias += 128.0f * (float)sc[j] * (float)sumq[j];
+        std::memcpy(bbase + 22528u + lane * 4u, &bias, 4);
+        std::memcpy(bbase + 23040u + lane * 4u, blk, 4);
+      }
+    }
+  }
+}
+void pack_routed_q4_expert(const uint8_t* raw, uint8_t* dst) {
+  constexpr uint64_t kMatRaw = 589824ull;
+  constexpr uint64_t kMatPacked = 622592ull;
+  /* raw = [gate][up][down]; dst = [packed gate][packed up][packed Q5 down]. */
+  pack_routed_q4_matrix(raw, dst, 512, 2048);
+  pack_routed_q4_matrix(raw + kMatRaw, dst + kMatPacked, 512, 2048);
+  pack_routed_q5_matrix(raw + 2ull * kMatRaw, dst + 2ull * kMatPacked, 2048, 512);
+}
+void pack_routed_q6_matrix(const uint8_t* raw, uint8_t* dst, uint32_t rows,
+                           uint32_t cols) {
+  const uint32_t nb = cols / 256u;
+  const uint32_t groups = (rows + 127u) / 128u;
+  uint8_t* dbase = dst + (size_t)groups * nb * 34816u;
+  std::memset(dst, 0, (size_t)groups * nb * 35072u);
+  uint8_t qlin[256];
+  for (uint32_t g = 0; g < groups; ++g) {
+    for (uint32_t b = 0; b < nb; ++b) {
+      uint8_t* bbase = dst + ((size_t)g * nb + b) * 34816u;
+      for (uint32_t lane = 0; lane < 128u; ++lane) {
+        const uint32_t r = g * 128u + lane;
+        if (r >= rows) continue;
+        const uint8_t* blk = raw + ((size_t)r * nb + b) * 210u;
+        const uint8_t* ql = blk;
+        const uint8_t* qh = blk + 128;
+        for (uint32_t n0 = 0; n0 < 256u; n0 += 128u) {
+          for (int l = 0; l < 32; ++l) {
+            qlin[n0 + l]      = (uint8_t)((ql[l] & 0xF) | (((qh[l] >> 0) & 3) << 4));
+            qlin[n0 + l + 32] = (uint8_t)((ql[l + 32] & 0xF) | (((qh[l] >> 2) & 3) << 4));
+            qlin[n0 + l + 64] = (uint8_t)((ql[l] >> 4) | (((qh[l] >> 4) & 3) << 4));
+            qlin[n0 + l + 96] = (uint8_t)((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4));
+          }
+          ql += 64;
+          qh += 32;
+        }
+        std::memcpy(bbase + lane * 16u, blk + 192, 16);
+        std::memcpy(dbase + (((size_t)g * nb + b) * 128u + lane) * 2u, blk + 208, 2);
+        for (int j = 0; j < 16; ++j)
+          std::memcpy(bbase + (size_t)(1 + j) * 2048u + lane * 16u, qlin + j * 16, 16);
+      }
+    }
+  }
+}
+void pack_routed_iq4_to_q8_matrix(const uint8_t* raw, uint8_t* dst, uint32_t rows,
+                                  uint32_t cols) {
+  static constexpr int8_t kIq4Nl[16] = {-127, -104, -83, -65, -49, -35, -22, -10,
+                                        1,    13,   25,  38,  53,  69,  89,  113};
+  const uint32_t nb = cols / 256u;
+  const uint32_t groups = (rows + 127u) / 128u;
+  std::memset(dst, 0, (size_t)groups * nb * 34816u);
+  for (uint32_t g = 0; g < groups; ++g) {
+    for (uint32_t b = 0; b < nb; ++b) {
+      uint8_t* bbase = dst + ((size_t)g * nb + b) * 34816u;
+      for (uint32_t lane = 0; lane < 128u; ++lane) {
+        const uint32_t r = g * 128u + lane;
+        if (r >= rows) continue;
+        const uint8_t* blk = raw + ((size_t)r * nb + b) * 136u;
+        uint16_t dh = 0, sh = 0;
+        std::memcpy(&dh, blk, 2);
+        std::memcpy(&sh, blk + 2, 2);
+        const uint8_t* sl = blk + 4;
+        const uint8_t* qs = blk + 8;
+        uint8_t* hdr = bbase + lane * 16u;
+        std::memcpy(hdr, &dh, 2);
+        for (uint32_t ib = 0; ib < 8u; ++ib) {
+          const int ls = (int)(((sl[ib >> 1] >> (4u * (ib & 1u))) & 0xFu) |
+                               (((sh >> (2u * ib)) & 3u) << 4)) - 32;
+          hdr[2u + ib] = (uint8_t)(int8_t)ls;
+          uint8_t q0[16], q1[16];
+          for (uint32_t j = 0; j < 16u; ++j) {
+            const uint8_t bv = qs[ib * 16u + j];
+            q0[j] = (uint8_t)((uint8_t)kIq4Nl[bv & 0xFu] ^ 0x80u);
+            q1[j] = (uint8_t)((uint8_t)kIq4Nl[bv >> 4] ^ 0x80u);
+          }
+          std::memcpy(bbase + (size_t)(1u + 2u * ib) * 2048u + lane * 16u, q0, 16);
+          std::memcpy(bbase + (size_t)(2u + 2u * ib) * 2048u + lane * 16u, q1, 16);
+        }
+      }
+    }
+  }
+}
+void pack_routed_q5_expert(const uint8_t* raw, uint8_t* dst) {
+  constexpr uint64_t kMatRaw = 720896ull;
+  constexpr uint64_t kMatPacked = 753664ull;
+  pack_routed_q5_matrix(raw, dst, 512, 2048);
+  pack_routed_q5_matrix(raw + kMatRaw, dst + kMatPacked, 512, 2048);
+  pack_routed_q6_matrix(raw + 2ull * kMatRaw, dst + 2ull * kMatPacked, 2048, 512);
+}
+void pack_routed_iq4_expert(const uint8_t* raw, uint8_t* dst) {
+  constexpr uint64_t kUpRaw = 557056ull;
+  constexpr uint64_t kQ8Packed = 1114112ull;
+  pack_routed_iq4_to_q8_matrix(raw, dst, 512, 2048);
+  pack_routed_iq4_to_q8_matrix(raw + kUpRaw, dst + kQ8Packed, 512, 2048);
+  pack_routed_q5_matrix(raw + 2ull * kUpRaw, dst + 2ull * kQ8Packed, 2048, 512);
 }
 
 }  // namespace
@@ -137,6 +335,32 @@ Engine::Engine(const std::vector<std::string>& shards, const EngineOptions& opt)
     n_used = std::max(n_used, l.moe->n_expert_used());
     n_expert = std::max(n_expert, l.moe->n_expert());
   }
+  routed_q4_candidate_.assign(n_layer_, false);
+  routed_q5_candidate_.assign(n_layer_, false);
+  routed_iq4_candidate_.assign(n_layer_, false);
+  if (opt_.pack_routed_q4) {
+    for (uint32_t il = 0; il < n_layer_; ++il) {
+      bool ok4 = n_expert != 0, ok5 = n_expert != 0, oki = n_expert != 0;
+      for (uint32_t e = 0; e < n_expert && (ok4 || ok5 || oki); ++e) {
+        const ExpertEntry& ex = index_.expert(il, e);
+        if (ok4)
+          ok4 = ex.gate.type == GGMLType::Q4_K && ex.up.type == GGMLType::Q4_K &&
+                ex.down.type == GGMLType::Q5_K && ex.gate.nbytes == 589824ull &&
+                ex.up.nbytes == 589824ull && ex.down.nbytes == 720896ull;
+        if (ok5)
+          ok5 = ex.gate.type == GGMLType::Q5_K && ex.up.type == GGMLType::Q5_K &&
+                ex.down.type == GGMLType::Q6_K && ex.gate.nbytes == 720896ull &&
+                ex.up.nbytes == 720896ull && ex.down.nbytes == 860160ull;
+        if (oki)
+          oki = ex.gate.type == GGMLType::IQ4_XS && ex.up.type == GGMLType::IQ4_XS &&
+                ex.down.type == GGMLType::Q5_K && ex.gate.nbytes == 557056ull &&
+                ex.up.nbytes == 557056ull && ex.down.nbytes == 720896ull;
+      }
+      routed_q4_candidate_[il] = ok4;
+      routed_q5_candidate_[il] = ok5;
+      routed_iq4_candidate_[il] = oki;
+    }
+  }
   ple_state_.reset(ple_cfg_);
   ple_hist_.assign(ple_cfg_.ngram_size, -1);
 
@@ -160,8 +384,16 @@ Engine::Engine(const std::vector<std::string>& shards, const EngineOptions& opt)
       pcfg.layers.resize(n_layer_);
       for (uint32_t il = 0; il < n_layer_; ++il) pcfg.layers[il] = il;
     }
-    pool_ = std::make_unique<ExpertPool>(index_, pcfg);
-  }
+    for (uint32_t il = 0; il < n_layer_; ++il) {
+      /* Only the Q4 gate/up pair is packed for the concurrent GPU/CPU split;
+       * its down projection and the Q5/IQ4 layers stay in the original layout
+       * so the CPU row-pool can read them directly. */
+      if (routed_q4_candidate_[il]) pcfg.packed_q4_layers.push_back(il);
+      else if (routed_q5_candidate_[il]) pcfg.packed_q5_layers.push_back(il);
+      else if (routed_iq4_candidate_[il]) pcfg.packed_down_q5_layers.push_back(il);
+    }
+      pool_ = std::make_unique<ExpertPool>(index_, pcfg);
+    }
 
   res_hc_.assign(static_cast<size_t>(hc_cfg_.hc) * hc_cfg_.n_embd, 0.0f);
   cur_.assign(hc_cfg_.n_embd, 0.0f);
@@ -178,6 +410,12 @@ Engine::Engine(const std::vector<std::string>& shards, const EngineOptions& opt)
 }
 
 Engine::~Engine() {
+  if (n_expert_ != 0) {
+    std::fprintf(stderr, "kllm layertype:");
+    for (uint32_t i = 0; i < 32u; ++i)
+      if (g_lt_cnt[i]) std::fprintf(stderr, " t%u=%.3f n%llu", i, g_lt_ms[i]/(double)g_lt_cnt[i], (unsigned long long)g_lt_cnt[i]);
+    std::fprintf(stderr, "\n");
+  }
   clear_layer_graphs();
   // A speculative read still in flight reports back into the pool, so it has to
   // land before the pool goes away.
@@ -419,6 +657,24 @@ void Engine::pin_expert_storage(Backend& be) {
     }
     be.synchronize();
   }
+  if (be.kind() == DeviceKind::Cpu) {
+    std::vector<const TensorInfo*> resident;
+    for (const TensorInfo& t : set_.tensors()) {
+      if (t.name == "token_embd.weight" || t.name == "per_layer_token_embd.weight") continue;
+      if (t.name.find("_exps") != std::string::npos) continue;
+      if (t.name.rfind("blk.", 0) == 0) {
+        const char* p = t.name.c_str() + 4;
+        uint32_t layer = 0;
+        while (*p >= '0' && *p <= '9') {
+          layer = layer * 10 + static_cast<uint32_t>(*p - '0');
+          ++p;
+        }
+        if (layer >= n_layer_) continue;
+      }
+      resident.push_back(&t);
+    }
+    cache_->preload(be, resident);
+  }
   if (pool_ && !shared_pool_) {
     pool_pins_.resize(pool_->layers());
     for (uint32_t il = 0; il < pool_->layers(); ++il) {
@@ -445,6 +701,142 @@ void Engine::grow_pin(HostPin& pin, uint64_t bytes) {
   }
 }
 
+void Engine::wait_ple_cache() {
+  if (!opt_.ple_cache) return;
+  for (const Layer& l : layers_) {
+    if (l.ple) {
+      l.ple->start_table_cache();
+      l.ple->wait_table_cache();
+    }
+  }
+}
+
+void Engine::enable_routed_q4_gpu(Backend& be) {
+  routed_q4_active_.assign(n_layer_, false);
+  routed_q5_active_.assign(n_layer_, false);
+  routed_iq4_active_.assign(n_layer_, false);
+  if (!pool_ || !be.supports_routed_q4_gateup() || opt_.trace || opt_.route_sink) return;
+  for (uint32_t il = 0; il < n_layer_; ++il) {
+    if ((!routed_q4_candidate_[il] && !routed_q5_candidate_[il] && !routed_iq4_candidate_[il]) ||
+        !pool_->all_ready(il)) return;
+  }
+  uint32_t done4 = 0, done5 = 0, donei = 0;
+  for (uint32_t il = 0; il < n_layer_; ++il) {
+    if (routed_q4_candidate_[il] && be.packed_q4_gpu_experts(8) >= 8 &&
+        pool_->layer_packed_q4(il) && pool_->all_ready(il)) {
+      pool_->repack_q4_layer(il, &pack_routed_q4_expert);
+      if (void* base = pool_->storage(il)) {
+        const uint64_t span = pool_->span(il);
+        if (span != 0) be.flush_host_range(base, (size_t)span);
+      }
+      routed_q4_active_[il] = true;
+      ++done4;
+    } else if (routed_q5_candidate_[il] && be.supports_routed_q5_gateup() &&
+               be.packed_q4_gpu_experts(8) >= 8 && pool_->layer_packed_q5(il) &&
+               pool_->all_ready(il)) {
+      pool_->repack_q4_layer(il, &pack_routed_q5_expert);
+      if (void* base = pool_->storage(il)) {
+        const uint64_t span = pool_->span(il);
+        if (span != 0) be.flush_host_range(base, (size_t)span);
+      }
+      routed_q5_active_[il] = true;
+      ++done5;
+    } else if (routed_iq4_candidate_[il] && pool_->layer_packed_down_q5(il) &&
+               pool_->all_ready(il)) {
+      pool_->repack_q4_layer(il, &pack_routed_iq4_expert);
+      if (void* base = pool_->storage(il)) {
+        const uint64_t span = pool_->span(il);
+        if (span != 0) be.flush_host_range(base, (size_t)span);
+      }
+      if (layers_[il].moe) layers_[il].moe->set_down_packed_q5(true);
+      routed_iq4_active_[il] = true;
+      ++donei;
+    }
+  }
+  std::fprintf(stderr, "kllm exp: packed routed q4=%u q5=%u iq4down=%u\n", done4, done5, donei);
+  if (done4 + done5 + donei == n_layer_ && pool_ != nullptr) {
+    v3_slot_offs_.assign(n_layer_, std::vector<uint32_t>(n_expert_, 0));
+    std::vector<Backend::MusaV3Layer> v3l(n_layer_);
+    bool ok = true;
+    for (uint32_t il = 0; il < n_layer_ && ok; ++il) {
+      const Layer& l = layers_[il];
+      Backend::MusaV3Layer& d = v3l[il];
+      d.eps = hc_cfg_.eps;
+      d.attn_hc_norm = cache_->get(be, *l.attn_mix->norm_tensor());
+      d.attn_hc_down = cache_->get(be, *l.attn_mix->down_tensor());
+      d.attn_hc_up = cache_->get(be, *l.attn_mix->up_tensor());
+      d.ffn_hc_norm = cache_->get(be, *l.ffn_mix->norm_tensor());
+      d.ffn_hc_down = cache_->get(be, *l.ffn_mix->down_tensor());
+      d.ffn_hc_up = cache_->get(be, *l.ffn_mix->up_tensor());
+      if (l.dn) {
+        d.is_dn = true;
+        DeltaNetState& st = dn_state_[il];
+        const size_t conv_bytes = (size_t)(dn_cfg_.conv_kernel - 1u) * dn_cfg_.conv_channels() * sizeof(float);
+        const size_t ssm_bytes = dn_cfg_.state_floats() * sizeof(float);
+        if (!st.conv_dev) st.conv_dev = be.alloc(conv_bytes);
+        if (!st.ssm_dev) st.ssm_dev = be.alloc(ssm_bytes);
+        if (!st.conv.empty()) be.copy_to_device(st.conv_dev->data(), st.conv.data(), conv_bytes);
+        else be.fill_zero(st.conv_dev->data(), conv_bytes);
+        if (!st.ssm.empty()) be.copy_to_device(st.ssm_dev->data(), st.ssm.data(), ssm_bytes);
+        else be.fill_zero(st.ssm_dev->data(), ssm_bytes);
+        d.dn_qkvz = cache_->get(be, *l.dn->qkvz_tensor());
+        d.dn_ba = cache_->get(be, *l.dn->ba_tensor());
+        d.dn_conv1d = cache_->get(be, *l.dn->conv1d_tensor());
+        d.dn_conv_state = st.conv_dev->data();
+        d.dn_dt_bias = cache_->get(be, *l.dn->dt_bias_tensor());
+        d.dn_ssm_a = cache_->get(be, *l.dn->a_tensor());
+        d.dn_ssm_norm = cache_->get(be, *l.dn->norm_tensor());
+        d.dn_ssm_state = st.ssm_dev->data();
+        d.dn_ssm_out = cache_->get(be, *l.dn->out_tensor());
+      } else if (l.attn) {
+        d.attn_cols = hc_cfg_.n_embd;
+        d.attn_q_rows = 2u * attn_cfg_.q_dim();
+        d.attn_kv_rows = attn_cfg_.kv_dim();
+        d.attn_o_cols = attn_cfg_.q_dim();
+        d.attn_idx_k_rows = attn_cfg_.idx_dim;
+        d.attn_idx_q_rows = attn_cfg_.idx_dim * attn_cfg_.idx_n_head;
+        d.attn_q = cache_->get(be, *l.attn->q_tensor());
+        d.attn_k = cache_->get(be, *l.attn->k_tensor());
+        d.attn_v = cache_->get(be, *l.attn->v_tensor());
+        d.attn_o = cache_->get(be, *l.attn->o_tensor());
+        d.attn_idx_k = cache_->get(be, *l.attn->idx_k_tensor());
+        d.attn_idx_q = cache_->get(be, *l.attn->idx_q_tensor());
+      }
+      l.moe->v3_device_ptrs(be, &d.router_w, &d.shexp_gate_inp, &d.sh_gate, &d.sh_up, &d.sh_down);
+      const uint8_t* pbase = static_cast<const uint8_t*>(pool_->storage(il));
+      if (pbase == nullptr) { ok = false; break; }
+      d.pool_base = pbase;
+      for (uint32_t e = 0; e < n_expert_; ++e) {
+        const void* sp = pool_->acquire(il, e);
+        if (sp == nullptr) { ok = false; break; }
+        v3_slot_offs_[il][e] = (uint32_t)(static_cast<const uint8_t*>(sp) - pbase);
+        pool_->release(il, e);
+      }
+      d.slot_offsets = v3_slot_offs_[il].data();
+      if (routed_q4_active_[il]) {
+        d.moe_type = 0u; d.up_off = 622592u; d.down_off = 1245184u;
+      } else if (routed_q5_active_[il]) {
+        d.moe_type = 1u; d.up_off = 753664u; d.down_off = 1507328u;
+      } else {
+        d.moe_type = 2u; d.up_off = 1114112u; d.down_off = 2228224u;
+      }
+    }
+    Backend::MusaV3Head v3h{};
+    v3h.hc_norm = cache_->get(be, *head_->mix().norm_tensor());
+    v3h.hc_down = cache_->get(be, *head_->mix().down_tensor());
+    v3h.hc_up = cache_->get(be, *head_->mix().up_tensor());
+    v3h.out_w = cache_->get(be, *head_->out_tensor());
+    v3h.n_vocab = head_->n_vocab();
+    v3h.eps = hc_cfg_.eps;
+    if (ok) {
+      if (!v3_logits_) v3_logits_ = be.alloc((uint64_t)head_->n_vocab() * sizeof(float));
+      if (!be.musa_v3_init(v3l.data(), n_layer_, v3h))
+        throw std::runtime_error("kllm musa_v3: initialization failed after expert repacking");
+      std::fprintf(stderr, "kllm musa_v3: CDM batched 40-layer GPU path ready\n");
+    }
+  }
+}
+
 uint64_t Engine::preload_experts() {
   if (!pool_) return 0;
   // Every slot is going to be touched, so each arena is registered in one call.
@@ -460,6 +852,8 @@ uint64_t Engine::preload_experts() {
     hp.registered = hp.capacity;
   }
   uint64_t placed = 0;
+  std::vector<std::pair<uint32_t, uint32_t>> pending;
+  pending.reserve(10240);
   for (uint32_t il = 0; il < n_layer_; ++il) {
     const MoeLayer& moe = *layers_[il].moe;
     // A pack ranks the slots by how often the router picks them, so walking slot
@@ -471,16 +865,19 @@ uint64_t Engine::preload_experts() {
       void* dst = pool_->insert(il, id, /*allow_evict=*/false);
       if (dst == nullptr) continue;
       ++placed;
-      prefetch_->submit_background(index_.expert(il, id), dst, [this, il, id](bool ok) {
-        if (ok) {
-          pool_->commit(il, id);
-        } else {
-          pool_->discard(il, id);
-        }
-      });
+      pending.emplace_back(il, id);
+      prefetch_->submit(index_.expert(il, id), dst);
     }
   }
-  prefetch_->wait_all();
+  prefetch_->wait_idle();
+  for (const auto& e : pending) pool_->commit(e.first, e.second);
+  if (pinned_backend_ != nullptr) {
+    for (uint32_t il = 0; il < pool_->layers(); ++il) {
+      void* base = pool_->storage(il);
+      const uint64_t span = pool_->span(il);
+      if (base != nullptr && span != 0) pinned_backend_->flush_host_range(base, (size_t)span);
+    }
+  }
   return placed;
 }
 
@@ -724,6 +1121,13 @@ void Engine::reset() {
   prof_router_gpu_seconds_ = 0.0;
   prof_moe_gpu_seconds_ = 0.0;
   prof_head_gpu_seconds_ = 0.0;
+  prof_v3_ple_seconds_ = 0.0;
+  prof_v3_attn_mix_seconds_ = 0.0;
+  prof_v3_attn_layer_seconds_ = 0.0;
+  prof_v3_attn_forward_seconds_ = 0.0;
+  prof_v3_attn_combine_seconds_ = 0.0;
+  prof_v3_attn_moe_seconds_ = 0.0;
+  prof_v3_dn_range_seconds_ = 0.0;
   attn_layer_seconds_ = 0.0;
   gather_seconds_ = 0.0;
   moe_seconds_ = 0.0;
@@ -744,6 +1148,7 @@ void Engine::gather_begin(uint32_t layer, const MoeLayer& moe, const ExpertSelec
     it = prewarm_reads_.erase(it);
   }
   g.layer = layer;
+  g.slot_bytes = moe.slot_bytes();
   g.ordered = sel;
   bool hit[kMaxExpertsUsed] = {};
   bool loading[kMaxExpertsUsed] = {};
@@ -815,9 +1220,14 @@ void Engine::gather_begin(uint32_t layer, const MoeLayer& moe, const ExpertSelec
         continue;
       }
       prefetch_->submit_background(index_.expert(layer, id), dst,
-                                   [this, layer, id](bool ok) {
+                                   [this, layer, id, dst](bool ok) {
                                      if (ok) {
                                        pool_->commit(layer, id);
+                                       if (pinned_backend_ != nullptr && dst != nullptr) {
+                                         const uint64_t n = index_.expert(layer, id).total_bytes();
+                                         const uint64_t aligned = (n + 4095ull) & ~4095ull;
+                                         pinned_backend_->flush_host_range(dst, (size_t)aligned);
+                                       }
                                      } else {
                                        pool_->discard(layer, id);
                                      }
@@ -859,6 +1269,8 @@ void Engine::gather_end(Gather& g) {
     pool_->commit(g.layer, id);
     g.slots[i] = pool_->acquire(g.layer, id);
     g.pinned[i] = true;
+    if (pinned_backend_ != nullptr && g.slots[i] != nullptr)
+      pinned_backend_->flush_host_range(g.slots[i], (size_t)g.slot_bytes);
   }
 }
 
@@ -944,6 +1356,8 @@ const float* Engine::forward_moe_pipeline(Backend& be, uint32_t layer,
           g.slots[i] = pool_->acquire(layer, g.ordered.ids[i]);
           g.pinned[i] = true;
           g.loading[i] = false;
+          if (pinned_backend_ != nullptr && g.slots[i] != nullptr)
+            pinned_backend_->flush_host_range(g.slots[i], (size_t)moe.slot_bytes());
         }
         if (be.is_device_addressable(g.slots[i])) {
           slots[next] = g.slots[i];
@@ -1054,6 +1468,7 @@ void Engine::decode(Backend& be, uint32_t token, float* logits, const float* emb
     std::memcpy(res_hc_.data() + static_cast<size_t>(c) * n_embd, embd_.data(),
                 n_embd * sizeof(float));
   }
+  be.musa_v3_sync();
   be.copy_to_device_async(res_dev, res_hc_.data(), hc_bytes);
   if (norm_fuse) {
     const HcMix& m0 = *layers_[0].attn_mix;
@@ -1064,6 +1479,19 @@ void Engine::decode(Backend& be, uint32_t token, float* logits, const float* emb
 
   for (uint32_t s = ple_hist_.size(); s-- > 1;) ple_hist_[s] = ple_hist_[s - 1];
   ple_hist_[0] = static_cast<int32_t>(token);
+  {
+    bool has_ple = false;
+    for (const Layer& l : layers_) {
+      if (l.ple) { has_ple = true; break; }
+    }
+    if (has_ple && rows_.size() >= ple_cfg_.n_heads()) {
+      ple_context(ple_cfg_, ple_hist_.data(), ctx_.data());
+      ple_rows(ple_cfg_, ctx_.data(), rows_.data());
+      for (const Layer& l : layers_) {
+        if (l.ple) l.ple->prefetch_rows(*prefetch_, rows_.data());
+      }
+    }
+  }
 
   // Tracing a device-resident value costs a wait, so the hook pays for one per
   // step only when it is installed.
@@ -1081,6 +1509,113 @@ void Engine::decode(Backend& be, uint32_t token, float* logits, const float* emb
   };
 
   for (uint32_t il = 0; il < n_layer_; ++il) {
+    if (be.musa_v3_ready() && !opt_.trace && !opt_.route_sink && il == 0u) {
+      bool head_done = false;
+      uint32_t v3_tok = 0u;
+      auto prof_v3 = [&]() {
+        if (!opt_.profile) return;
+        be.musa_v3_sync();
+        be.synchronize();
+        be.sync_accounting();
+      };
+      for (uint32_t cur_l = 0u; cur_l < n_layer_; ) {
+        const Layer& cl = layers_[cur_l];
+        if (cl.ple) {
+          ple_context(ple_cfg_, ple_hist_.data(), ctx_.data());
+          ple_rows(ple_cfg_, ctx_.data(), rows_.data());
+          be.musa_v3_sync();
+          be.invalidate_host_range(res_dev, hc_bytes);
+          std::memcpy(res_hc_.data(), res_dev, hc_bytes);
+          cl.ple->forward(be, *cache_, *prefetch_, rows_.data(), res_hc_.data(), ple_state_);
+          be.copy_to_device_async(res_dev, res_hc_.data(), hc_bytes);
+          prof_v3();
+          lap(prof_v3_ple_seconds_);
+          lap(ple_seconds_);
+        }
+        if (cl.dn) {
+          uint32_t end_l = cur_l + 1u;
+          while (end_l < n_layer_ && layers_[end_l].dn && !layers_[end_l].ple) ++end_l;
+          const bool do_head = (end_l == n_layer_) && head_enabled_;
+          if (!be.musa_v3_run_range(cur_l, end_l, static_cast<float*>(res_dev), false, do_head,
+                                    do_head ? static_cast<float*>(v3_logits_->data()) : nullptr,
+                                    &v3_tok))
+            throw std::runtime_error("kllm musa_v3: dn range failed");
+          if (do_head) head_done = true;
+          prof_v3();
+          lap(prof_v3_dn_range_seconds_);
+          lap(dn_seconds_);
+          cur_l = end_l;
+        } else {
+          const auto attn_fwd0 = std::chrono::steady_clock::now();
+          const bool v3_attn = cl.attn->forward_v3(
+              be, static_cast<float*>(res_dev), attn_state_[cur_l], pos_);
+          if (v3_attn) {
+            prof_v3();
+            prof_v3_attn_forward_seconds_ +=
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - attn_fwd0).count();
+            const AttnTimes& at = cl.attn->last();
+            attn_proj_seconds_ += at.proj_seconds;
+            attn_wait_seconds_ += at.wait_seconds;
+            attn_idx_seconds_ += at.idx_seconds;
+            attn_gqa_seconds_ += at.gqa_seconds;
+            lap(prof_v3_attn_layer_seconds_);
+            lap(attn_layer_seconds_);
+          } else {
+            if (!be.musa_v3_attn_hc_mix(cur_l, static_cast<const float*>(res_dev),
+                                        cur_.data(), inject_.data()))
+              throw std::runtime_error("kllm musa_v3: attn hc_mix failed");
+            prof_v3();
+            lap(prof_v3_attn_mix_seconds_);
+            lap2(mix_seconds_, mixer_seconds_);
+            prof_v3();
+            const float* blk_dev = cl.attn->forward(be, *cache_, cur_.data(), nullptr,
+                                                    attn_state_[cur_l], pos_);
+            prof_v3();
+            prof_v3_attn_forward_seconds_ +=
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - attn_fwd0).count();
+            {
+              const AttnTimes& at = cl.attn->last();
+              attn_proj_seconds_ += at.proj_seconds;
+              attn_wait_seconds_ += at.wait_seconds;
+              attn_idx_seconds_ += at.idx_seconds;
+              attn_gqa_seconds_ += at.gqa_seconds;
+            }
+            const auto attn_comb0 = std::chrono::steady_clock::now();
+            be.invalidate_host_range(res_dev, hc_bytes);
+            be.hc_combine(static_cast<float*>(res_dev), blk_dev, inject_.data(), hc, n_embd, 1, hc);
+            be.flush_host_range(res_dev, hc_bytes);
+            prof_v3();
+            prof_v3_attn_combine_seconds_ +=
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - attn_comb0).count();
+            lap(prof_v3_attn_layer_seconds_);
+            lap(attn_layer_seconds_);
+          }
+          uint32_t end_l = cur_l + 1u;
+          while (end_l < n_layer_ && layers_[end_l].dn && !layers_[end_l].ple) ++end_l;
+          const bool do_head = (end_l == n_layer_) && head_enabled_;
+          if (!be.musa_v3_run_range(cur_l, end_l, static_cast<float*>(res_dev), true, do_head,
+                                    do_head ? static_cast<float*>(v3_logits_->data()) : nullptr,
+                                    &v3_tok))
+            throw std::runtime_error("kllm musa_v3: attn+moe range failed");
+          if (do_head) head_done = true;
+          prof_v3();
+          lap(prof_v3_attn_moe_seconds_);
+          lap(moe_seconds_);
+          cur_l = end_l;
+        }
+      }
+      if (pool_) pool_->advance_token();
+      if (head_done) last_argmax_ = v3_tok;
+      if (head_done && logits != nullptr) {
+        be.invalidate_host_range(v3_logits_->data(), (size_t)head_->n_vocab() * sizeof(float));
+        std::memcpy(logits, v3_logits_->data(), (size_t)head_->n_vocab() * sizeof(float));
+        lap(head_seconds_);
+      }
+      residual_on_device_ = true;
+      ++pos_;
+      seconds_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+      return;
+    }
     const Layer& l = layers_[il];
     if (!graph_covered_.empty() && graph_covered_[il]) {
       continue;
@@ -1282,6 +1817,10 @@ void Engine::decode(Backend& be, uint32_t token, float* logits, const float* emb
       lap(gather_seconds_);
       prof(prof_moe_seconds_, prof_moe_gpu_seconds_);
     } else {
+    const bool q4_gpu = il < routed_q4_active_.size() && routed_q4_active_[il];
+    const bool q5_gpu = il < routed_q5_active_.size() && routed_q5_active_[il];
+    if (be.kind() != DeviceKind::Metal && be.kind() != DeviceKind::Kuda)
+      l.moe->forward_shared_async(be, ffn_dev);
     l.moe->route_logits(be, ffn_dev, route_logits_.data());
     be.set_sync_tag("S5 router");
     emit(il, "ffn_route_logits", route_logits_.data(), l.moe->n_expert());
@@ -1294,9 +1833,11 @@ void Engine::decode(Backend& be, uint32_t token, float* logits, const float* emb
     prof(prof_router_seconds_, prof_router_gpu_seconds_);
     std::vector<uint32_t> prewarm;
     if (pool_) {
-      softmax(route_logits_.data(), l.moe->n_expert(), route_probs_.data());
       pool_->observe(il, sel.ids, sel.weights, sel.n);
-      prewarm = pool_->speculate(il, route_probs_.data(), l.moe->n_expert(), sel.ids, sel.n);
+      if (!pool_->layer_full(il)) {
+        softmax(route_logits_.data(), l.moe->n_expert(), route_probs_.data());
+        prewarm = pool_->speculate(il, route_probs_.data(), l.moe->n_expert(), sel.ids, sel.n);
+      }
     }
     if (be.kind() == DeviceKind::Metal || be.kind() == DeviceKind::Kuda) {
       moe_dev = forward_moe_pipeline(be, il, sel, prewarm, ffn_dev);
@@ -1310,18 +1851,45 @@ void Engine::decode(Backend& be, uint32_t token, float* logits, const float* emb
     // registered so far, so extend the registration before the first use rather
     // than between the two halves of the mixture.
     if (pool_ && il < pool_pins_.size()) grow_pin(pool_pins_[il], pool_->span(il));
-    if (g.n_ready < g.ordered.n) {
-      // The experts already in the pool go to the device now, so the reads for
-      // the cold ones overlap the mixture instead of stalling in front of it.
-      l.moe->forward_stage(be, g.slots, g.ordered, 0, g.n_ready, ffn_dev);
-      be.submit();
-      gather_end(g);
-      lap(gather_seconds_);
-      l.moe->forward_stage(be, g.slots, g.ordered, g.n_ready, g.ordered.n, ffn_dev);
+    auto lt0 = std::chrono::steady_clock::now();
+    if (q4_gpu || q5_gpu) {
+      if (g.n_ready < g.ordered.n) {
+        gather_end(g);
+        lap(gather_seconds_);
+      }
+      for (uint32_t i = 0; i < g.ordered.n; ++i) {
+        if (!g.pinned[i])
+          throw std::runtime_error("kllm: routed hybrid requires resident experts");
+      }
+      if (q4_gpu) {
+        moe_dev = l.moe->forward_q4_gpu_hybrid(be, g.slots, g.ordered, ffn_dev,
+                                               g.reduce_order);
+        if (moe_dev == nullptr)
+          throw std::runtime_error("kllm: routed q4 hybrid launch failed");
+      } else {
+        moe_dev = l.moe->forward_q5_gpu_hybrid(be, g.slots, g.ordered, ffn_dev,
+                                               g.reduce_order);
+        if (moe_dev == nullptr)
+          throw std::runtime_error("kllm: routed q5 hybrid launch failed");
+      }
     } else {
-      l.moe->forward_stage(be, g.slots, g.ordered, 0, g.ordered.n, ffn_dev);
+      if (g.n_ready < g.ordered.n) {
+        l.moe->forward_stage(be, g.slots, g.ordered, 0, g.n_ready, ffn_dev);
+        be.submit();
+        gather_end(g);
+        lap(gather_seconds_);
+        l.moe->forward_stage(be, g.slots, g.ordered, g.n_ready, g.ordered.n, ffn_dev);
+      } else {
+        l.moe->forward_stage(be, g.slots, g.ordered, 0, g.ordered.n, ffn_dev);
+      }
+      moe_dev = l.moe->forward_reduce(be, g.ordered, ffn_dev, nullptr, g.reduce_order);
     }
-    moe_dev = l.moe->forward_reduce(be, g.ordered, ffn_dev, nullptr, g.reduce_order);
+    {
+      auto lt1 = std::chrono::steady_clock::now();
+      uint32_t ty = (uint32_t)l.moe->gate_type() & 31u;
+      g_lt_ms[ty] += std::chrono::duration<double>(lt1-lt0).count()*1000.0;
+      ++g_lt_cnt[ty];
+    }
     be.set_sync_tag("S7 reduce");
     for (uint32_t i = 0; i < g.ordered.n; ++i) {
       if (g.pinned[i]) pool_->release(il, g.ordered.ids[i]);
@@ -1384,6 +1952,22 @@ void Engine::prefetch_routed_slots(Backend& be) {
       if (end > begin) ::madvise(base + begin, static_cast<size_t>(end - begin), MADV_WILLNEED);
     }
   }
+}
+
+uint32_t Engine::decode_argmax(Backend& be, uint32_t token, const float* embedding) {
+  if (be.musa_v3_ready()) {
+    decode(be, token, nullptr, embedding);
+    return last_argmax_;
+  }
+  std::vector<float> tmp(static_cast<size_t>(n_vocab()));
+  decode(be, token, tmp.data(), embedding);
+  uint32_t best = 0u;
+  float bv = tmp[0];
+  for (uint32_t i = 1; i < n_vocab(); ++i) {
+    if (tmp[i] > bv) { bv = tmp[i]; best = i; }
+  }
+  last_argmax_ = best;
+  return best;
 }
 
 void Engine::decode_batch(Backend& be, const uint32_t* tokens, uint32_t n_tokens,
@@ -1832,6 +2416,13 @@ EngineStats Engine::stats() const {
   s.prof_router_gpu_seconds = prof_router_gpu_seconds_;
   s.prof_moe_gpu_seconds = prof_moe_gpu_seconds_;
   s.prof_head_gpu_seconds = prof_head_gpu_seconds_;
+  s.prof_v3_ple_seconds = prof_v3_ple_seconds_;
+  s.prof_v3_attn_mix_seconds = prof_v3_attn_mix_seconds_;
+  s.prof_v3_attn_layer_seconds = prof_v3_attn_layer_seconds_;
+  s.prof_v3_attn_forward_seconds = prof_v3_attn_forward_seconds_;
+  s.prof_v3_attn_combine_seconds = prof_v3_attn_combine_seconds_;
+  s.prof_v3_attn_moe_seconds = prof_v3_attn_moe_seconds_;
+  s.prof_v3_dn_range_seconds = prof_v3_dn_range_seconds_;
   s.gather_seconds = gather_seconds_;
   s.moe_seconds = moe_seconds_;
   s.graph_seconds = graph_seconds_;
