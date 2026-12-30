@@ -68,7 +68,7 @@ def budget(text, pairs):
 gen = pathlib.Path('.gen')
 (gen / 'image_budget.glsl').write_text(budget(opt, (
     ('domarch(ro,rd,100', 'domarch(ro,rd,%d' % steps),
-    ('shadowmarch(march.rp,l,30', 'shadowmarch(march.rp,l,%d' % shsteps))))
+    ('shadowmarch(march.rp,l,30', 'shadowmarch(march.rp,l,%d' % shsteps)))))
 (gen / 'image_ref.glsl').write_text(src)
 
 frag = pathlib.Path('shaders/vktuner.frag').read_text()

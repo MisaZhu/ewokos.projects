@@ -920,7 +920,7 @@ static void gpu_build_fs(vk_pipeline *p, gpu_pipeline *gp)
     struct pglc_stage *cs;
     vk_gpu_cache_rec *rec;
     char *glsl = NULL, err[256];
-    uint32_t blobsz, gpu_ver;
+    uint32_t blobsz, gpu_ver, gflags;
     uint64_t key;
     void *blob = NULL;
     int32_t handle;
@@ -935,9 +935,19 @@ static void gpu_build_fs(vk_pipeline *p, gpu_pipeline *gp)
         return;
     }
 
+    gpu_ver = vkclient_gpu_version();
+    /* apple/m4 (Apple9) has no texture-sampling port and rejects function-temp
+     * arrays, so its fullscreen kernel takes the soft-texture + constant-table
+     * lowering form (local 8x16).  When the generated text matches a precompiled
+     * static kernel (fs_static: the GLES tuner's own AGX_FS binary) the
+     * serialized blob is the v1 PGL blob and rides the PGL verb + vk_gfx_draw,
+     * exactly like the OpenGL apps; anything else stays a dynamic single-kernel
+     * geom_kind 0 blob uploaded through the CL verb (vk_program_upload). */
+    gflags = (gpu_ver == 8132u) ? SPIRV_GEOM_SOFT_TEX : 0u;
+
     /* 1. generate the one-invocation-per-pixel kernel (re-runs the structural
      *    gate, so a caller may simply try this and fall back on decline). */
-    if (spirv_to_fullscreen_kernel((spirv_module *)fmod, fe, &gp->fslayout,
+    if (spirv_to_fullscreen_kernel((spirv_module *)fmod, fe, gflags, &gp->fslayout,
                                    &glsl, err, sizeof(err)) != 0 || !glsl) {
         fprintf(stderr, "vulkan-gpu: fullscreen kernel DECLINED: %.200s\n",
                 err[0] ? err : "(no reason)");
@@ -947,11 +957,12 @@ static void gpu_build_fs(vk_pipeline *p, gpu_pipeline *gp)
     /* 1b. disk cache.  Single-source key (the geom pair's key covers two texts,
      *     so the two records can never collide) and the record's glayout carries
      *     fs_route, which the loader's struct-size check also guards. */
-    gpu_ver = vkclient_gpu_version();
     key = vk_gpu_cache_key(glsl, NULL);
     rec = vk_gpu_cache_load(gpu_ver, VK_GPU_CACHE_GFX, key);
     if (rec) {
-        handle = vk_gfx_program_upload(rec->blob, rec->blob_size);
+        handle = (gpu_ver == 8132u && !rec->glayout.fs_static)
+            ? vk_program_upload(rec->blob, rec->blob_size)
+            : vk_gfx_program_upload(rec->blob, rec->blob_size);
         if (handle >= 0) {
             gp->fslayout     = rec->glayout;
             gp->fs_dwords    = rec->b_dwords;
@@ -983,6 +994,11 @@ static void gpu_build_fs(vk_pipeline *p, gpu_pipeline *gp)
     free(glsl);
 
     cs = &res.stage[PGLC_STAGE_COMPUTE];
+    /* A static precompiled stage (no backend, one code word) serializes to the
+     * v1 PGL blob that bsp_g3d_draw_fs dispatches with agx_dispatch_batch - the
+     * GLES tuner's route - so it is uploaded and drawn through the PGL verb.  A
+     * backend-assisted compile (v2 blob) keeps the CL verb on 8132. */
+    gp->fslayout.fs_static = (cs->backend == NULL && cs->code_words == 1) ? 1 : 0;
     gp->fs_dwords = cs->uniform_blob_dwords;
     if (gfx_copy_bindings(&gp->fs_bindings, &gp->nfs_bindings, cs) != 0) {
         pglc_program_free(&res);
@@ -1015,7 +1031,9 @@ static void gpu_build_fs(vk_pipeline *p, gpu_pipeline *gp)
         return;
     }
 
-    handle = vk_gfx_program_upload(blob, blobsz);
+    handle = (gpu_ver == 8132u && !gp->fslayout.fs_static)
+        ? vk_program_upload(blob, blobsz)
+        : vk_gfx_program_upload(blob, blobsz);
     /* Persist only a blob the daemon accepted (see gpu_prepare). */
     if (handle >= 0)
         vk_gpu_cache_store_gfx(gpu_ver, key, &gp->fslayout,
@@ -1754,36 +1772,133 @@ static VkResult gpu_draw(vk_command_buffer *cb, vk_draw_ctx *dc,
                         if (gfx_pack_flat(dc, &gp->fslayout, gp->fs_bindings,
                                           gp->nfs_bindings, 0, fs_unif) != 0)
                             pack_ok = 0;
+                        /* soft-texture geometry (SPIRV_GEOM_SOFT_TEX): per-unit
+                         * size/filter defaults, mirroring the raster route. */
+                        for (j = 0; pack_ok && j < ntex; j++) {
+                            char tnm[32];
+                            snprintf(tnm, sizeof tnm, "uTexW%u", (unsigned)j);
+                            v4[0] = tex[j].w;
+                            gfx_pack(gp->fs_bindings, gp->nfs_bindings, 0, fs_unif,
+                                     tnm, v4, 1);
+                            snprintf(tnm, sizeof tnm, "uTexH%u", (unsigned)j);
+                            v4[0] = tex[j].h;
+                            gfx_pack(gp->fs_bindings, gp->nfs_bindings, 0, fs_unif,
+                                     tnm, v4, 1);
+                            snprintf(tnm, sizeof tnm, "uTexLin%u", (unsigned)j);
+                            v4[0] = tex[j].linear ? 1u : 0u;
+                            gfx_pack(gp->fs_bindings, gp->nfs_bindings, 0, fs_unif,
+                                     tnm, v4, 1);
+                        }
                     }
                 }
                 if (pack_ok) {
-                    /* The daemon ignores the geometry request entirely for
-                     * is_geom == 0 (only nverts / pos.w == nverts are validated
-                     * upstream), so a 1-float dummy stream carries the real vertex
-                     * count and nothing else. */
-                    float *fs_attr = (float *)vk_gfx_attr_stage(nverts, 1u);
-                    if (fs_attr) {
-                        /* first_frame = 1: skip the host->canvas staging.  Safe
-                         * because the gate proved there is no discard and the
-                         * kernel writes every canvas pixel, so no stale canvas
-                         * content can survive. */
-                        rc = vk_gfx_draw(gp->fs_handle, fb_host, rt_w, rt_h, fb_stride,
-                                         (cim->mem && cim->mem->gfx_shm > 0) ? cim->mem->gfx_shm : 0,
-                                         fs_attr, nverts, 1u,
-                                         NULL, 0u,
-                                         fs_unif, fs_unif_n,
-                                         1 /*first_frame*/, 0u, 1.0f,
-                                         ntex ? tex : NULL, ntex, 0,
-                                         0, 0, 0, 0);
+                    if (vkclient_gpu_version() == 8132u &&
+                        !gp->fslayout.fs_static) {
+                        /* apple/m4 (Apple9): the fullscreen kernel is a plain
+                         * geom_kind 0 CL program, so dispatch it over the pixel
+                         * grid with the CL verb.  (A static twin of a GLES
+                         * kernel is fs_static and takes the PGL branch below.)
+                         * Arguments: 0 = framebuffer,
+                         * 3 = a valid dummy slot (the params page rides binding 3
+                         * and bsp_cl_dispatch only skips resource_kind == 1 UBOs,
+                         * while the runtime binds AGX_PARAMS_VA over binding 3
+                         * regardless of the staged arg), 4+j = soft texture j as
+                         * tightly packed RGBA8 words. */
+                        uint32_t lx = gp->fslayout.fs_local_x ? gp->fslayout.fs_local_x : 64u;
+                        uint32_t ly = gp->fslayout.fs_local_y ? gp->fslayout.fs_local_y : 1u;
+                        uint32_t wg[3];
+                        void *arg_host[VKCLIENT_MAX_ARGS];
+                        uint32_t arg_size[VKCLIENT_MAX_ARGS];
+                        int arg_shm[VKCLIENT_MAX_ARGS];
+                        uint32_t nargs, dummy = 0, di;
+                        uint32_t *fb_tight = NULL;
+                        void *fb_ptr = NULL;
+                        int fb_copyback = 0;
+                        wg[0] = (canvas_w + lx - 1u) / lx;
+                        wg[1] = (rt_h + ly - 1u) / ly;
+                        wg[2] = 1u;
+                        memset(arg_host, 0, sizeof(arg_host));
+                        memset(arg_size, 0, sizeof(arg_size));
+                        memset(arg_shm, 0, sizeof(arg_shm));
+                        /* Framebuffer: use the image's GPU-addressable shm in
+                         * place when its rows are tight to the canvas; otherwise
+                         * render into a tight staging buffer and copy the rows
+                         * back.  The gate proved the kernel writes every canvas
+                         * pixel, so no staging copy-in is needed. */
+                        if (fb_stride == canvas_w * 4u) {
+                            fb_ptr = fb_host;
+                            if (cim->mem && cim->mem->gfx_shm > 0)
+                                arg_shm[0] = cim->mem->gfx_shm;
+                        } else {
+                            fb_tight = (uint32_t *)malloc((size_t)canvas_w * rt_h * 4u);
+                            if (fb_tight) {
+                                fb_ptr = fb_tight;
+                                fb_copyback = 1;
+                            }
+                        }
+                        if (fb_ptr) {
+                            arg_host[0] = fb_ptr;
+                            arg_size[0] = canvas_w * rt_h * 4u;
+                            arg_host[3] = &dummy;
+                            arg_size[3] = 4u;
+                            for (di = 0; di < ntex && 4u + di < VKCLIENT_MAX_ARGS; di++) {
+                                arg_host[4u + di] = (void *)tex[di].host;
+                                arg_size[4u + di] = tex[di].w * tex[di].h * 4u;
+                            }
+                            nargs = ntex ? (4u + (ntex < VKCLIENT_MAX_ARGS - 4u
+                                                  ? ntex : VKCLIENT_MAX_ARGS - 4u)) : 4u;
+                            rc = vk_kernel_dispatch(gp->fs_handle, wg, lx * ly,
+                                                    arg_host, arg_size, arg_shm,
+                                                    nargs, fs_unif, fs_unif_n);
+                            if (rc == VKCLIENT_OK && fb_copyback && fb_tight) {
+                                for (di = 0; di < rt_h; di++)
+                                    memcpy((uint8_t *)fb_host + (size_t)di * fb_stride,
+                                           (uint8_t *)fb_tight + (size_t)di * canvas_w * 4u,
+                                           (size_t)rt_w * 4u);
+                            }
+                            free(fb_tight);
+                            free(fs_unif);
+                            if (rc == VKCLIENT_OK)
+                                return VK_SUCCESS;
+                            fprintf(stderr, "vulkan-gpu: fullscreen CL draw rc=%d (handle=%d "
+                                            "wg=%u,%u ls=%u unif=%u tex=%u): replaying on the CPU\n",
+                                    (int)rc, (int)gp->fs_handle, wg[0], wg[1], lx * ly,
+                                    fs_unif_n, ntex);
+                            return cpu_draw(cb, dc, vertexCount, firstVertex,
+                                            instanceCount, firstInstance,
+                                            index_data, index_type);
+                        }
                         free(fs_unif);
-                        if (rc == VKCLIENT_OK)
-                            return VK_SUCCESS;
-                        fprintf(stderr, "vulkan-gpu: fullscreen draw rc=%d (handle=%d "
-                                        "nverts=%u unif=%u tex=%u): replaying on the CPU\n",
-                                (int)rc, (int)gp->fs_handle, nverts, fs_unif_n, ntex);
-                        return cpu_draw(cb, dc, vertexCount, firstVertex,
-                                        instanceCount, firstInstance,
-                                        index_data, index_type);
+                        fs_unif = NULL;
+                    } else {
+                        /* The daemon ignores the geometry request entirely for
+                         * is_geom == 0 (only nverts / pos.w == nverts are validated
+                         * upstream), so a 1-float dummy stream carries the real vertex
+                         * count and nothing else. */
+                        float *fs_attr = (float *)vk_gfx_attr_stage(nverts, 1u);
+                        if (fs_attr) {
+                            /* first_frame = 1: skip the host->canvas staging.  Safe
+                             * because the gate proved there is no discard and the
+                             * kernel writes every canvas pixel, so no stale canvas
+                             * content can survive. */
+                            rc = vk_gfx_draw(gp->fs_handle, fb_host, rt_w, rt_h, fb_stride,
+                                             (cim->mem && cim->mem->gfx_shm > 0) ? cim->mem->gfx_shm : 0,
+                                             fs_attr, nverts, 1u,
+                                             NULL, 0u,
+                                             fs_unif, fs_unif_n,
+                                             1 /*first_frame*/, 0u, 1.0f,
+                                             ntex ? tex : NULL, ntex, 0,
+                                             0, 0, 0, 0);
+                            free(fs_unif);
+                            if (rc == VKCLIENT_OK)
+                                return VK_SUCCESS;
+                            fprintf(stderr, "vulkan-gpu: fullscreen draw rc=%d (handle=%d "
+                                            "nverts=%u unif=%u tex=%u): replaying on the CPU\n",
+                                    (int)rc, (int)gp->fs_handle, nverts, fs_unif_n, ntex);
+                            return cpu_draw(cb, dc, vertexCount, firstVertex,
+                                            instanceCount, firstInstance,
+                                            index_data, index_type);
+                        }
                     }
                 }
                 free(fs_unif);

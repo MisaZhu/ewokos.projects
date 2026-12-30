@@ -196,6 +196,18 @@ typedef struct spirv_geom_layout {
      * adding it changes sizeof(spirv_geom_layout) and invalidates every persisted
      * cache record built by an older back-end. */
     int      fs_route;
+    /* Fullscreen compute workgroup shape actually baked into the emitted kernel
+     * (the back-end derives the dispatch grid from it).  Declared after fs_route
+     * so sizeof keeps changing whenever the layout does (cache invalidation). */
+    uint32_t fs_local_x;
+    uint32_t fs_local_y;
+    /* 1 => the back-end compiled the fullscreen kernel onto a STATIC
+     * precompiled stage (the m4 twin of the GLES tuner): the serialized blob is
+     * the v1 PGL blob the daemon dispatches via bsp_g3d_draw_fs, so the caller
+     * uploads through the PGL verb and draws with vk_gfx_draw instead of the
+     * CL verb.  0 => dynamic compute kernel (v2 blob).  Persisted with the
+     * layout so a cache hit keeps the route. */
+    int      fs_static;
 } spirv_geom_layout;
 
 typedef struct spirv_geom_kernels {
@@ -309,13 +321,18 @@ int spirv_to_geom_kernels_ex(spirv_module *vmod, const spirv_entry *vs,
  * spirv_to_fullscreen_kernel() generates the kernel source.  It re-runs the gate
  * first, so a caller may simply try it and fall back on -1.  On success *out_src
  * is a malloc()ed GLSL ES 3.10 source the caller frees, and *Lout carries the
- * sampler list + flattened members with fs_route set.  The kernel declares
- * exactly ONE SSBO (binding 0, the framebuffer), local_size 32x8x1, and the
- * uniforms uViewportWH / uFbStride / uFbSwizzle. */
+ * sampler list + flattened members with fs_route set.  The kernel declares the
+ * framebuffer SSBO at binding 0 and the uniforms uViewportWH / uFbStride /
+ * uFbSwizzle.  With flags==0 it bakes local_size 64x1x1 and hardware sampler2D
+ * uniforms; with SPIRV_GEOM_SOFT_TEX it bakes local_size 8x16x1 (the proven M4
+ * fullscreen shape) and lowers each sampler to a uint[] SSBO at binding 4+unit
+ * with uTexW/H/Lin uniforms (the Apple9 compute path, which rejects texture()).
+ * Lout->fs_local_x / fs_local_y report the baked shape. */
 int spirv_fullscreen_gate(spirv_module *fmod, const spirv_entry *fs,
                           char *err, size_t errsz);
 
 int spirv_to_fullscreen_kernel(spirv_module *fmod, const spirv_entry *fs,
+                               uint32_t flags,
                                spirv_geom_layout *Lout, char **out_src,
                                char *err, size_t errsz);
 

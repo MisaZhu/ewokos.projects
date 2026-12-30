@@ -45,8 +45,10 @@
  * that costs what it cost before this file existed, never a wrong pixel.
  *
  * LIFETIME
- * The directory is on the ramfs mount (/tmp), so records survive an app relaunch
- * but not a reboot - the same lifetime as portablegl's /tmp/pgl_shader_cache.
+ * Where /tmp is a ramfs mount, records survive an app relaunch but not a reboot
+ * - the same lifetime as portablegl's /tmp/pgl_shader_cache.  That is NOT true
+ * everywhere: on apple/m4 /tmp lives on the nvme rootfs, so records persist
+ * across reboots and a stale one is served until VK_GPU_CACHE_VER moves.
  *
  * Format (all fields native little-endian, written with fwrite):
  *   [magic 4][ver 4][wire 4 = pglc_blob_format_version()][gpu_ver 4][kind 4]
@@ -65,7 +67,30 @@
 
 #define VK_GPU_CACHE_DIR      "/tmp/vk_shader_cache"
 #define VK_GPU_CACHE_MAGIC    0x43504B56u  /* 'V','K','P','C' */
-#define VK_GPU_CACHE_VER      4u
+/* 5: apple/m4 launch blobs carry the per-thread frame size (spill scratch).
+ * Same GLSL, same wire version, one launch byte different - a ver-4 record of
+ * a spilling kernel has frame 0 and renders black (vktuner, device-verified).
+ * 6: apple/m4 fullscreen (geom_kind 0) kernels are generated with
+ * SPIRV_GEOM_SOFT_TEX and uploaded through the CL verb instead of the PGL
+ * verb; the layout carries the baked local size (fs_local_x/y) and the GLSL
+ * differs, so ver-5 fullscreen records must not be served.
+ * 7: apple/m4 compiler register budget raised to 96 GPRs (no spills, few waits)
+ * and high-bank constraint fixes; same GLSL, different machine code.
+ * 9: generated graphics kernels carry // pglc_gfx_math:1 (graphics-stage
+ * sincos reduction in the wrapped-compute compiler) so both the GLSL text and
+ * the machine code changed.
+ * 10: Apple9 bcsel with direct comparison conditions folds into a single
+ * SELECT (no 1/0 materialization); same GLSL, different machine code.
+ * 11: Apple9 hot scalar literals are materialized once in the prologue block
+ * and reused across blocks instead of per-block/per-iteration re-emission.
+ * 12: prologue preseed temporarily disabled; the release-only-src0 predicate
+ * compare control (0x2a) miscompiled the vktuner scene gate.
+ * 13: prologue preseed re-enabled with the predicate compare control byte
+ * restricted to the hardware-proven release patterns.
+ * 14: apple/m4 fullscreen pipelines that match a precompiled static FS kernel
+ * (vktuner <-> AGX_FS "tuner") serialize to the v1 PGL blob and upload through
+ * the PGL verb; the cached layout carries fs_static and grew. */
+#define VK_GPU_CACHE_VER      14u
 /* Bounds on the variable sections.  They are never expected to be reached (a
  * blob is tens of KB and a reflection table tens of entries); they exist so a
  * corrupt or hostile file cannot turn a length field into a huge allocation. */

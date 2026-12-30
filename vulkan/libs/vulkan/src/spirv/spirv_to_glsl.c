@@ -67,6 +67,8 @@ typedef struct {
     uint8_t  *flat_var;  /* id -> 1 when it is a flattened UBO/push block      */
     uint8_t  *phi_dead;  /* OpPhi result id -> 1 when never referenced (DCE)   */
     uint8_t  *var_dead;  /* function OpVariable id -> 1 when never read (DCE)  */
+    uint8_t  *arr_lower; /* function OpVariable id -> 1: constant table lowered */
+    uint8_t  *arr_elem;  /* OpAccessChain result id -> 1: lowered table element */
 
     /* Struct VALUE types (a Shadertoy raymarcher's Grid / March records).  Their
      * GLSL declarations are accumulated in a side buffer and spliced in at the
@@ -1207,6 +1209,9 @@ static int emit_stmt(gctx *c, const spirv_insn *in, int ind)
         snprintf(nm, sizeof nm, "v%u", w[2]);
         set_name(c, w[2], nm);
         c->is_ptr[w[2]] = 1;
+        /* lowered constant table: no declaration and no initializer stores;
+         * reads go through v<id>_get() (see lower_const_tables) */
+        if (c->arr_lower && w[2] < c->m->bound && c->arr_lower[w[2]]) return 0;
         indent(c, ind);
         if (pdt && pdt->op == OpTypeArray) {
             /* GLSL array declarator syntax; no array constructors exist, so an
@@ -1228,6 +1233,16 @@ static int emit_stmt(gctx *c, const spirv_insn *in, int ind)
         uint32_t pointee = bt ? bt->elem : 0;
         uint32_t nidx = in->wc - 4;
         char *lv;
+        /* lowered constant table: the element pointer becomes a getter call
+         * (an rvalue; the prepass proved nothing ever stores through it) */
+        if (c->arr_lower && w[3] < c->m->bound && c->arr_lower[w[3]] && nidx == 1) {
+            char gn[96];
+            snprintf(gn, sizeof gn, "v%u_get(%s)", w[3], idname(c, w[4]));
+            if (c->declined) return -1;
+            set_name(c, w[2], gn);
+            if (c->arr_elem) c->arr_elem[w[2]] = 1;
+            return 0;
+        }
         /* A flattened UBO/push block: the first index selects one of the emitted
          * member uniforms (a direct identifier); any remaining indices index into
          * that member's value (a vector component / matrix column). */
@@ -1281,6 +1296,10 @@ static int emit_stmt(gctx *c, const spirv_insn *in, int ind)
     case OpStore: {
         spirv_type *pt;
         if (c->var_dead && w[1] < c->m->bound && c->var_dead[w[1]]) return 0;
+        /* lowered constant table: the prepass folded every store (whole-array
+         * composite or constant-index element) into the getter's literals */
+        if (c->arr_lower && w[1] < c->m->bound &&
+            (c->arr_lower[w[1]] || (c->arr_elem && c->arr_elem[w[1]]))) return 0;
         pt = spirv_type_find(c->m, id_type(c, w[1]));
         spirv_type *pdt = pt ? spirv_type_find(c->m, pt->elem) : NULL;
         if (pdt && pdt->op == OpTypeArray)
@@ -2544,7 +2563,10 @@ static int kern_init(gctx *c, spirv_module *m, const spirv_entry *e, int mode,
     c->sdecl = (uint8_t *)calloc(m->bound ? m->bound : 1, 1);
     c->phi_dead = (uint8_t *)calloc(m->bound ? m->bound : 1, 1);
     c->var_dead = (uint8_t *)calloc(m->bound ? m->bound : 1, 1);
-    if (!c->name || !c->is_ptr || !c->flat_var || !c->sdecl || !c->phi_dead || !c->var_dead) { decl(c, "out of memory"); return -1; }
+    c->arr_lower = (uint8_t *)calloc(m->bound ? m->bound : 1, 1);
+    c->arr_elem = (uint8_t *)calloc(m->bound ? m->bound : 1, 1);
+    if (!c->name || !c->is_ptr || !c->flat_var || !c->sdecl || !c->phi_dead || !c->var_dead ||
+        !c->arr_lower || !c->arr_elem) { decl(c, "out of memory"); return -1; }
     mark_dead_phis(c);
     mark_dead_vars(c);
     return 0;
@@ -2561,6 +2583,8 @@ static void kern_free(gctx *c)
     free(c->flat_var);
     free(c->phi_dead);
     free(c->var_dead);
+    free(c->arr_lower);
+    free(c->arr_elem);
     free(c->sbuf);
     free(c->sdecl);
 }
@@ -2574,6 +2598,200 @@ static int kern_scan_globals(gctx *c)
         if (m->insns[i].op == OpVariable)
             if (declare_global_var_kernel(c, &m->insns[i]) != 0) return -1;
     return c->declined ? -1 : 0;
+}
+
+/* ---- Apple9 constant-table lowering ---------------------------------------
+ * The Apple9 buffer compiler rejects function-temp arrays (unsupported NIR
+ * deref_var).  A write-once table of compile-time constants -- every element
+ * stored from a constant, every other use a plain element load -- carries no
+ * runtime state, so lower it to a reader function
+ *     int v<id>_get(int i) { if (i == 0) return c0; ... return 0; }
+ * spliced in with the struct declarations.  Only runs for SPIRV_GEOM_SOFT_TEX
+ * (Apple9); other backends keep the real array.  A table that does not fit the
+ * pattern is left untouched (the backend then decides, as before). */
+typedef struct {
+    uint32_t  var, elem, count;
+    uint32_t *vals;     /* per-element constant id, 0 = not stored yet */
+    int       ok;
+} vk_ctable;
+
+static int ct_elem_ok(spirv_module *m, uint32_t tid)
+{
+    spirv_type *t = spirv_type_find(m, tid);
+    if (!t) return 0;
+    if (t->op == OpTypeInt || t->op == OpTypeFloat) return t->width == 32;
+    if (t->op == OpTypeVector) {
+        spirv_type *e = spirv_type_find(m, t->elem);
+        return e && (e->op == OpTypeInt || e->op == OpTypeFloat) &&
+               e->width == 32 && t->comps >= 2 && t->comps <= 4;
+    }
+    return 0;
+}
+
+/* id is a compile-time constant of exactly type tid */
+static int ct_const_of_type(gctx *c, uint32_t id, uint32_t tid)
+{
+    int32_t di = (id < c->m->bound) ? c->m->def_at[id] : -1;
+    const spirv_insn *in;
+    if (di < 0) return 0;
+    in = &c->m->insns[di];
+    if (in->w[1] != tid) return 0;
+    return in->op == OpConstant || in->op == OpConstantNull ||
+           in->op == OpConstantTrue || in->op == OpConstantFalse ||
+           in->op == OpConstantComposite;
+}
+
+/* whole-array constant composite: fill every slot, or leave untouched */
+static int ct_fill_composite(gctx *c, vk_ctable *t, uint32_t cid)
+{
+    int32_t di = (cid < c->m->bound) ? c->m->def_at[cid] : -1;
+    const spirv_insn *in;
+    uint32_t k;
+    if (di < 0) return 0;
+    in = &c->m->insns[di];
+    if (in->op != OpConstantComposite || in->wc - 3 != t->count) return 0;
+    for (k = 3; k < in->wc; k++)
+        if (!ct_const_of_type(c, in->w[k], t->elem)) return 0;
+    for (k = 3; k < in->wc; k++) t->vals[k - 3] = in->w[k];
+    return 1;
+}
+
+static vk_ctable *ct_find(vk_ctable *tab, int ntab, uint32_t var)
+{
+    int k;
+    for (k = 0; k < ntab; k++)
+        if (tab[k].var == var) return &tab[k];
+    return NULL;
+}
+
+static void lower_const_tables(gctx *c)
+{
+    spirv_module *m = c->m;
+    uint32_t i, k, first_func = m->nfuncs ? m->funcs[0].start : m->ninsns;
+    uint32_t *chain_var, *chain_idx;   /* element-pointer id -> table / index */
+    vk_ctable *tab = NULL;
+    int ntab = 0, tcap = 0;
+
+    if (!c->arr_lower || !c->arr_elem) return;
+    chain_var = (uint32_t *)calloc(m->bound, sizeof(uint32_t));
+    chain_idx = (uint32_t *)calloc(m->bound, sizeof(uint32_t));
+    if (!chain_var || !chain_idx) {
+        free(chain_var); free(chain_idx);
+        decl(c, "out of memory"); return;
+    }
+
+    /* collect candidates: live function arrays of 32-bit scalars/vectors */
+    for (i = first_func; i < m->ninsns; i++) {
+        const spirv_insn *in = &m->insns[i];
+        spirv_type *pt, *at;
+        if (in->op != OpVariable || in->wc < 4 || in->w[3] != SC_Function) continue;
+        if (c->var_dead && in->w[2] < m->bound && c->var_dead[in->w[2]]) continue;
+        pt = spirv_type_find(m, in->w[1]);
+        at = pt ? spirv_type_find(m, pt->elem) : NULL;
+        if (!at || at->op != OpTypeArray || at->count == 0 || at->count > 64) continue;
+        if (!ct_elem_ok(m, at->elem)) continue;
+        if (ntab == tcap) {
+            int nc = tcap ? tcap * 2 : 16;
+            vk_ctable *nt = (vk_ctable *)realloc(tab, (size_t)nc * sizeof(vk_ctable));
+            if (!nt) { decl(c, "out of memory"); goto out; }
+            tab = nt; tcap = nc;
+        }
+        tab[ntab].var = in->w[2];
+        tab[ntab].elem = at->elem;
+        tab[ntab].count = at->count;
+        tab[ntab].ok = 1;
+        tab[ntab].vals = (uint32_t *)calloc(at->count, sizeof(uint32_t));
+        if (!tab[ntab].vals) { decl(c, "out of memory"); goto out; }
+        if (in->wc >= 5 && !ct_fill_composite(c, &tab[ntab], in->w[4]))
+            tab[ntab].ok = 0;
+        ntab++;
+    }
+    if (ntab == 0) goto out;
+
+    /* prove the write-once-constant pattern over every use */
+    for (i = first_func; i < m->ninsns; i++) {
+        const spirv_insn *in = &m->insns[i];
+        vk_ctable *t;
+        switch (in->op) {
+        case OpVariable:
+            break;   /* handled at collection */
+        case OpAccessChain: case OpInBoundsAccessChain: {
+            uint32_t base = in->w[3];
+            t = ct_find(tab, ntab, base);
+            if (t) {
+                if (in->wc != 5) { t->ok = 0; break; }   /* exactly one index */
+                chain_var[in->w[2]] = base;
+                chain_idx[in->w[2]] = in->w[4];
+            } else if (base < m->bound && chain_var[base]) {
+                t = ct_find(tab, ntab, chain_var[base]);
+                if (t) t->ok = 0;   /* nested chain into an element value */
+            }
+            break;
+        }
+        case OpLoad:
+            t = ct_find(tab, ntab, in->w[3]);
+            if (t) t->ok = 0;   /* whole-array load */
+            /* element load through a chain: constant or dynamic index, fine */
+            break;
+        case OpStore: {
+            uint32_t p = in->w[1], v = in->w[2];
+            t = ct_find(tab, ntab, p);
+            if (t) {   /* whole-array store */
+                if (!ct_fill_composite(c, t, v)) t->ok = 0;
+                break;
+            }
+            if (p < m->bound && chain_var[p]) {
+                int32_t di;
+                uint32_t idx;
+                t = ct_find(tab, ntab, chain_var[p]);
+                if (!t) break;
+                di = (chain_idx[p] < m->bound) ? m->def_at[chain_idx[p]] : -1;
+                if (di < 0 || m->insns[di].op != OpConstant) { t->ok = 0; break; }
+                idx = m->insns[di].w[3];
+                if (idx >= t->count || !ct_const_of_type(c, v, t->elem))
+                    { t->ok = 0; break; }
+                t->vals[idx] = v;
+            }
+            break;
+        }
+        default:
+            /* any other reference to the table or an element pointer (call
+             * argument, copy, phi, ...) is not lowerable.  Over-matching a
+             * literal operand only skips the lowering, never miscompiles. */
+            for (k = 1; k < in->wc; k++) {
+                uint32_t w = in->w[k];
+                t = ct_find(tab, ntab, w);
+                if (!t && w < m->bound && chain_var[w])
+                    t = ct_find(tab, ntab, chain_var[w]);
+                if (t) t->ok = 0;
+            }
+            break;
+        }
+    }
+
+    /* emit a getter for every fully-constant table */
+    for (k = 0; k < (uint32_t)ntab; k++) {
+        vk_ctable *t = &tab[k];
+        char en[32], zv[96];
+        uint32_t e;
+        if (!t->ok) continue;
+        for (e = 0; e < t->count; e++)
+            if (!t->vals[e]) { t->ok = 0; break; }
+        if (!t->ok) continue;
+        if (type_name(c, t->elem, en, sizeof en) != 0) goto out;
+        if (zero_value(c, t->elem, zv, sizeof zv) != 0) goto out;
+        gsf(c, "%s v%u_get(int i) {\n", en, t->var);
+        for (e = 0; e < t->count; e++)
+            gsf(c, "    if (i == %u) return %s;\n", e, idname(c, t->vals[e]));
+        gsf(c, "    return %s;\n}\n\n", zv);
+        if (c->declined) goto out;
+        c->arr_lower[t->var] = 1;
+    }
+out:
+    for (k = 0; k < (uint32_t)ntab; k++) free(tab[k].vals);
+    free(tab);
+    free(chain_var);
+    free(chain_idx);
 }
 
 /* ---- pass 1: per-vertex transform kernel -------------------------------- */
@@ -2598,6 +2816,9 @@ static char *gen_xform_kernel(spirv_module *m, const spirv_entry *e,
     /* SSBO blocks 0=vout 1=vattr; software-sampled textures ride 2+unit on
      * backends without a TMU port (a plain comment elsewhere). */
     gf(&c, "// pglc_tex_base:2\n");
+    /* Vertex shader wrapped as compute: request graphics-stage math
+     * lowerings (plain comment on backends that do not use it). */
+    gf(&c, "// pglc_gfx_math:1\n");
     gf(&c, "precision highp float;\nprecision highp int;\nprecision highp sampler2D;\n\n");
     gf(&c, STRUCT_MARK);
     gf(&c, "layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;\n\n");
@@ -2981,6 +3202,12 @@ static char *gen_raster_kernel(spirv_module *m, const spirv_entry *e,
         c.m = NULL;   /* nothing dereferences it: no body is emitted */
     }
     c.soft_tex = (flags & SPIRV_GEOM_SOFT_TEX) ? 1 : 0;
+    if (fs && c.soft_tex) {
+        /* Apple9 has no function-temp arrays: fold write-once constant tables
+         * into reader functions before any body emission */
+        lower_const_tables(&c);
+        if (c.declined) goto done;
+    }
 
     gf(&c, "#version 310 es\n");
     /* SSBO blocks 0=fb 1=vout 2=depth; software-sampled textures ride 3+unit
@@ -2988,6 +3215,9 @@ static char *gen_raster_kernel(spirv_module *m, const spirv_entry *e,
      * form (SPIRV_GEOM_SOFT_TEX) keeps binding 3 free for the backend's params
      * page and places them at 4+unit instead. */
     gf(&c, c.soft_tex ? "// pglc_tex_base:4\n" : "// pglc_tex_base:3\n");
+    /* Fragment shader wrapped as compute: request graphics-stage math
+     * lowerings (plain comment on backends that do not use it). */
+    gf(&c, "// pglc_gfx_math:1\n");
     /* Tells the machine compiler that the raster grid is the pixel grid, not a
      * triangle grid (a plain comment on backends without that contract). */
     if (pixel)
@@ -3142,21 +3372,26 @@ static char *gen_raster_kernel(spirv_module *m, const spirv_entry *e,
     gf(&c, "uniform int   uFrontCW;\n");
     gf(&c, "uniform int   uBlendMode;\n");
     gf(&c, "uniform int   uFbSwizzle;\n");
-    if (ordered)
-        /* daemon-patched selector: 0 = depth prepass, 1 = colour pass */
+    if (ordered || pix_ord)
+        /* daemon-patched selector: kind 6: 0 = depth prepass, 1 = colour pass;
+         * kind 7: 0 = bin publish, 1 = binned colour walk, 2 = full walk */
         gf(&c, "uniform int   uPass;\n");
     gf(&c, "\n");
-    if (pixel) {
+    if (pixel || pix_ord) {
         /* The daemon may launch only a sub-rectangle of the target; this maps
          * the window-relative global IDs back to framebuffer coordinates. */
         gf(&c, "uniform ivec2 uDispatchOffset;\n");
+    }
+    if (pixel) {
         /* Per-tile candidate set: bit b of word w is triangle chunk + w*32 + b. */
         gf(&c, "shared uint vkBin[64];\n\n");
+    } else if (pix_ord) {
+        gf(&c, "\n");
     }
     /* edge() in the cpu_raster.c convention: edge(a,b,p) = (b-a)x(p-a). */
     gf(&c, "float edgef(vec2 a, vec2 b, vec2 p)\n{\n");
     gf(&c, "    return (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x);\n}\n\n");
-    if (pixel) {
+    if (pixel || pix_ord) {
         /* True when the whole rect [lo,hi] lies outside edge a->b of a triangle
          * whose area has sign s: the edge function is linear, so its largest
          * inward value over the rect is at the corner the gradient points to. */
@@ -3197,25 +3432,105 @@ static char *gen_raster_kernel(spirv_module *m, const spirv_entry *e,
         /* PIXEL-ORDERED main() (Apple9, geom_kind 7): the daemon launches the
          * pixel grid (ceil(w/16) x ceil(h/16)), so lane (px,py) owns exactly
          * one framebuffer pixel.  No shared memory/barrier (rejected by the
-         * Apple9 compiler): the pixel walks every triangle in submission order,
-         * keeping colour and depth in locals, and writes the framebuffer once. */
+         * Apple9 compiler), so the candidate binning rides the GLOBAL depth
+         * slot (binding 2) and the kind-6 uPass double dispatch, exactly like
+         * the GLES geom_raster_texcol_pixord kernel:
+         *   uPass 0: lane w < 64 of each 16x16 tile tests triangles w*32..+31
+         *            of every 2048-triangle chunk against the tile and
+         *            publishes one bitmask word (ordered by construction);
+         *   uPass 1: each pixel walks only its tile's mask words, ascending;
+         *   uPass 2: full-walk fallback when the bin buffer would not fit.
+         * A depth-tested draw (uDepthFunc > 0) cannot repurpose the depth
+         * surface as bin storage: its bin pass is a no-op and its colour pass
+         * full-walks, keeping the running depth in locals.  Colour and depth
+         * stay in locals either way; the framebuffer is written once. */
         gf(&c, "void main() {\n");
-        gf(&c, "    int px = int(gl_GlobalInvocationID.x);\n");
-        gf(&c, "    int py = int(gl_GlobalInvocationID.y);\n");
+        gf(&c, "    int px = int(gl_GlobalInvocationID.x) + uDispatchOffset.x;\n");
+        gf(&c, "    int py = int(gl_GlobalInvocationID.y) + uDispatchOffset.y;\n");
         gf(&c, "    vec2 W = uViewportWH;\n");
         gf(&c, "    if (px >= int(W.x) || py >= int(W.y)) return;\n");
+        /* Unclamped window origin: identifies this workgroup's tile in the
+         * full-target tile index space (both passes agree even when the
+         * daemon launches only a sub-rectangle of the target). */
+        gf(&c, "    int wx0 = int(gl_WorkGroupID.x) * 16 + uDispatchOffset.x;\n");
+        gf(&c, "    int wy0 = int(gl_WorkGroupID.y) * 16 + uDispatchOffset.y;\n");
+        gf(&c, "    int tx0 = wx0;\n");
+        gf(&c, "    int ty0 = wy0;\n");
+        gf(&c, "    int tx1 = tx0 + 15;\n");
+        gf(&c, "    int ty1 = ty0 + 15;\n");
+        gf(&c, "    if (tx1 > int(W.x) - 1) tx1 = int(W.x) - 1;\n");
+        gf(&c, "    if (ty1 > int(W.y) - 1) ty1 = int(W.y) - 1;\n");
         gf(&c, "    if (uScissor.z > 0 && uScissor.w > 0) {\n");
-        gf(&c, "        if (px < uScissor.x || py < uScissor.y ||\n");
-        gf(&c, "            px >= uScissor.x + uScissor.z || py >= uScissor.y + uScissor.w) return;\n");
+        gf(&c, "        if (tx0 < uScissor.x) tx0 = uScissor.x;\n");
+        gf(&c, "        if (ty0 < uScissor.y) ty0 = uScissor.y;\n");
+        gf(&c, "        if (tx1 > uScissor.x + uScissor.z - 1) tx1 = uScissor.x + uScissor.z - 1;\n");
+        gf(&c, "        if (ty1 > uScissor.y + uScissor.w - 1) ty1 = uScissor.y + uScissor.w - 1;\n");
         gf(&c, "    }\n");
+        gf(&c, "    if (tx0 > tx1 || ty0 > ty1) return;\n");
+        gf(&c, "    int lane = int(gl_LocalInvocationID.y) * 16 + int(gl_LocalInvocationID.x);\n");
+        gf(&c, "    int tilesX = (int(W.x) + 15) / 16;\n");
+        gf(&c, "    int tile = (wy0 / 16) * tilesX + (wx0 / 16);\n");
+        gf(&c, "    int binStride = 64 * ((uTriCount + 2047) / 2048);\n");
+        gf(&c, "    if (uPass == 0) {\n");
+        gf(&c, "        if (uDepthFunc > 0 || lane >= 64) return;\n");
+        /* The candidate test widens the tile by a pixel beyond the outermost
+         * sample centres, far more than the edge function's rounding error. */
+        gf(&c, "        vec2 tlo = vec2(float(tx0) - 1.0, float(ty0) - 1.0);\n");
+        gf(&c, "        vec2 thi = vec2(float(tx1) + 2.0, float(ty1) + 2.0);\n");
+        gf(&c, "        for (int chunk = 0; chunk < uTriCount; chunk += 2048) {\n");
+        gf(&c, "            int cn = min(uTriCount - chunk, 2048);\n");
+        gf(&c, "            int cbase = uTriFirst + chunk;\n");
+        gf(&c, "            uint mask = 0u;\n");
+        gf(&c, "            int tb = lane * 32;\n");
+        gf(&c, "            int te = min(tb + 32, cn);\n");
+        gf(&c, "            for (int t = tb; t < te; t++) {\n");
+        gf(&c, "                int tv = (cbase + t) * 3;\n");
+        gf(&c, "                vec2 a = vec2(vout[tv * %u + 0], vout[tv * %u + 1]);\n", vstride, vstride);
+        gf(&c, "                vec2 b = vec2(vout[(tv + 1) * %u + 0], vout[(tv + 1) * %u + 1]);\n", vstride, vstride);
+        gf(&c, "                vec2 d = vec2(vout[(tv + 2) * %u + 0], vout[(tv + 2) * %u + 1]);\n", vstride, vstride);
+        gf(&c, "                if (int(floor(min(a.x, min(b.x, d.x)))) > tx1) continue;\n");
+        gf(&c, "                if (int(ceil (max(a.x, max(b.x, d.x)))) < tx0) continue;\n");
+        gf(&c, "                if (int(floor(min(a.y, min(b.y, d.y)))) > ty1) continue;\n");
+        gf(&c, "                if (int(ceil (max(a.y, max(b.y, d.y)))) < ty0) continue;\n");
+        gf(&c, "                float ar = edgef(a, b, d);\n");
+        gf(&c, "                if (ar == 0.0) continue;\n");
+        gf(&c, "                float sg = (ar > 0.0) ? 1.0 : -1.0;\n");
+        gf(&c, "                if (vkEdgeOut(b, d, sg, tlo, thi) || vkEdgeOut(d, a, sg, tlo, thi) ||\n");
+        gf(&c, "                    vkEdgeOut(a, b, sg, tlo, thi)) continue;\n");
+        gf(&c, "                mask |= (1u << uint(t - tb));\n");
+        gf(&c, "            }\n");
+        gf(&c, "            depth[tile * binStride + (chunk / 2048) * 64 + lane] = mask;\n");
+        gf(&c, "        }\n");
+        gf(&c, "        return;\n");
+        gf(&c, "    }\n");
+        gf(&c, "    if (px < tx0 || px > tx1 || py < ty0 || py > ty1) return;\n");
         gf(&c, "    vec2 P = vec2(float(px) + 0.5, float(py) + 0.5);\n");
         gf(&c, "    int idx = py * uFbStride + px;\n");
         gf(&c, "    uint cw = 0u, zw = 0xffffffffu;\n");
         gf(&c, "    bool cread = false, cdirty = false, zdirty = false;\n");
         gf(&c, "    if (uDepthFunc > 0) zw = depth[idx];\n");
-        gf(&c, "    for (int t = 0; t < uTriCount; t++) {\n");
-        gf(&c, "        int tri = uTriFirst + t;\n");
+        gf(&c, "    if (uPass == 1 && uDepthFunc == 0) {\n");
+        gf(&c, "        for (int chunk = 0; chunk < uTriCount; chunk += 2048) {\n");
+        gf(&c, "            int cn = min(uTriCount - chunk, 2048);\n");
+        gf(&c, "            int cbase = uTriFirst + chunk;\n");
+        gf(&c, "            int nword = (cn + 31) / 32;\n");
+        gf(&c, "            for (int word = 0; word < nword; word++) {\n");
+        gf(&c, "                uint bits = depth[tile * binStride + (chunk / 2048) * 64 + word];\n");
+        gf(&c, "                int tri = cbase + word * 32 - 1;\n");
+        gf(&c, "                while (bits != 0u) {\n");
+        gf(&c, "                    bool on = ((bits & 1u) != 0u);\n");
+        gf(&c, "                    bits >>= 1u;\n");
+        gf(&c, "                    tri++;\n");
+        gf(&c, "                    if (!on) continue;\n");
         emit_pixel_tri_body(&c, fs, vstride, voff, tag);
+        gf(&c, "                }\n");      /* while (bits) */
+        gf(&c, "            }\n");          /* for (word)   */
+        gf(&c, "        }\n");              /* for (chunk)  */
+        gf(&c, "    } else {\n");
+        gf(&c, "        for (int t = 0; t < uTriCount; t++) {\n");
+        gf(&c, "            int tri = uTriFirst + t;\n");
+        emit_pixel_tri_body(&c, fs, vstride, voff, tag);
+        gf(&c, "        }\n");
         gf(&c, "    }\n");
         gf(&c, "    if (cdirty) fb[idx] = cw;\n");
         gf(&c, "    if (zdirty) depth[idx] = zw;\n");
@@ -3813,6 +4128,7 @@ static int fs_scan_gate(gctx *c)
  * accepted.  Mirrors gen_raster_kernel's harness, minus every per-triangle
  * concern (no vout / depth SSBO, no edge tests, no barycentrics). */
 static char *gen_fullscreen_kernel(spirv_module *m, const spirv_entry *e,
+                                   uint32_t flags,
                                    spirv_geom_layout *Lout,
                                    char *err, size_t errsz)
 {
@@ -3828,20 +4144,65 @@ static char *gen_fullscreen_kernel(spirv_module *m, const spirv_entry *e,
         if (err && errsz) snprintf(err, errsz, "fragment entry not found");
         return NULL;
     }
+    c.soft_tex = (flags & SPIRV_GEOM_SOFT_TEX) ? 1 : 0;
+    if (c.soft_tex) {
+        /* Apple9 has no function-temp arrays: fold write-once constant tables
+         * into reader functions before any body emission */
+        lower_const_tables(&c);
+        if (c.declined) goto done;
+    }
 
     gf(&c, "#version 310 es\n");
-    /* SSBO block 0 = the framebuffer; the daemon binds nothing else for a
-     * fullscreen (is_geom == 0) program and declines a second UAV. */
-    gf(&c, "// pglc_tex_base:1\n");
+    /* SSBO block 0 = the framebuffer; software-sampled textures ride binding
+     * 4+unit on backends without a TMU port (binding 3 is the params page
+     * there), so the soft-tex form keeps binding 3 free. */
+    gf(&c, c.soft_tex ? "// pglc_tex_base:4\n" : "// pglc_tex_base:1\n");
+    /* Fragment shader wrapped as compute: request graphics-stage math
+     * lowerings (plain comment on backends that do not use it). */
+    gf(&c, "// pglc_gfx_math:1\n");
     gf(&c, "precision highp float;\nprecision highp int;\nprecision highp sampler2D;\n\n");
     gf(&c, STRUCT_MARK);
-    /* 32x8 is portablegl's fullscreen compute shape (pglcompiler_frontend.cpp
+    /* 64x1 is portablegl's fullscreen compute shape (pglcompiler_frontend.cpp
      * s_cs_local_x/y) and the one the Adreno daemon's grid derivation
-     * (ceil(fb_w/local_x) x ceil(fb_h/local_y)) is proven with on this silicon. */
-    gf(&c, "layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;\n\n");
+     * (ceil(fb_w/local_x) x ceil(fb_h/local_y)) is proven with on this silicon.
+     * The soft-tex (Apple9) form uses 8x16, the shape the GLES tuner's static
+     * kernel and the M4 compute wrapper were proven with. */
+    if (c.soft_tex)
+        gf(&c, "layout(local_size_x = 8, local_size_y = 16, local_size_z = 1) in;\n\n");
+    else
+        gf(&c, "layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;\n\n");
 
     if (kern_scan_globals(&c) != 0) goto done;
     if (fs_scan_gate(&c) != 0) goto done;
+    if (c.soft_tex && c.nsampler > 0) {
+        /* software-sampled textures: unpack an RGBA8 texel word and fetch
+         * with nearest (uTexLin==0, truncated like cpu_raster.c) or
+         * bilinear clamp-to-edge filtering.  Emitted before the user FS
+         * helpers so a sampling helper body can call them too. */
+        gf(&c, "vec4 vkUnpack(uint w)\n{\n");
+        gf(&c, "    return vec4(float(w & 255u), float((w >> 8) & 255u), float((w >> 16) & 255u), float((w >> 24) & 255u)) / 255.0;\n}\n\n");
+        for (j = 0; j < c.nsampler; j++) {
+            gf(&c, "vec4 vkSoftSample%d(vec2 uv)\n{\n", j);
+            gf(&c, "    int W = uTexW%d, H = uTexH%d;\n", j, j);
+            gf(&c, "    if (W <= 0 || H <= 0) return vec4(0.0);\n");
+            gf(&c, "    if (uTexLin%d == 0) {\n", j);
+            gf(&c, "        int x = clamp(int(floor(uv.x * float(W))), 0, W - 1);\n");
+            gf(&c, "        int y = clamp(int(floor(uv.y * float(H))), 0, H - 1);\n");
+            gf(&c, "        return vkUnpack(tex%d[y * W + x]);\n", j);
+            gf(&c, "    }\n");
+            gf(&c, "    float fx = uv.x * float(W) - 0.5;\n");
+            gf(&c, "    float fy = uv.y * float(H) - 0.5;\n");
+            gf(&c, "    int x0 = int(floor(fx));\n    int y0 = int(floor(fy));\n");
+            gf(&c, "    float ax = fx - float(x0);\n    float ay = fy - float(y0);\n");
+            gf(&c, "    int xa = clamp(x0, 0, W - 1);\n    int xb = clamp(x0 + 1, 0, W - 1);\n");
+            gf(&c, "    int ya = clamp(y0, 0, H - 1);\n    int yb = clamp(y0 + 1, 0, H - 1);\n");
+            gf(&c, "    vec4 q00 = vkUnpack(tex%d[ya * W + xa]);\n", j);
+            gf(&c, "    vec4 q10 = vkUnpack(tex%d[ya * W + xb]);\n", j);
+            gf(&c, "    vec4 q01 = vkUnpack(tex%d[yb * W + xa]);\n", j);
+            gf(&c, "    vec4 q11 = vkUnpack(tex%d[yb * W + xb]);\n", j);
+            gf(&c, "    return mix(mix(q00, q10, ax), mix(q01, q11, ax), ay);\n}\n\n");
+        }
+    }
     if (emit_functions(&c) != 0) goto done;
 
     Lout->num_samplers = c.nsampler;
@@ -3851,6 +4212,8 @@ static char *gen_fullscreen_kernel(spirv_module *m, const spirv_entry *e,
     }
     Lout->fs_present = 1;
     Lout->fs_route   = 1;
+    Lout->fs_local_x = c.soft_tex ? 8u : 64u;
+    Lout->fs_local_y = c.soft_tex ? 16u : 1u;
     Lout->num_flat   = c.nflat;
     memcpy(Lout->flat, c.flat, sizeof(c.flat[0]) * (size_t)c.nflat);
 
@@ -3933,6 +4296,7 @@ int spirv_fullscreen_gate(spirv_module *fmod, const spirv_entry *fs,
 }
 
 int spirv_to_fullscreen_kernel(spirv_module *fmod, const spirv_entry *fs,
+                               uint32_t flags,
                                spirv_geom_layout *Lout, char **out_src,
                                char *err, size_t errsz)
 {
@@ -3941,7 +4305,7 @@ int spirv_to_fullscreen_kernel(spirv_module *fmod, const spirv_entry *fs,
     if (out_src) *out_src = NULL;
     if (!Lout || !out_src) return -1;
     memset(Lout, 0, sizeof(*Lout));
-    src = gen_fullscreen_kernel(fmod, fs, Lout, err, errsz);
+    src = gen_fullscreen_kernel(fmod, fs, flags, Lout, err, errsz);
     if (!src) {
         memset(Lout, 0, sizeof(*Lout));
         return -1;
