@@ -2264,6 +2264,9 @@ static int gemv_split_on, rms_split_on;
 /* wide-load split-K q4k twin (balanced remainder chunks); LLM_GEMV_W=1
  * opt-in, default off keeps the q4k_gemv_sk chunk association */
 static int gemv_w_on;
+/* SIMD-reduced split-K q4k twin (shuffle-xor tree, one 32-lane group per
+ * row, no part buffer); LLM_GEMV_WS=1 opt-in, default off */
+static int gemv_ws_on;
 static int sk_part_cap, rms_scratch_rows, rms_c_max;
 static CUfunction f_add_rms, f_silu_mul, f_rope_qk, f_q4k_gemv3, f_q6k_gemv3,
                   f_q4k_gemv3p,
@@ -2272,7 +2275,7 @@ static CUfunction f_add_rms, f_silu_mul, f_rope_qk, f_q4k_gemv3, f_q6k_gemv3,
                   f_q4q6k_gemv3r_rope, f_q4k_gemv3r_rope, f_argmax, f_gqa3, f_gqa3_hd64,
                   f_gqa_sp, f_gqa_sm, f_gqa_ov,
                   f_gqa_sm_max, f_gqa_sm_exp, f_gqa_sm_sum, f_gqa_sm_apply,
-                  f_q4k_sk, f_q4k_sk_w, f_q6k_sk, f_sk_red,
+                  f_q4k_sk, f_q4k_sk_w, f_q4k_sk_ws, f_q6k_sk, f_sk_red,
                   f_rms_ss, f_rms_inv, f_rms_apply,
                   f_route, f_idx_pool, f_idx_scores,
                   f_qkv_an, f_qkv46_an, f_ffn_an,
@@ -3051,6 +3054,16 @@ static void w_gemv(const weight *w, CUdeviceptr x, CUdeviceptr y, int N, int K)
             CUfunction fsk = f == f_q6k_gemvw ? f_q6k_sk :
                              (f == f_q4k_gemv || f == f_q4k_r8s1) ?
                              (gemv_w_on ? f_q4k_sk_w : f_q4k_sk) : NULL;
+            /* SIMD-reduced twin: one 32-lane group per row reduces S=32
+             * chunks in-register (shuffle-xor tree), lane 0 stores y[row];
+             * no part round-trip or reduce launch.  Tree association over
+             * 32 chunks: tolerance + ids-verified, not bit-exact. */
+            if (gemv_ws_on && (K % 256) == 0 &&
+                (f == f_q4k_gemv || f == f_q4k_r8s1)) {
+                void *ps[5] = { &wr, &x, &yr, &nr, &K };
+                launch1d(f_q4k_sk_ws, nr * 32, 256, ps);
+                continue;
+            }
             if (gemv_split_on && fsk && (K % 256) == 0) {
                 int nb = K / 256, S = 1;
                 while (S < 8 && S * 2 <= nb && nr * S * 2 <= sk_part_cap)
@@ -8863,6 +8876,7 @@ static int kuda_setup(const char *cubin_path)
         { &f_gqa_sm_sum, "attention_gqa_sm_sum" },
         { &f_gqa_sm_apply, "attention_gqa_sm_apply" },
         { &f_q4k_sk, "q4k_gemv_sk" }, { &f_q4k_sk_w, "q4k_gemv_sk_w" },
+        { &f_q4k_sk_ws, "q4k_gemv_sk_ws" },
         { &f_q6k_sk, "q6k_gemv_sk" },
         { &f_sk_red, "gemv_sk_red" },
         { &f_rms_ss, "rmsnorm_ss" }, { &f_rms_inv, "rmsnorm_inv" },
@@ -8921,6 +8935,8 @@ static int kuda_setup(const char *cubin_path)
             (eg ? eg[0] == '1' : strstr(name, "AGX") != NULL);
         const char *ew = getenv("LLM_GEMV_W");
         gemv_w_on = f_q4k_sk_w && ew && ew[0] == '1';
+        const char *ews = getenv("LLM_GEMV_WS");
+        gemv_ws_on = f_q4k_sk_ws && ews && ews[0] == '1';
         const char *er = getenv("LLM_RMS_SPLIT");
         rms_split_on = f_rms_ss && f_rms_inv && f_rms_apply &&
             (er ? er[0] == '1' : strstr(name, "AGX") != NULL);

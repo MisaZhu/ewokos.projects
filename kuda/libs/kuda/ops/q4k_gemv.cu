@@ -190,6 +190,39 @@ __global__ void gemv_sk_red(const float *part, float *y, int N, int S)
         y[i] = acc;
     }
 }
+
+/* SIMD-reduced split-K twin (LLM_GEMV_WS): one 32-lane SIMD group per row,
+ * lane c owns chunk c of S=32 with the sk_w remainder spread, and the 32
+ * chunk partials merge through 5 shuffle-xor + add steps inside the group.
+ * Lane 0 stores the row total directly: no part buffer traffic and no
+ * gemv_sk_red launch (the plan's one-atomic-per-group shape degenerates to
+ * a plain store because exactly one group owns each row).  The row loop is
+ * uniform per SIMD group (every lane shares row), so the shuffles never
+ * straddle divergence; idle lanes (nb<32) contribute 0.  Tree association
+ * over 32 chunks differs from gemv_sk_red's serial sum over 8: tolerance +
+ * genids verified, not bit-exact.  Launch blockDim.x a multiple of 32. */
+// v3d_grid_stride
+__global__ void q4k_gemv_sk_ws(const uint8_t *W, const float *x, float *y,
+                               int N, int K)
+{
+    int nb = K / 256, bc = nb / 32, rem = nb - bc * 32;
+    int lane = threadIdx.x & 31, wid = threadIdx.x >> 5;
+    int wpb = blockDim.x >> 5;
+    int b0 = lane * bc + (lane < rem ? lane : rem);
+    int b1 = b0 + bc + (lane < rem ? 1 : 0);
+    for (int row = blockIdx.x * wpb + wid; row < N;
+         row += gridDim.x * wpb) {
+        float acc = b0 < b1 ?
+            q4k_row_dot_w_range(W + (size_t)row * nb * 144, x, b0, b1) : 0.0f;
+        acc += __shfl_xor_sync(0xffffffffu, acc, 16);
+        acc += __shfl_xor_sync(0xffffffffu, acc, 8);
+        acc += __shfl_xor_sync(0xffffffffu, acc, 4);
+        acc += __shfl_xor_sync(0xffffffffu, acc, 2);
+        acc += __shfl_xor_sync(0xffffffffu, acc, 1);
+        if (lane == 0)
+            y[row] = acc;
+    }
+}
 #endif
 
 __device__ static inline float q4k_row_dot(const uint8_t *row, const float *x,

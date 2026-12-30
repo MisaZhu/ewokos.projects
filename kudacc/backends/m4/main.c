@@ -89,8 +89,20 @@ static const char *subset_skip(const struct kmeta_kernel *r)
         return "more than 8 SSBO pointers";
     if (r->shared_size != 0)
         return "shared memory (the Apple9 compute subset declines it)";
-    if (r->uses_shuffle)
-        return "warp shuffle (shared-memory emulation)";
+    if (r->uses_shuffle) {
+        /* Probe-phase opt-in: KUDACC_M4_SHUFFLE=1 admits shuffle kernels so
+         * the lane-pattern probe can reach the board through the real
+         * dispatch path.  Default stays fail-closed: device probes on G16/M4
+         * proved the exchange reads its source from the register CACHE (load-
+         * fed sources read 0, ALU-fed sources read stale ramps; src hint
+         * 1==2==3 identical), and the tiny engine's compact-ALU/load producers
+         * never write that cache.  A full-form dst.cache=1 bitop bridge did not
+         * fix it, so shuffle stays gated until a cache-publish path is proven;
+         * the engine itself still rejects non-constant lane deltas. */
+        const char *e = getenv("KUDACC_M4_SHUFFLE");
+        if (!e || e[0] != '1')
+            return "warp shuffle (shared-memory emulation)";
+    }
     uint32_t local = r->local_size[0] * r->local_size[1] * r->local_size[2];
     if (!r->local_size[0] || !r->local_size[1] || !r->local_size[2] ||
         local > 1024u)
