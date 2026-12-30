@@ -195,8 +195,15 @@ bin/kudacc-v3d: backends/v3d/main.c src/kmeta.h src/kmeta_contract.h $(CONTRACT_
 	 $(V3DOUT)/libbackend.a $(V3DOUT)/libfrontend.a $(V3DOUT)/libbackend.a \
 	 -pthread -lm -o $@
 
+# FE sources are prerequisites too: the sub-make only runs when this target
+# is out of date, so a frontend fix must force the relink (stale-tool twin of
+# the stale-image pitfall).
+M4FE_SRC = $(wildcard $(FE)/mesa/src/compiler/nir/*.c \
+	$(FE)/mesa/src/compiler/glsl/*.c $(FE)/mesa/src/compiler/*.c \
+	$(FE)/*.c)
+M4ENG_SRC = $(wildcard $(M4COMP)/src/asahi/compiler/*.c)
 bin/kudacc-m4: backends/m4/main.c src/kmeta.h src/kmeta_contract.h $(CONTRACT_SRC) \
-               $(M4KUDA)/include/m4_kuda_image.h \
+               $(M4KUDA)/include/m4_kuda_image.h $(M4FE_SRC) $(M4ENG_SRC) \
                $(M4COMP)/m4_pglc.c $(M4COMP)/m4_blob.c
 	mkdir -p bin
 	$(MAKE) -C $(FE) -f Makefile -f $(M4COMP)/port/host_deps.mk \

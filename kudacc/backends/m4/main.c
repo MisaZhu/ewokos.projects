@@ -313,8 +313,14 @@ int main(int argc, char **argv)
                 rec->null_mask_present, ngdim, nbdim);
 
         size_t launch_n = 0;
+        /* per-thread frame = max(atomic-return frame, spill scratch): an
+         * undersized frame corrupts SAVE/FILL data (device-verified probe);
+         * the field is 16-bit LE, scratch is RA-capped at 4096B */
+        uint32_t frame_size = sh.profile.atomic_frame_size;
+        if (sh.profile.scratch_size > frame_size)
+            frame_size = sh.profile.scratch_size;
         uint8_t *launch = m4_blob_launch(sh.profile.resource_binding_count,
-                                         0, sh.profile.atomic_frame_size,
+                                         0, (uint16_t)frame_size,
                                          &launch_n);
         if (!launch || launch_n != lsz)
             die("%s: launch synthesis failed", r.name);

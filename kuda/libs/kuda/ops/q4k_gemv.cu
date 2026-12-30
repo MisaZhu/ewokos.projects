@@ -157,6 +157,27 @@ __global__ void q4k_gemv_sk(const uint8_t *W, const float *x, float *part,
     }
 }
 
+/* Wide-load split-K twin (LLM_GEMV_W): identical word-dot body, but the
+ * nb%S remainder blocks are spread one per leading chunk instead of dumped
+ * on the last chunk, so no thread runs bc+rem blocks while others run bc
+ * (the last-chunk imbalance set kernel time at nb%S!=0 shapes).  Chunk
+ * boundaries move relative to q4k_gemv_sk, so partials differ in FP
+ * association: tolerance + genids verified, not bit-exact. */
+// v3d_grid_stride
+__global__ void q4k_gemv_sk_w(const uint8_t *W, const float *x, float *part,
+                              int N, int K, int S)
+{
+    int nb = K / 256, bc = nb / S, rem = nb - bc * S;
+    int n = N * S;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n;
+         i += gridDim.x * blockDim.x) {
+        int row = i / S, c = i - row * S;
+        int b0 = c * bc + (c < rem ? c : rem);
+        int b1 = b0 + bc + (c < rem ? 1 : 0);
+        part[i] = q4k_row_dot_w_range(W + (size_t)row * nb * 144, x, b0, b1);
+    }
+}
+
 // v3d_grid_stride
 __global__ void gemv_sk_red(const float *part, float *y, int N, int S)
 {
