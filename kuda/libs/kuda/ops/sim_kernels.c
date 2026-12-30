@@ -164,6 +164,31 @@ static void inv_q4k_gemv(const void *packed)
              PTR(b, 16, float *), INT(b, 24), INT(b, 28));
 }
 
+/* q4k_gemm_sk / q6k_gemm_sk(W@0, x@8, part@16, N@24, K@28, S@32, T@36) */
+static void inv_q4k_gemm_sk(const void *packed)
+{
+    const uint8_t *b = (const uint8_t *)packed;
+    q4k_gemm_sk(PTR(b, 0, const uint8_t *), PTR(b, 8, const float *),
+                PTR(b, 16, float *), INT(b, 24), INT(b, 28),
+                INT(b, 32), INT(b, 36));
+}
+
+static void inv_q6k_gemm_sk(const void *packed)
+{
+    const uint8_t *b = (const uint8_t *)packed;
+    q6k_gemm_sk(PTR(b, 0, const uint8_t *), PTR(b, 8, const float *),
+                PTR(b, 16, float *), INT(b, 24), INT(b, 28),
+                INT(b, 32), INT(b, 36));
+}
+
+/* gemm_sk_red(part@0, y@8, N@16, S@20, T@24) */
+static void inv_gemm_sk_red(const void *packed)
+{
+    const uint8_t *b = (const uint8_t *)packed;
+    gemm_sk_red(PTR(b, 0, const float *), PTR(b, 8, float *),
+                INT(b, 16), INT(b, 20), INT(b, 24));
+}
+
 static void inv_q4k_gemvr(const void *packed)
 {
     const uint8_t *b = (const uint8_t *)packed;
@@ -694,6 +719,64 @@ IQ7_INV(iq2xxs_gemv, iq2xxs_gemv)
 IQ7_INV(iq2xs_gemv, iq2xs_gemv)
 IQ7_INV(iq3xxs_gemv, iq3xxs_gemv)
 
+/* attention_gqa_rows_scores(q@0, K@8, scores@16, T@24, heads@28, kv@32,
+ *                           hd@36, plen@40, scale@44) */
+static void inv_attention_gqa_rows_scores(const void *packed)
+{
+    const uint8_t *b = (const uint8_t *)packed;
+    attention_gqa_rows_scores(PTR(b, 0, const float *), PTR(b, 8, const float *),
+                              PTR(b, 16, float *), INT(b, 24), INT(b, 28),
+                              INT(b, 32), INT(b, 36), INT(b, 40),
+                              rdflt(b + 44));
+}
+
+/* attention_gqa_rows_sm_max(scores@0, maxv@8, T@16, heads@20, plen@24) */
+static void inv_attention_gqa_rows_sm_max(const void *packed)
+{
+    const uint8_t *b = (const uint8_t *)packed;
+    attention_gqa_rows_sm_max(PTR(b, 0, const float *), PTR(b, 8, float *),
+                              INT(b, 16), INT(b, 20), INT(b, 24));
+}
+
+/* attention_gqa_rows_sm_exp(scores@0, maxv@8, exps@16, T@24, heads@28,
+ *                           plen@32) */
+static void inv_attention_gqa_rows_sm_exp(const void *packed)
+{
+    const uint8_t *b = (const uint8_t *)packed;
+    attention_gqa_rows_sm_exp(PTR(b, 0, const float *), PTR(b, 8, const float *),
+                              PTR(b, 16, float *), INT(b, 24), INT(b, 28),
+                              INT(b, 32));
+}
+
+/* attention_gqa_rows_sm_sum(exps@0, sums@8, T@16, heads@20, plen@24) */
+static void inv_attention_gqa_rows_sm_sum(const void *packed)
+{
+    const uint8_t *b = (const uint8_t *)packed;
+    attention_gqa_rows_sm_sum(PTR(b, 0, const float *), PTR(b, 8, float *),
+                              INT(b, 16), INT(b, 20), INT(b, 24));
+}
+
+/* attention_gqa_rows_sm_apply(exps@0, sums@8, weights@16, T@24, heads@28,
+ *                             plen@32) */
+static void inv_attention_gqa_rows_sm_apply(const void *packed)
+{
+    const uint8_t *b = (const uint8_t *)packed;
+    attention_gqa_rows_sm_apply(PTR(b, 0, const float *),
+                                PTR(b, 8, const float *),
+                                PTR(b, 16, float *), INT(b, 24), INT(b, 28),
+                                INT(b, 32));
+}
+
+/* attention_gqa_rows_out(weights@0, V@8, out@16, T@24, heads@28, kv@32,
+ *                        hd@36, plen@40) */
+static void inv_attention_gqa_rows_out(const void *packed)
+{
+    const uint8_t *b = (const uint8_t *)packed;
+    attention_gqa_rows_out(PTR(b, 0, const float *), PTR(b, 8, const float *),
+                           PTR(b, 16, float *), INT(b, 24), INT(b, 28),
+                           INT(b, 32), INT(b, 36), INT(b, 40));
+}
+
 static const struct kuda_sim_kernel sim_kernels[] = {
     { "vec_add",   4, { 8, 8, 8, 4 },          inv_vec_add, 0 },
     { "gemm",      7, { 8, 8, 8, 8, 4, 4, 4 }, inv_gemm, 0 },
@@ -708,6 +791,9 @@ static const struct kuda_sim_kernel sim_kernels[] = {
     { "attention_decode", 9, { 8, 8, 8, 8, 4, 4, 4, 4, 4 },
       inv_attention_decode, 0 },
     { "q4k_gemv", 5, { 8, 8, 8, 4, 4 }, inv_q4k_gemv, 0 },
+    { "q4k_gemm_sk", 7, { 8, 8, 8, 4, 4, 4, 4 }, inv_q4k_gemm_sk, 0 },
+    { "q6k_gemm_sk", 7, { 8, 8, 8, 4, 4, 4, 4 }, inv_q6k_gemm_sk, 0 },
+    { "gemm_sk_red", 5, { 8, 8, 4, 4, 4 }, inv_gemm_sk_red, 0 },
     { "q4k_gemvr", 5, { 8, 8, 8, 4, 4 }, inv_q4k_gemvr, 0 },
     { "q4k_gemv2r", 5, { 8, 8, 8, 4, 4 }, inv_q4k_gemv2r, 0 },
     { "q4k_gemvc3r", 5, { 8, 8, 8, 4, 4 }, inv_q4k_gemvc3r, 0 },
@@ -752,6 +838,18 @@ static const struct kuda_sim_kernel sim_kernels[] = {
       inv_attention_decode_gqa3, 0 },
     { "attention_decode_gqa_sc", 11, { 8, 8, 8, 8, 4, 4, 4, 4, 4, 4, 4 },
       inv_attention_decode_gqa_sc, 0 },
+    { "attention_gqa_rows_scores", 9, { 8, 8, 8, 4, 4, 4, 4, 4, 4 },
+      inv_attention_gqa_rows_scores, 0 },
+    { "attention_gqa_rows_sm_max", 5, { 8, 8, 4, 4, 4 },
+      inv_attention_gqa_rows_sm_max, 0 },
+    { "attention_gqa_rows_sm_exp", 6, { 8, 8, 8, 4, 4, 4 },
+      inv_attention_gqa_rows_sm_exp, 0 },
+    { "attention_gqa_rows_sm_sum", 5, { 8, 8, 4, 4, 4 },
+      inv_attention_gqa_rows_sm_sum, 0 },
+    { "attention_gqa_rows_sm_apply", 6, { 8, 8, 8, 4, 4, 4 },
+      inv_attention_gqa_rows_sm_apply, 0 },
+    { "attention_gqa_rows_out", 8, { 8, 8, 8, 4, 4, 4, 4, 4 },
+      inv_attention_gqa_rows_out, 0 },
     { "q4k_gemv3", 11, { 8, 8, 4, 8, 8, 4, 8, 8, 4, 8, 4 }, inv_q4k_gemv3, 0 },
     { "q4k_gemv3r", 11, { 8, 8, 4, 8, 8, 4, 8, 8, 4, 8, 4 }, inv_q4k_gemv3r, 0 },
     { "q4k_gemv3r_rope", 13, { 8, 8, 4, 8, 8, 4, 8, 8, 4, 8, 4, 8, 4 },

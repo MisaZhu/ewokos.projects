@@ -27,6 +27,13 @@ void attention_decode(const float *q, const float *K, const float *V,
                       float scale);
 
 void q4k_gemv(const uint8_t *W, const float *x, float *y, int N, int K);
+/* split-K multi-x prefill pair: part[(tile*4+j)*N+row][S] chunk partials,
+ * gemm_sk_red sums them in chunk order into y[t*N+row] (drops t>=T) */
+void q4k_gemm_sk(const uint8_t *W, const float *x, float *part,
+                 int N, int K, int S, int T);
+void q6k_gemm_sk(const uint8_t *W, const float *x, float *part,
+                 int N, int K, int S, int T);
+void gemm_sk_red(const float *part, float *y, int N, int S, int T);
 void q8_0_gemv(const uint8_t *W, const float *x, float *y, int N, int K);
 void q5k_gemv(const uint8_t *W, const float *x, float *y, int N, int K);
 void q8_0_row(const uint8_t *W, float *y, int row, int K);
@@ -82,6 +89,21 @@ void attention_decode_gqa2(const float *q, const float *K, const float *V,
 void attention_decode_gqa3(const float *q, const float *K, const float *V,
                            float *out, int heads, int kv_heads, int hd,
                            int plen, int maxpos, float scale);
+/* batched causal prefill rows (no-smem split phases): row t attends to
+ * plen + t KV entries; scores scratch is [T, heads, plen + T - 1] */
+void attention_gqa_rows_scores(const float *q, const float *K, float *scores,
+                               int T, int heads, int kv_heads, int hd,
+                               int plen, float scale);
+void attention_gqa_rows_sm_max(const float *scores, float *maxv,
+                               int T, int heads, int plen);
+void attention_gqa_rows_sm_exp(const float *scores, const float *maxv,
+                               float *exps, int T, int heads, int plen);
+void attention_gqa_rows_sm_sum(const float *exps, float *sums,
+                               int T, int heads, int plen);
+void attention_gqa_rows_sm_apply(const float *exps, const float *sums,
+                                 float *weights, int T, int heads, int plen);
+void attention_gqa_rows_out(const float *weights, const float *V, float *out,
+                            int T, int heads, int kv_heads, int hd, int plen);
 
 void q4k_gemv3(const uint8_t *W0, float *y0, int N0,
                const uint8_t *W1, float *y1, int N1,

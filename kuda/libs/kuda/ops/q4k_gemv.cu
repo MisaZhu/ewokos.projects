@@ -223,6 +223,174 @@ __global__ void q4k_gemv_sk_ws(const uint8_t *W, const float *x, float *y,
             y[row] = acc;
     }
 }
+
+/* Multi-x prefill GEMM for no-shuffle/no-smem subsets (LLM_GEMM_MX).
+ * Weight-stationary tiling: one thread owns a row and a tile of GEMM_MX_TT
+ * tokens, dequantizes each weight ONCE and applies it to all TT activation
+ * vectors.  Each weight row is therefore read ceil(T/TT) times instead of T
+ * (the per-token serial decode fallback, or a naive one-thread-per-(token,row)
+ * map that re-reads the row per token and is bandwidth-neutral).  TT-way
+ * weight reuse is the pp>>tg lever: prefill's weight traffic drops ~TT-fold
+ * while the N*ceil(T/TT) row-tiles still fill the machine, so no split-K part
+ * round-trip or reduce launch is needed and the whole prompt rides ONE launch.
+ * The TT accumulators are NAMED SCALARS (a0..a3), not a local array: the
+ * Apple9 buffer compiler rejects the scratch spill a float[] lowers to
+ * ("unsupported NIR"), while named scalars stay in registers.  The expanded
+ * dequant (ds*q-dm)*x is summed in quad order, a different FP association from
+ * q4k_row_dot_w's affine factoring and the split-K reduce: tolerance + genids
+ * verified, not bit-exact.  Out-of-range tile lanes clamp their x pointer to
+ * token 0 (read in-bounds, result discarded) so no lane reads past x[T*K]. */
+#define GEMM_MX_TT 4
+// v3d_grid_stride
+__global__ void q4k_gemm_mx(const uint8_t *W, const float *x, float *y,
+                            int N, int K, int T)
+{
+    int nb = K / 256;
+    int nt = (T + GEMM_MX_TT - 1) / GEMM_MX_TT;   /* token tiles */
+    int n = N * nt;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n;
+         i += gridDim.x * blockDim.x) {
+        int row = i / nt, tile = i - row * nt;
+        int t0 = tile * GEMM_MX_TT;
+        const uint8_t *Wrow = W + (size_t)row * nb * 144;
+        const float *x0 = x + (size_t)(t0     < T ? t0     : 0) * K;
+        const float *x1 = x + (size_t)(t0 + 1 < T ? t0 + 1 : 0) * K;
+        const float *x2 = x + (size_t)(t0 + 2 < T ? t0 + 2 : 0) * K;
+        const float *x3 = x + (size_t)(t0 + 3 < T ? t0 + 3 : 0) * K;
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        float d = 0.0f, dmin = 0.0f;
+        uint32_t sy = 0, sz = 0, sw = 0;
+        for (int g = 0; g < nb * 8; g++) {
+            int b = g >> 3, q = g & 7;
+            const uint8_t *blk = Wrow + (size_t)b * 144;
+            if (q == 0) {
+                uint4 h = *(const uint4 *)blk;
+                d = qk_h2f((uint16_t)(h.x & 0xffffu));
+                dmin = qk_h2f((uint16_t)(h.x >> 16));
+                sy = h.y; sz = h.z; sw = h.w;
+            }
+            int p = q >> 1;
+            float s0, m0, s1, m1;
+            qk_scale_min_w(sy, sz, sw, 2 * p, &s0, &m0);
+            qk_scale_min_w(sy, sz, sw, 2 * p + 1, &s1, &m1);
+            float ds0 = d * s0, dm0 = dmin * m0;
+            float ds1 = d * s1, dm1 = dmin * m1;
+            uint4 qv = *(const uint4 *)(blk + 16 + q * 16);
+            int xoff = b * 256 + (q >> 1) * 64 + (q & 1) * 16;
+            const float *p0 = x0 + xoff, *p1 = x1 + xoff;
+            const float *p2 = x2 + xoff, *p3 = x3 + xoff;
+            for (int k = 0; k < 16; k++) {
+                uint32_t v = k < 4 ? qv.x : k < 8 ? qv.y :
+                             k < 12 ? qv.z : qv.w;
+                uint32_t qb8 = (v >> (8 * (k & 3))) & 0xffu;
+                /* dequant the weight pair once, reuse across TT tokens */
+                float wlo = ds0 * (float)(qb8 & 0xFu) - dm0;
+                float whi = ds1 * (float)(qb8 >> 4) - dm1;
+                a0 += wlo * p0[k] + whi * p0[k + 32];
+                a1 += wlo * p1[k] + whi * p1[k + 32];
+                a2 += wlo * p2[k] + whi * p2[k + 32];
+                a3 += wlo * p3[k] + whi * p3[k + 32];
+            }
+        }
+        y[(size_t)t0 * N + row] = a0;
+        if (t0 + 1 < T) y[(size_t)(t0 + 1) * N + row] = a1;
+        if (t0 + 2 < T) y[(size_t)(t0 + 2) * N + row] = a2;
+        if (t0 + 3 < T) y[(size_t)(t0 + 3) * N + row] = a3;
+    }
+}
+
+/* Split-K multi-x prefill GEMM (LLM_GEMM_SK): the bandwidth fix for the
+ * latency-bound q4k_gemm_mx above.  One thread per (row, K-chunk, tile of 4
+ * tokens): the K fan-out gives decode-level independent load streams while
+ * each weight is still dequantized ONCE and reused across the tile, so the
+ * weight matrix is read ceil(T/4) times per launch instead of T (the serial
+ * per-token fallback).  Tile index varies fastest so adjacent threads read
+ * the SAME weight chunk (L2 reuse) and different x columns.  part[] holds
+ * [(tile*4+j)*N + row][S] chunk partials with the balanced sk_w remainder
+ * spread; gemm_sk_red sums them in chunk order and drops t>=T pad lanes.
+ * Expanded dequant in quad order + serial chunk reduce: tolerance + genids
+ * verified, not bit-exact.  Out-of-range tile lanes clamp x to token 0. */
+// v3d_grid_stride
+__global__ void q4k_gemm_sk(const uint8_t *W, const float *x, float *part,
+                            int N, int K, int S, int T)
+{
+    int nb = K / 256, bc = nb / S, rem = nb - bc * S;
+    int nt = (T + 3) / 4;
+    int n = N * S * nt;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n;
+         i += gridDim.x * blockDim.x) {
+        int row = i / (S * nt), r = i - row * S * nt;
+        int c = r / nt, tile = r - c * nt;
+        int b0 = c * bc + (c < rem ? c : rem);
+        int b1 = b0 + bc + (c < rem ? 1 : 0);
+        int t0 = tile * 4;
+        const uint8_t *Wrow = W + (size_t)row * nb * 144;
+        const float *x0 = x + (size_t)(t0     < T ? t0     : 0) * K;
+        const float *x1 = x + (size_t)(t0 + 1 < T ? t0 + 1 : 0) * K;
+        const float *x2 = x + (size_t)(t0 + 2 < T ? t0 + 2 : 0) * K;
+        const float *x3 = x + (size_t)(t0 + 3 < T ? t0 + 3 : 0) * K;
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        float d = 0.0f, dmin = 0.0f;
+        uint32_t sy = 0, sz = 0, sw = 0;
+        for (int g = b0 * 8; g < b1 * 8; g++) {
+            int b = g >> 3, q = g & 7;
+            const uint8_t *blk = Wrow + (size_t)b * 144;
+            if (q == 0) {
+                uint4 h = *(const uint4 *)blk;
+                d = qk_h2f((uint16_t)(h.x & 0xffffu));
+                dmin = qk_h2f((uint16_t)(h.x >> 16));
+                sy = h.y; sz = h.z; sw = h.w;
+            }
+            int p = q >> 1;
+            float s0, m0, s1, m1;
+            qk_scale_min_w(sy, sz, sw, 2 * p, &s0, &m0);
+            qk_scale_min_w(sy, sz, sw, 2 * p + 1, &s1, &m1);
+            float ds0 = d * s0, dm0 = dmin * m0;
+            float ds1 = d * s1, dm1 = dmin * m1;
+            uint4 qv = *(const uint4 *)(blk + 16 + q * 16);
+            int xoff = b * 256 + (q >> 1) * 64 + (q & 1) * 16;
+            const float *p0 = x0 + xoff, *p1 = x1 + xoff;
+            const float *p2 = x2 + xoff, *p3 = x3 + xoff;
+            for (int k = 0; k < 16; k++) {
+                uint32_t v = k < 4 ? qv.x : k < 8 ? qv.y :
+                             k < 12 ? qv.z : qv.w;
+                uint32_t qb8 = (v >> (8 * (k & 3))) & 0xffu;
+                float wlo = ds0 * (float)(qb8 & 0xFu) - dm0;
+                float whi = ds1 * (float)(qb8 >> 4) - dm1;
+                a0 += wlo * p0[k] + whi * p0[k + 32];
+                a1 += wlo * p1[k] + whi * p1[k + 32];
+                a2 += wlo * p2[k] + whi * p2[k + 32];
+                a3 += wlo * p3[k] + whi * p3[k + 32];
+            }
+        }
+        float *pp = part + ((size_t)t0 * N + row) * S + c;
+        pp[0] = a0;
+        pp[(size_t)N * S] = a1;
+        pp[2 * (size_t)N * S] = a2;
+        pp[3 * (size_t)N * S] = a3;
+    }
+}
+
+/* Reduce for the split-K multi-x GEMM: logical row i = (tile*4+j)*N + row
+ * sums its S chunk partials in chunk order (same association as gemv_sk_red)
+ * into y[t*N + row]; pad lanes t>=T are computed nowhere and skipped here. */
+// v3d_grid_stride
+__global__ void gemm_sk_red(const float *part, float *y, int N, int S, int T)
+{
+    int nt = (T + 3) / 4;
+    int n = nt * 4 * N;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n;
+         i += gridDim.x * blockDim.x) {
+        int t = i / N, row = i - t * N;
+        if (t >= T)
+            continue;
+        const float *p = part + (size_t)i * S;
+        float acc = 0.0f;
+        for (int c = 0; c < S; c++)
+            acc += p[c];
+        y[(size_t)t * N + row] = acc;
+    }
+}
 #endif
 
 __device__ static inline float q4k_row_dot(const uint8_t *row, const float *x,
@@ -333,6 +501,80 @@ __device__ static inline void q4k_rope_rows(float *y, int N,
 #endif
 
 #ifdef KUDA_SIM
+/* byte-wise scalar range dot: same FP order as the sim q4k_row_dot, blocks
+ * [b0, b1) only (split-K chunk partial for the q4k_gemm_sk twin) */
+__device__ static inline float q4k_row_dot_range(const uint8_t *row,
+                                                 const float *x,
+                                                 int b0, int b1)
+{
+    float acc = 0.0f;
+    for (int b = b0; b < b1; b++) {
+        const uint8_t *blk = row + (size_t)b * 144;
+        float d = qk_h2f(qk_rd16(blk));
+        float dmin = qk_h2f(qk_rd16(blk + 2));
+        const uint8_t *sc = blk + 4;
+        const uint8_t *qs = blk + 16;
+        const float *xb = x + (size_t)b * 256;
+        for (int p = 0; p < 4; p++) {
+            float s0, m0, s1, m1;
+            qk_scale_min(sc, 2 * p, &s0, &m0);
+            qk_scale_min(sc, 2 * p + 1, &s1, &m1);
+            float ds0 = d * s0, dm0 = dmin * m0;
+            float ds1 = d * s1, dm1 = dmin * m1;
+            const uint8_t *q = qs + p * 32;
+            const float *x0 = xb + p * 64;
+            const float *x1 = x0 + 32;
+            for (int l = 0; l < 32; l++) {
+                uint8_t ql = q[l];
+                acc += (ds0 * (float)(ql & 0xFu) - dm0) * x0[l]
+                     + (ds1 * (float)(ql >> 4)   - dm1) * x1[l];
+            }
+        }
+    }
+    return acc;
+}
+
+/* sim twins of the split-K multi-x pair: same index map, chunk split and
+ * part layout as the device kernels, scalar range dot per (row,chunk,token) */
+__global__ void q4k_gemm_sk(const uint8_t *W, const float *x, float *part,
+                            int N, int K, int S, int T)
+{
+    int nb = K / 256, bc = nb / S, rem = nb - bc * S;
+    int nt = (T + 3) / 4;
+    int n = N * S * nt;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n;
+         i += gridDim.x * blockDim.x) {
+        int row = i / (S * nt), r = i - row * S * nt;
+        int c = r / nt, tile = r - c * nt;
+        int b0 = c * bc + (c < rem ? c : rem);
+        int b1 = b0 + bc + (c < rem ? 1 : 0);
+        int t0 = tile * 4;
+        const uint8_t *Wrow = W + (size_t)row * nb * 144;
+        for (int j = 0; j < 4; j++) {
+            int t = t0 + j < T ? t0 + j : 0;
+            part[((size_t)(t0 + j) * N + row) * S + c] =
+                q4k_row_dot_range(Wrow, x + (size_t)t * K, b0, b1);
+        }
+    }
+}
+
+__global__ void gemm_sk_red(const float *part, float *y, int N, int S, int T)
+{
+    int nt = (T + 3) / 4;
+    int n = nt * 4 * N;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n;
+         i += gridDim.x * blockDim.x) {
+        int t = i / N, row = i - t * N;
+        if (t >= T)
+            continue;
+        const float *p = part + (size_t)i * S;
+        float acc = 0.0f;
+        for (int c = 0; c < S; c++)
+            acc += p[c];
+        y[(size_t)t * N + row] = acc;
+    }
+}
+
 __global__ void q4k_gemv(const uint8_t *W, const float *x, float *y,
                          int N, int K)
 {

@@ -1146,6 +1146,133 @@ __global__ void attention_gqa_out(const float *weights, const float *V,
     }
 }
 
+/* Batched causal prefill rows for the same no-smem subsets: T consecutive
+ * query rows, row t attends to plen + t KV entries (plen = pos0 + 1).  The
+ * six phases mirror the decode split trio above with the SAME per-row FP
+ * order (d ascending dot, p ascending max/exp/sum/apply/out), so each row
+ * is bit-identical to its serial decode launch, but the T rows ride one
+ * launch per phase instead of T.  Caller scratch: scores is
+ * [T, heads, plen + T - 1] (only p < plen + t is touched), maxv/sums are
+ * [T * heads] past the scores region. */
+// v3d_grid_stride
+__global__ void attention_gqa_rows_scores(const float *q, const float *K,
+                                          float *scores, int T, int heads,
+                                          int kv_heads, int hd, int plen,
+                                          float scale)
+{
+    int pmax = plen + T - 1;
+    int n = T * heads * pmax;
+    int stride = gridDim.x * blockDim.x;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride) {
+        int t = i / (heads * pmax);
+        int r = i - t * heads * pmax;
+        int h = r / pmax, p = r - h * pmax;
+        if (p >= plen + t)
+            continue;
+        int kvh = h * kv_heads / heads;
+        const float *qh = q + ((size_t)t * heads + h) * hd;
+        const float *kp = K + ((size_t)p * kv_heads + kvh) * hd;
+        float s = 0.0f;
+        for (int d = 0; d < hd; d++)
+            s += kp[d] * qh[d];
+        scores[i] = s * scale;
+    }
+}
+
+// v3d_grid_stride
+__global__ void attention_gqa_rows_sm_max(const float *scores, float *maxv,
+                                          int T, int heads, int plen)
+{
+    int pmax = plen + T - 1;
+    int stride = gridDim.x * blockDim.x;
+    for (int r = blockIdx.x * blockDim.x + threadIdx.x; r < T * heads;
+         r += stride) {
+        int t = r / heads;
+        const float *sc = scores + (size_t)r * pmax;
+        float m = -3.402823466e38f;
+        for (int p = 0; p < plen + t; p++)
+            if (sc[p] > m)
+                m = sc[p];
+        maxv[r] = m;
+    }
+}
+
+// v3d_grid_stride
+__global__ void attention_gqa_rows_sm_exp(const float *scores,
+                                          const float *maxv, float *exps,
+                                          int T, int heads, int plen)
+{
+    int pmax = plen + T - 1;
+    int n = T * heads * pmax;
+    int stride = gridDim.x * blockDim.x;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride) {
+        int t = i / (heads * pmax);
+        int r = i - t * heads * pmax;
+        int h = r / pmax, p = r - h * pmax;
+        if (p >= plen + t)
+            continue;
+        exps[i] = expf(scores[i] - maxv[t * heads + h]);
+    }
+}
+
+// v3d_grid_stride
+__global__ void attention_gqa_rows_sm_sum(const float *exps, float *sums,
+                                          int T, int heads, int plen)
+{
+    int pmax = plen + T - 1;
+    int stride = gridDim.x * blockDim.x;
+    for (int r = blockIdx.x * blockDim.x + threadIdx.x; r < T * heads;
+         r += stride) {
+        int t = r / heads;
+        const float *e = exps + (size_t)r * pmax;
+        float sum = 0.0f;
+        for (int p = 0; p < plen + t; p++)
+            sum += e[p];
+        sums[r] = sum;
+    }
+}
+
+// v3d_grid_stride
+__global__ void attention_gqa_rows_sm_apply(const float *exps,
+                                            const float *sums, float *weights,
+                                            int T, int heads, int plen)
+{
+    int pmax = plen + T - 1;
+    int n = T * heads * pmax;
+    int stride = gridDim.x * blockDim.x;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride) {
+        int t = i / (heads * pmax);
+        int r = i - t * heads * pmax;
+        int h = r / pmax, p = r - h * pmax;
+        if (p >= plen + t)
+            continue;
+        weights[i] = exps[i] / sums[t * heads + h];
+    }
+}
+
+// v3d_grid_stride
+__global__ void attention_gqa_rows_out(const float *weights, const float *V,
+                                       float *out, int T, int heads,
+                                       int kv_heads, int hd, int plen)
+{
+    int pmax = plen + T - 1;
+    int n = T * heads * hd;
+    int stride = gridDim.x * blockDim.x;
+    int vs = kv_heads * hd;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride) {
+        int t = i / (heads * hd);
+        int r = i - t * heads * hd;
+        int h = r / hd, d = r - h * hd;
+        int kvh = h * kv_heads / heads;
+        const float *w = weights + ((size_t)t * heads + h) * pmax;
+        const float *Vd = V + (size_t)kvh * hd + d;
+        float acc = 0.0f;
+        for (int p = 0; p < plen + t; p++)
+            acc += w[p] * Vd[(size_t)p * vs];
+        out[((size_t)t * heads + h) * hd + d] = acc;
+    }
+}
+
 /* Block-per-KV-head online softmax: a block serves its whole group of
  * G = heads / kv_heads query heads in one pass, so every K/V row is fetched
  * once (the block-per-query-head kernels above fetch it G times).  A row of

@@ -2257,6 +2257,11 @@ static int gqa_split_on;
 /* split softmax: parallel exp precompute + ascending-p serial sum, keeps
  * the fused softmax FP result bit-identical (LLM_GQA_SM_SPLIT=0 opts out) */
 static int gqa_sm_split_on;
+/* batched causal prefill rows (attention_gqa_rows_*): the decode split
+ * phases over T rows in one launch per phase, same per-row FP order.
+ * gqa_rows_cap bounds the rows per sub-batch by the scratch budget.
+ * LLM_GQA_ROWS_SPLIT=0 opts out; default on for AGX. */
+static int gqa_rows_split_on, gqa_rows_cap;
 /* split-K GEMV / split rmsnorm: same no-smem parallelization as the gqa
  * trio, default on for the batched AGX driver, LLM_GEMV_SPLIT / LLM_RMS_SPLIT
  * opt-in elsewhere (the chunked sums change FP association: ids-verified) */
@@ -2267,7 +2272,23 @@ static int gemv_w_on;
 /* SIMD-reduced split-K q4k twin (shuffle-xor tree, one 32-lane group per
  * row, no part buffer); LLM_GEMV_WS=1 opt-in, default off */
 static int gemv_ws_on;
+/* Multi-x prefill GEMM (q4k_gemm_mx / q6k_gemm_mx): one thread per (row, tile
+ * of 4 tokens) dequantizes each weight once and reuses it across the tile, so
+ * the whole prompt rides one launch instead of T serial decode launches (the
+ * pp~=tg fallback when the shuffle/smem q4k_gemm/q6k_gemm are gated out).
+ * LLM_GEMM_MX=0 disables; default on for AGX. */
+static int gemm_mx_on;
+static int gemm6_mx_on;
+/* Split-K multi-x prefill GEMM (q4k_gemm_sk / q6k_gemm_sk + gemm_sk_red):
+ * decode-level K fan-out AND 4-way token-tile weight reuse, the bandwidth
+ * fix for the latency-bound naive mx above.  LLM_GEMM_SK=0 disables;
+ * default on for AGX.  Takes precedence over the mx kernels. */
+static int gemm_sk_on;
+static int gemm6_sk_on;
 static int sk_part_cap, rms_scratch_rows, rms_c_max;
+/* batch scratch row capacity chosen at load (alloc_T); the prefill chunk
+ * cap must never exceed it */
+static int batch_alloc_T = 8;
 static CUfunction f_add_rms, f_silu_mul, f_rope_qk, f_q4k_gemv3, f_q6k_gemv3,
                   f_q4k_gemv3p,
                   f_gqa2, f_gqa2w, f_q4k_gemvr, f_q4k_gemv3r, f_q4k_rowr,
@@ -2275,7 +2296,11 @@ static CUfunction f_add_rms, f_silu_mul, f_rope_qk, f_q4k_gemv3, f_q6k_gemv3,
                   f_q4q6k_gemv3r_rope, f_q4k_gemv3r_rope, f_argmax, f_gqa3, f_gqa3_hd64,
                   f_gqa_sp, f_gqa_sm, f_gqa_ov,
                   f_gqa_sm_max, f_gqa_sm_exp, f_gqa_sm_sum, f_gqa_sm_apply,
+                  f_gqa_rows_sp, f_gqa_rows_sm_max, f_gqa_rows_sm_exp,
+                  f_gqa_rows_sm_sum, f_gqa_rows_sm_apply, f_gqa_rows_ov,
                   f_q4k_sk, f_q4k_sk_w, f_q4k_sk_ws, f_q6k_sk, f_sk_red,
+                  f_q4k_gemm_mx, f_q6k_gemm_mx,
+                  f_q4k_gemm_sk, f_q6k_gemm_sk, f_gemm_sk_red,
                   f_rms_ss, f_rms_inv, f_rms_apply,
                   f_route, f_idx_pool, f_idx_scores,
                   f_qkv_an, f_qkv46_an, f_ffn_an,
@@ -3796,6 +3821,90 @@ static void w_gemvN(const weight *w, CUdeviceptr x, CUdeviceptr y, int N, int K,
         mx = e ? atoi(e) : 1;
     }
     if (mx && T >= 2) {
+        /* split-K multi-x prefill GEMM: one thread per (row, K-chunk, tile of
+         * 4 tokens) - decode-level load parallelism AND 4-way weight reuse,
+         * so the weight matrix is read ceil(T/4) times per launch instead of
+         * T.  Partials ride the decode split-K scratch; S backs off until
+         * nt*4*N*S fits.  Takes precedence over the naive mx below. */
+        if (gemm_sk_on && is4 && (K % 256) == 0) {
+            int nt = (T + 3) / 4, nb = K / 256, S = 1;
+            while (S < 8 && S * 2 <= nb && nt * 4 * N * S * 2 <= sk_part_cap)
+                S *= 2;
+            if (S > 1) {
+                CUdeviceptr wp = w->ptr;
+                prof_cat = w == &w_emb || w == &w_output ? P_HEAD : P_Q4K;
+                if (prof_on)
+                    prof_bytes[prof_cat] += (double)gguf_tensor_nbytes(w->ti);
+                void *ps[7] = { &wp, &x, &d_sk_part, &N, &K, &S, &T };
+                int warps = (N * S * nt + 31) / 32;
+                if (warps > 1024)
+                    warps = 1024;
+                launch1d(f_q4k_gemm_sk, warps * 32, 256, ps);
+                void *pr[5] = { &d_sk_part, &y, &N, &S, &T };
+                warps = (nt * 4 * N + 31) / 32;
+                if (warps > 1024)
+                    warps = 1024;
+                launch1d(f_gemm_sk_red, warps * 32, 256, pr);
+                return;
+            }
+        }
+        if (gemm6_sk_on && is6 && (K % 256) == 0) {
+            /* q6k (ffn_up, attn_v) split-K multi-x over the padded 212-byte
+             * layout: the q6k half of the pp~=tg anchor */
+            int nt = (T + 3) / 4, nb = K / 256, S = 1;
+            while (S < 8 && S * 2 <= nb && nt * 4 * N * S * 2 <= sk_part_cap)
+                S *= 2;
+            if (S > 1) {
+                CUdeviceptr wp = w->ptr;
+                prof_cat = w == &w_emb || w == &w_output ? P_HEAD : P_Q6K;
+                if (prof_on)
+                    prof_bytes[prof_cat] += (double)gguf_tensor_nbytes(w->ti);
+                void *ps[7] = { &wp, &x, &d_sk_part, &N, &K, &S, &T };
+                int warps = (N * S * nt + 31) / 32;
+                if (warps > 1024)
+                    warps = 1024;
+                launch1d(f_q6k_gemm_sk, warps * 32, 256, ps);
+                void *pr[5] = { &d_sk_part, &y, &N, &S, &T };
+                warps = (nt * 4 * N + 31) / 32;
+                if (warps > 1024)
+                    warps = 1024;
+                launch1d(f_gemm_sk_red, warps * 32, 256, pr);
+                return;
+            }
+        }
+        /* no-shuffle/no-smem multi-x prefill GEMM: one thread per (row, tile
+         * of 4 tokens) dequantizes each weight once and reuses it across the
+         * tile, so the whole T-token prompt rides ONE launch with ~4x less
+         * weight traffic than the T serial decode launches it replaces. */
+        if (gemm_mx_on && is4 && (K % 256) == 0) {
+            CUdeviceptr wp = w->ptr;
+            prof_cat = w == &w_emb || w == &w_output ? P_HEAD : P_Q4K;
+            if (prof_on)
+                prof_bytes[prof_cat] += (double)gguf_tensor_nbytes(w->ti);
+            int nt = (T + 3) / 4;
+            int warps = (N * nt + 31) / 32;
+            if (warps > 1024)
+                warps = 1024;
+            void *p[6] = { &wp, &x, &y, &N, &K, &T };
+            launch1d(f_q4k_gemm_mx, warps * 32, 256, p);
+            return;
+        }
+        if (gemm6_mx_on && is6 && (K % 256) == 0) {
+            /* q6k (ffn_up, attn_v) weight-stationary multi-x over the padded
+             * 212-byte layout: replaces T serial decode launches with one
+             * ceil(T/4)-tile launch, the q6k half of the pp~=tg anchor. */
+            CUdeviceptr wp = w->ptr;
+            prof_cat = w == &w_emb || w == &w_output ? P_HEAD : P_Q6K;
+            if (prof_on)
+                prof_bytes[prof_cat] += (double)gguf_tensor_nbytes(w->ti);
+            int nt = (T + 3) / 4;
+            int warps = (N * nt + 31) / 32;
+            if (warps > 1024)
+                warps = 1024;
+            void *p[6] = { &wp, &x, &y, &N, &K, &T };
+            launch1d(f_q6k_gemm_mx, warps * 32, 256, p);
+            return;
+        }
         CUfunction fg = NULL;
         if (is40)      fg = f_q4_0_gemm;
         else if (is41) fg = f_q4_1_gemm;
@@ -3842,7 +3951,7 @@ static void w_gemvN(const weight *w, CUdeviceptr x, CUdeviceptr y, int N, int K,
             else if (is41)
                 f = f_q4_1_gemvc3;
         } else if (T == 6 || T == 7 || T == 8) {
-            if (is4) {
+            if (is4 && q4_packed) {
                 f = T == 6 ? f_q4k_gemvc6r :
                     T == 7 ? f_q4k_gemvc7r : f_q4k_gemvc8r;
                 /* LLM_Q4K_I16=1: int16-activation 2-tok/IMMA prefill kernel
@@ -3857,7 +3966,7 @@ static void w_gemvN(const weight *w, CUdeviceptr x, CUdeviceptr y, int N, int K,
                 if (T == 8 && i16 && f_q4k_gemvc8r2)
                     f = f_q4k_gemvc8r2;
             } else if (is6)
-                f = q6_pad ? NULL :
+                f = q6_pad || !q6_packed ? NULL :
                     T == 6 ? f_q6k_gemvc6r :
                     T == 7 ? f_q6k_gemvc7r : f_q6k_gemvc8r;
         }
@@ -3954,6 +4063,41 @@ static void k_gqa_rows(CUdeviceptr q, CUdeviceptr Kc, CUdeviceptr Vc,
                        CUdeviceptr out, int T, int pos0)
 {
     int heads = cfg->n_head, kv = cfg->n_head_kv, hd = cfg->head_dim;
+    if (T > 1 && gqa_rows_split_on && E.attn_softcap <= 0 &&
+        pos0 + T <= ctx_max) {
+        /* batched split-phase rows: the decode trio's FP order per row,
+         * six launches per sub-batch instead of six per token.  Row t sees
+         * plen + t KV entries; the scores stride is pmax = plen + tr - 1. */
+        size_t QD = (size_t)heads * hd;
+        CUdeviceptr maxv = d_gqa_scratch +
+                           (size_t)gqa_rows_cap * heads * ctx_max * 4;
+        CUdeviceptr sums = maxv + (size_t)gqa_rows_cap * heads * 4;
+        float scale = att_scale;
+        prof_cat = P_GQA;
+        for (int t0 = 0; t0 < T; t0 += gqa_rows_cap) {
+            int tr = T - t0 < gqa_rows_cap ? T - t0 : gqa_rows_cap;
+            int plen = pos0 + t0 + 1, pmax = plen + tr - 1;
+            CUdeviceptr qt = q + (size_t)t0 * QD * 4;
+            CUdeviceptr ot = out + (size_t)t0 * QD * 4;
+            void *ps[9] = { &qt, &Kc, &d_gqa_scratch, &tr, &heads, &kv,
+                            &hd, &plen, &scale };
+            launch1d(f_gqa_rows_sp, tr * heads * pmax, 256, ps);
+            void *pmx[5] = { &d_gqa_scratch, &maxv, &tr, &heads, &plen };
+            launch1d(f_gqa_rows_sm_max, tr * heads, 64, pmx);
+            void *pex[6] = { &d_gqa_scratch, &maxv, &d_gqa_scratch,
+                             &tr, &heads, &plen };
+            launch1d(f_gqa_rows_sm_exp, tr * heads * pmax, 256, pex);
+            void *psm[5] = { &d_gqa_scratch, &sums, &tr, &heads, &plen };
+            launch1d(f_gqa_rows_sm_sum, tr * heads, 64, psm);
+            void *pap[6] = { &d_gqa_scratch, &sums, &d_gqa_scratch,
+                             &tr, &heads, &plen };
+            launch1d(f_gqa_rows_sm_apply, tr * heads * pmax, 256, pap);
+            void *po[8] = { &d_gqa_scratch, &Vc, &ot, &tr, &heads, &kv,
+                            &hd, &plen };
+            launch1d(f_gqa_rows_ov, tr * heads * hd, 256, po);
+        }
+        return;
+    }
     /* Multi-row causal attention is opt-in. Existing decode kernels may
      * only handle one row. The prefill ABI uses plen = pos0 + 1 and
      * grid.x / heads consecutive rows, each seeing one more KV entry. */
@@ -8288,10 +8432,24 @@ static int kv_alloc(int with_batch, int T)
     CHECK(kuMemAlloc(&d_greedy2, (size_t)(T > 8 ? T : 8) * greedy_row_bytes()));
     /* split-attention scores/weights scratch: [heads, ctx_max] floats,
      * written by attention_gqa_scores and consumed in-place by softmax/out;
-     * plus [heads] maxv + [heads] sums for the split softmax */
+     * plus [heads] maxv + [heads] sums for the split softmax.  The batched
+     * prefill rows path reuses it as [rows_cap, heads, ctx_max] scores +
+     * [rows_cap*heads] maxv/sums (its maxv/sums sit at the rows_cap offset;
+     * launches are ordered, the decode and rows regions never overlap in
+     * time).  rows_cap is bounded by a 4M-float budget so large heads*ctx
+     * models sub-batch instead of ballooning the allocation. */
+    gqa_rows_cap = 1;
+    if (gqa_rows_split_on) {
+        size_t per = (size_t)cfg->n_head * ctx_max + 2 * cfg->n_head;
+        gqa_rows_cap = T;
+        if ((size_t)gqa_rows_cap * per > (1u << 20))
+            gqa_rows_cap = (int)((1u << 20) / per);
+        if (gqa_rows_cap < 1)
+            gqa_rows_cap = 1;
+    }
     CHECK(kuMemAlloc(&d_gqa_scratch,
                      ((size_t)cfg->n_head * ctx_max + 2 * cfg->n_head) *
-                     sizeof(float)));
+                     gqa_rows_cap * sizeof(float)));
     /* split-K GEMV partials: [max rows, 8 chunks] floats; split rmsnorm
      * scratch: [rows, C] chunk sums followed by [rows] inv at a fixed
      * offset (rows_max * C_max) so both fit one allocation */
@@ -8300,6 +8458,14 @@ static int kv_alloc(int with_batch, int T)
         if (maxN < E_)
             maxN = E_;
         sk_part_cap = maxN * 8;
+        /* split-K multi-x prefill partials: [ceil(T/4)*4 token lanes, max
+         * rows, 8 chunks] floats, sharing the decode split-K scratch (the
+         * launches are synchronous, never concurrent) */
+        if (f_q4k_gemm_sk || f_q6k_gemm_sk) {
+            int need = maxN * 4 * ((T + 3) / 4) * 8;
+            if (need > sk_part_cap)
+                sk_part_cap = need;
+        }
         CHECK(kuMemAlloc(&d_sk_part, (size_t)sk_part_cap * sizeof(float)));
         rms_scratch_rows = T > 8 ? T : 8;
         rms_c_max = (E_ + 31) / 32;
@@ -8875,10 +9041,21 @@ static int kuda_setup(const char *cubin_path)
         { &f_gqa_sm_exp, "attention_gqa_sm_exp" },
         { &f_gqa_sm_sum, "attention_gqa_sm_sum" },
         { &f_gqa_sm_apply, "attention_gqa_sm_apply" },
+        { &f_gqa_rows_sp, "attention_gqa_rows_scores" },
+        { &f_gqa_rows_sm_max, "attention_gqa_rows_sm_max" },
+        { &f_gqa_rows_sm_exp, "attention_gqa_rows_sm_exp" },
+        { &f_gqa_rows_sm_sum, "attention_gqa_rows_sm_sum" },
+        { &f_gqa_rows_sm_apply, "attention_gqa_rows_sm_apply" },
+        { &f_gqa_rows_ov, "attention_gqa_rows_out" },
         { &f_q4k_sk, "q4k_gemv_sk" }, { &f_q4k_sk_w, "q4k_gemv_sk_w" },
         { &f_q4k_sk_ws, "q4k_gemv_sk_ws" },
         { &f_q6k_sk, "q6k_gemv_sk" },
         { &f_sk_red, "gemv_sk_red" },
+        { &f_q4k_gemm_mx, "q4k_gemm_mx" },
+        { &f_q6k_gemm_mx, "q6k_gemm_mx" },
+        { &f_q4k_gemm_sk, "q4k_gemm_sk" },
+        { &f_q6k_gemm_sk, "q6k_gemm_sk" },
+        { &f_gemm_sk_red, "gemm_sk_red" },
         { &f_rms_ss, "rmsnorm_ss" }, { &f_rms_inv, "rmsnorm_inv" },
         { &f_rms_apply, "rmsnorm_apply" },
 
@@ -8930,6 +9107,11 @@ static int kuda_setup(const char *cubin_path)
         gqa_sm_split_on = gqa_split_on && f_gqa_sm_max && f_gqa_sm_exp &&
             f_gqa_sm_sum && f_gqa_sm_apply &&
             (esm ? esm[0] == '1' : strstr(name, "AGX") != NULL);
+        const char *ers = getenv("LLM_GQA_ROWS_SPLIT");
+        gqa_rows_split_on = f_gqa_rows_sp && f_gqa_rows_sm_max &&
+            f_gqa_rows_sm_exp && f_gqa_rows_sm_sum && f_gqa_rows_sm_apply &&
+            f_gqa_rows_ov &&
+            (ers ? ers[0] == '1' : strstr(name, "AGX") != NULL);
         const char *eg = getenv("LLM_GEMV_SPLIT");
         gemv_split_on = f_q4k_sk && f_sk_red &&
             (eg ? eg[0] == '1' : strstr(name, "AGX") != NULL);
@@ -8937,6 +9119,12 @@ static int kuda_setup(const char *cubin_path)
         gemv_w_on = f_q4k_sk_w && ew && ew[0] == '1';
         const char *ews = getenv("LLM_GEMV_WS");
         gemv_ws_on = f_q4k_sk_ws && ews && ews[0] == '1';
+        const char *emx = getenv("LLM_GEMM_MX");
+        gemm_mx_on = f_q4k_gemm_mx &&
+            (emx ? emx[0] == '1' : strstr(name, "AGX") != NULL);
+        const char *esk = getenv("LLM_GEMM_SK");
+        gemm_sk_on = f_q4k_gemm_sk && f_gemm_sk_red &&
+            (esk ? esk[0] == '1' : strstr(name, "AGX") != NULL);
         const char *er = getenv("LLM_RMS_SPLIT");
         rms_split_on = f_rms_ss && f_rms_inv && f_rms_apply &&
             (er ? er[0] == '1' : strstr(name, "AGX") != NULL);
@@ -9005,13 +9193,32 @@ static int kuda_setup(const char *cubin_path)
     }
     const char *pq = getenv("LLM_PACKED_GEMV");
     packed_gemv = !pq || strcmp(pq, "0") != 0;
-    q4_packed = f_q4k_gemvr && f_q4k_gemv3r && f_q4k_rowr;
-    q6_packed = f_q6k_gemvr && f_q6k_gemv3r && f_q6k_rowr;
+    q4_packed = packed_gemv && f_q4k_gemvr && f_q4k_gemv3r && f_q4k_rowr;
+    q6_packed = packed_gemv && f_q6k_gemvr && f_q6k_gemv3r && f_q6k_rowr;
+    /* the multi-x kernels (mx/sk) read standard 144-byte rows; q4_packed
+     * repacks weights into the 2304-byte grouped gemvr layout, so they must
+     * stay off there (q6 twins already gate on q6_pad, which excludes
+     * q6_packed) */
+    if (q4_packed) {
+        gemm_mx_on = 0;
+        gemm_sk_on = 0;
+    }
     /* padded 212-byte Q6_K layout: word-load gemv, only without the grouped
      * layout (the two repacks are mutually exclusive); LLM_Q6PAD=0 disables */
     const char *q6p = getenv("LLM_Q6PAD");
     q6_pad = f_q6k_gemvw && f_q6k_roww && !q6_packed &&
              (!q6p || strcmp(q6p, "0") != 0);
+    /* q6k multi-x reads the 212-byte padded layout, so it needs q6_pad (set
+     * just above); gate it here rather than with gemm_mx_on, which runs before
+     * q6_pad is known. */
+    {
+        const char *emx = getenv("LLM_GEMM_MX");
+        gemm6_mx_on = f_q6k_gemm_mx && q6_pad &&
+            (emx ? emx[0] == '1' : strstr(name, "AGX") != NULL);
+        const char *esk = getenv("LLM_GEMM_SK");
+        gemm6_sk_on = f_q6k_gemm_sk && f_gemm_sk_red && q6_pad &&
+            (esk ? esk[0] == '1' : strstr(name, "AGX") != NULL);
+    }
     CHECK(kuModuleGetFunction(&f_q4k_gemv, mod, "q4k_gemv"));
     CHECK(kuModuleGetFunction(&f_q6k_gemv, mod, "q6k_gemv"));
     CHECK(kuModuleGetFunction(&f_q4k_row, mod, "q4k_row"));
@@ -9356,7 +9563,15 @@ static int generate_ids(const int32_t *ids, int n_ids, const llm_params *p,
     if (f_q4k_gemm && f_q6k_gemm && cfg->n_embd > 512) {
         if (is_g4()) max_cap = 32;
         else         max_cap = 128;
+    } else if ((gemm_sk_on || gemm6_sk_on || gemm_mx_on || gemm6_mx_on) &&
+               cfg->n_embd > 512) {
+        /* multi-x prefill kernels ride one launch per 4-token tile without
+         * the smem/shuffle gemm pair: a wider chunk cuts the launch count
+         * (and batches more attention rows per launch) */
+        max_cap = 32;
     }
+    if (max_cap > batch_alloc_T)
+        max_cap = batch_alloc_T;
     int cap = max_cap;
     /* Unsupported eight-column kernels fall back to rereading each weight. */
     if (f_q4k_gemvc3 && f_q6k_gemvc3 &&
@@ -9957,7 +10172,21 @@ llm_engine *llm_load(const char *gguf_path, const char *cubin_path, int ctx)
     if (f_q4k_gemm && f_q6k_gemm) {
         if (is_g4()) alloc_T = 32;
         else         alloc_T = 128;
+    } else if (f_q4k_gemm_sk || f_q6k_gemm_sk ||
+               f_q4k_gemm_mx || f_q6k_gemm_mx) {
+        /* the multi-x prefill kernels amortize the weight read over 4-token
+         * tiles without the smem/shuffle gemm pair: widen the chunk to cut
+         * launch count, bounded by a 64 MB split-K partials budget */
+        int maxN = cfg->n_ff > (int)cfg->n_vocab ? cfg->n_ff
+                                                 : (int)cfg->n_vocab;
+        if (maxN < cfg->n_embd)
+            maxN = cfg->n_embd;
+        alloc_T = 32;
+        while (alloc_T > 8 &&
+               (size_t)maxN * 4 * ((alloc_T + 3) / 4) * 8 > (16u << 20))
+            alloc_T /= 2;
     }
+    batch_alloc_T = alloc_T;
     int ph_kv_ok = kv_alloc(1, alloc_T);
     double ph_kv = now_ms();
     int ph_w_ok = ph_kv_ok ? weights_upload() : 0;
