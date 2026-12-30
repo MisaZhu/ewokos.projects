@@ -33,8 +33,8 @@ an OpenAI-compatible HTTP server.
   HuggingFace `config.json` + `model.safetensors` + `tokenizer.json`, and
   the torch-subset `.npz` fixture with a `config.json` sidecar. F32/F16/
   BF16 safetensors and the ggml quantized types dequantize to fp32; Q4_K/
-  Q6_K layer projections whose row length is a multiple of 256 are kept as
-  raw blocks and run through the KUDA `q4k_gemv`/`q6k_gemv` kernels.
+  Q5_K/Q6_K (256-divisible) and Q8_0/Q4_0 (32-divisible) weights are kept
+  as raw blocks and run through the matching KUDA gemv kernels.
   Both GGUF spellings of the attention output projection (llama.cpp's
   standard `attn_output.weight` and the older `attn_o.weight`) map to
   `self_attn.o_proj.weight`. On KUDA devices the loader streams tensors
@@ -57,13 +57,13 @@ an OpenAI-compatible HTTP server.
 | Area | Upstream | This subset |
 |---|---|---|
 | models | dozens of architectures | dense families only (llama/mistral/qwen2/qwen3/gemma/gemma2/phi3 traits, mirroring the projects/llm table); hybrid/MoE archs rejected at load. gemma (1+w) norms fold at load, phi3 fused qkv/gate_up byte-split at load, sliding windows cap the context (llm.c style) instead of masking per layer |
-| attention | PagedAttention CUDA kernels, flash-attn | pure-Python/torch reference attention over paged KV blocks; KUDA carries the linear/norm/activation ops |
-| dtype | fp16/bf16/fp8/... compute | fp32 compute; Q4_K/Q6_K **weights-only** blocks for 256-divisible projections, everything else dequantized to fp32 |
+| attention | PagedAttention CUDA kernels, flash-attn | fused `attention_decode_gqa2` / `attention_decode_gqa` / `attention_decode_gqa_sc` KUDA decode kernel (zero-copy over device-resident paged KV slices; torch reference for prefill) |
+| dtype | fp16/bf16/fp8/... compute | fp32 compute; Q4_K/Q5_K/Q6_K (256-divisible) and Q8_0/Q4_0 (32-divisible) **weights-only** blocks, everything else dequantized to fp32 |
 | distributed | tensor/pipeline parallel, Ray | single process, single thread (the KUDA context is process-wide, not thread-safe) |
 | scheduling | chunked prefill, speculation, priority | continuous batching (prefill+decode mixed), FCFS; no chunked prefill / speculation |
 | sampling | beam search, logprobs, guided decoding, logits processors | greedy/top-k/top-p + penalties; unsupported fields rejected at construction |
 | serving | FastAPI/uvicorn, async engine, metrics | stdlib `http.server.ThreadingHTTPServer`; a global lock serializes engine steps (HTTP threads only parse/serialize), so concurrent requests share one batching scheduler |
-| quantization | AWQ/GPTQ/FP8/... | ggml Q4_K/Q6_K only (the KUDA kernel set) |
+| quantization | AWQ/GPTQ/FP8/... | ggml Q4_K/Q5_K/Q6_K/Q8_0/Q4_0 (the KUDA kernel set) |
 | API server launch | `vllm serve` CLI | `python3 -m vllm.entrypoints.openai.api_server` — EwokOS execs only ELF images (no `/bin/sh`, no shebang), so the module form is the entrypoint, exactly as upstream vLLM is launched |
 
 Unsupported `LLM`/`SamplingParams` fields raise `TypeError` at
@@ -104,8 +104,8 @@ continuous-batching scheduler rather than running independent engines.
 
 ```bash
 # host selftests (clang + KUDA CPU sim, no SDK needed)
-bash projects/PyTorch/scripts/run_host_selftest.sh     # torch C core (109 asserts)
-bash projects/vLLM/scripts/run_host_selftest.sh        # engine/unit suite (82 tests)
+bash projects/PyTorch/scripts/run_host_selftest.sh     # torch C core (180 asserts)
+bash projects/vLLM/scripts/run_host_selftest.sh        # engine/unit suite (86 tests)
 bash projects/vLLM/scripts/test_openai.sh              # OpenAI protocol (13 checks)
 
 # guest build: PyTorch stages libtorch.a/torch.h, vLLM stages the gguf/tok
@@ -127,19 +127,21 @@ and vLLM auto-builds the gguf/tok archives from `projects/llm` when absent.
 
 ## Verification
 
-- **torch C selftest**: 109 known-value assertions incl. Q4_K/Q6_K
-  dequantize + quantized-linear CPU↔KUDA equivalence and device-only
-  storage checks (`PyTorch/tests/test_torch.c`).
-- **vLLM host suite**: 82 unittest cases — paged block manager (CoW,
+- **torch C selftest**: 180 known-value assertions incl.
+  Q4_K/Q5_K/Q6_K/Q8_0/Q4_0 dequantize + quantized-linear CPU↔KUDA
+  equivalence, fused GQA decode attention (host + device-only KV), and
+  device-only storage checks (`PyTorch/tests/test_torch.c`).
+- **vLLM host suite**: 86 unittest cases — paged block manager (CoW,
   prefix cache), continuous-batching scheduler, sampler, GGUF/HF/npz
   loaders + tokenizers (incl. the `attn_output`/`attn_o` GGUF spelling
-  regression), Q4_K/Q6_K quantized linear + keep-quantized GGUF
-  loading, gemma/gemma2/phi3 arch variants (trait configs, cross-format
-  weight identity, softcap/post-norm logits, chat templates), a
-  device-resident suite (chunked device upload, device quantized linear,
-  `zeros_device` KV/rope, device-to-device CoW block copies, ops on
-  device-only operands), and end-to-end generate on cpu and kuda against
-  a pure-Python reference forward.
+  regression), Q4_K/Q5_K/Q6_K/Q8_0/Q4_0 quantized linear + keep-quantized
+  GGUF loading, fused GQA decode attention parity, gemma/gemma2/phi3 arch
+  variants (trait configs, cross-format weight identity, softcap/post-norm
+  logits, chat templates), a device-resident suite (chunked device upload,
+  device quantized linear + row gather, `zeros_device` KV/rope, zero-copy
+  device KV fused `attend_decode`, device-to-device CoW block copies, ops
+  on device-only operands), and end-to-end generate on cpu and kuda
+  against a pure-Python reference forward.
 - **OpenAI protocol (host)**: `scripts/test_openai.sh` drives a real
   subprocess server — models, chat/completions non-stream + SSE, greedy
   determinism, stop strings, usage arithmetic, concurrent batching, 400/

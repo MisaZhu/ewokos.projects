@@ -292,8 +292,7 @@ torch_tensor *torch_tensor_clone(const torch_tensor *t)
             return NULL;
         }
         if (torch_tensor_is_device_only(t)) {
-            size_t blk = t->dtype == TORCH_Q4_K ? 144 : 210;
-            size_t off = (size_t)(t->offset / 256) * blk;
+            size_t off = torch_quant_nbytes(t->dtype, t->offset);
             if (torch_kuda_download(buf, t->storage->dptr + off, nb) != 0) {
                 free(buf);
                 return NULL;
@@ -811,6 +810,25 @@ torch_tensor *torch_cat(torch_tensor *const *ts, int n, int dim)
                 ((float *)torch_tensor_data(out))[i] = (float)v;
         }
         return out;
+    }
+    if (dim == 0 && !torch_dtype_is_quant(dt)) {
+        int all_contig = 1;
+        for (int i = 0; i < n; i++) {
+            if (!torch_tensor_is_contiguous(ts[i])) {
+                all_contig = 0;
+                break;
+            }
+        }
+        if (all_contig) {
+            char *dst = torch_tensor_data(out);
+            for (int i = 0; i < n; i++) {
+                size_t chunk = (size_t)torch_tensor_numel(ts[i]) * es;
+                if (chunk)
+                    memcpy(dst, torch_tensor_data(ts[i]), chunk);
+                dst += chunk;
+            }
+            return out;
+        }
     }
     /* per-input base along dim; walk output coordinates odometer-style */
     int64_t *bases = malloc((size_t)n * sizeof(int64_t));

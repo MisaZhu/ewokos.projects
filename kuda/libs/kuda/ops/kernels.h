@@ -36,7 +36,9 @@ void q6k_gemm_sk(const uint8_t *W, const float *x, float *part,
 void gemm_sk_red(const float *part, float *y, int N, int S, int T);
 void q8_0_gemv(const uint8_t *W, const float *x, float *y, int N, int K);
 void q5k_gemv(const uint8_t *W, const float *x, float *y, int N, int K);
+void q4_0_gemv(const uint8_t *W, const float *x, float *y, int N, int K);
 void q8_0_row(const uint8_t *W, float *y, int row, int K);
+void q4_0_row(const uint8_t *W, float *y, int row, int K);
 void q4k_gemvr(const uint8_t *W, const float *x, float *y, int N, int K);
 void q4k_gemv2r(const uint8_t *W, const float *x, float *y, int N, int K);
 void q4k_gemvc3r(const uint8_t *W, const float *x, float *y, int N, int K);

@@ -33,6 +33,10 @@ torch_tensor *torch_cpu_layer_norm(const torch_tensor *t, int64_t cols,
                                    const torch_tensor *beta, double eps);
 torch_tensor *torch_cpu_rms_norm(const torch_tensor *t,
                                  const torch_tensor *gamma, double eps);
+torch_tensor *torch_cpu_attention_decode_gqa(const torch_tensor *q,
+                                             const torch_tensor *k,
+                                             const torch_tensor *v,
+                                             double scale, double softcap);
 
 /* read one element as double (dtype-aware) */
 double torch_get_elem(const torch_tensor *t, int64_t off);

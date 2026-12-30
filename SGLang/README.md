@@ -45,8 +45,9 @@ module of its own. Everything SGLang-specific is pure Python.
   waiting queue with its computed full pages still cached, so the
   re-prefill normally hits its own prefix.
 - **Model formats / devices** — inherited from the vLLM subset: GGUF
-  (llama/mistral/qwen2/qwen3/gemma/gemma2/phi3 traits, Q4_K/Q6_K kept
-  quantized for 256-divisible projections), HF `config.json` +
+  (llama/mistral/qwen2/qwen3/gemma/gemma2/phi3 traits, Q4_K/Q5_K/Q6_K kept
+  quantized for 256-divisible weights and Q8_0/Q4_0 for 32-divisible
+  weights), HF `config.json` +
   `model.safetensors` + `tokenizer.json`, npz fixtures; `"cpu"` and
   `"kuda"` (`"cuda"` aliases kuda). On KUDA devices loading is
   device-resident (inherited from the vLLM subset): weights stream into
@@ -72,7 +73,7 @@ module of its own. Everything SGLang-specific is pure Python.
 | Area | Upstream | This subset |
 |---|---|---|
 | models | dozens of architectures | dense families only (llama/mistral/qwen2/qwen3/gemma/gemma2/phi3, via the vLLM subset); hybrid/MoE archs rejected at load |
-| RadixAttention | token-level tree (page_size=1), GPU radix kernels | page-granular tree (`page_size`, default 16; 1 gives token-level); attention is the vLLM subset's pure-Python/torch reference over paged KV |
+| RadixAttention | token-level tree (page_size=1), GPU radix kernels | page-granular tree (`page_size`, default 16; 1 gives token-level); decode attention runs the fused `attention_decode_gqa2` / `attention_decode_gqa` / `attention_decode_gqa_sc` KUDA kernel directly over device-resident paged KV |
 | frontend language | `sgl.gen`/`select`/`fork`, `@sgl.function`, interpreter | not ported; the Engine/HTTP surface is the promise (multi-turn reuse works through `Engine.chat` + the radix cache) |
 | parallel sampling | `n` / `parallel_sample_num`, fork | rejected honestly (`n=1` only) |
 | scheduling | cache-aware LPM + DFS-weight, chunked prefill, overlap schedule | LPM/FCFS, chunked prefill, retract; single engine thread, no overlap |

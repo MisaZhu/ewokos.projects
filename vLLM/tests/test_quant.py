@@ -75,6 +75,41 @@ def _q6_expected(qs, scales, d):
     return fixed
 
 
+def _q8_0_block(qs, d):
+    """Pack one Q8_0 block (34 B): f16 d + 32 int8 quants."""
+    return struct.pack("<e32b", d, *qs)
+
+
+def _q4_0_block(qs, d):
+    """Pack one Q4_0 block (18 B): f16 d + 16 nibble-pair bytes for 32
+    signed values in [-8, 7] (low nibble -> 0..15, high nibble -> 16..31)."""
+    packed = bytes(((qs[l] + 8) & 0xF) | (((qs[l + 16] + 8) & 0xF) << 4)
+                   for l in range(16))
+    return struct.pack("<e", d) + packed
+
+
+def _q5_k_block(qs, scales, mins, d, dmin):
+    """Pack one Q5_K super-block (176 B): f16 d + f16 dmin + 12 packed
+    6-bit scale/min bytes + 32 high-bit bytes + 128 low-nibble bytes."""
+    sc = bytearray(12)
+    for j in range(4):
+        sc[j] = (scales[j] & 63) | (((scales[j + 4] >> 4) & 3) << 6)
+        sc[j + 4] = (mins[j] & 63) | (((mins[j + 4] >> 4) & 3) << 6)
+        sc[j + 8] = (scales[j + 4] & 0xF) | ((mins[j + 4] & 0xF) << 4)
+    qh = bytearray(32)
+    ql = bytearray(128)
+    for j in range(8):
+        for l in range(32):
+            v = qs[j * 32 + l] & 31
+            if j & 1:
+                ql[(j // 2) * 32 + l] |= (v & 0xF) << 4
+            else:
+                ql[(j // 2) * 32 + l] |= (v & 0xF)
+            if v & 16:
+                qh[l] |= 1 << j
+    return struct.pack("<ee", d, dmin) + bytes(sc) + bytes(qh) + bytes(ql)
+
+
 class TestQuantized(unittest.TestCase):
 
     def _x(self, device):
@@ -134,6 +169,53 @@ class TestQuantized(unittest.TestCase):
         for device in ("cpu", "kuda"):
             self._check_linear(wq.to(device), device)
 
+    def test_q8_0_q4_0_q5_k_known_values(self):
+        # Q8_0: K=64 (2 blocks of 32 weights per row)
+        qs8 = [((i * 5) % 31) - 15 for i in range(32)]
+        raw8 = _q8_0_block(qs8, 0.25) * (N * 2)
+        wq8 = torch.frombuffer(raw8, dtype=torch.q8_0).reshape(N, 64)
+        self.assertEqual(wq8.dtype, torch.q8_0)
+        self.assertEqual(len(wq8._bytes()), N * 2 * 34)
+        deq8 = wq8.dequantize().reshape(-1).tolist()
+        for i in range(32):
+            self.assertAlmostEqual(deq8[i], 0.25 * qs8[i], places=6)
+
+        # Q4_0: K=64 (2 blocks of 32 weights per row)
+        qs4 = [((i * 3) % 16) - 8 for i in range(32)]
+        raw4 = _q4_0_block(qs4, 0.5) * (N * 2)
+        wq4 = torch.frombuffer(raw4, dtype=torch.q4_0).reshape(N, 64)
+        self.assertEqual(wq4.dtype, torch.q4_0)
+        self.assertEqual(len(wq4._bytes()), N * 2 * 18)
+        deq4 = wq4.dequantize().reshape(-1).tolist()
+        for i in range(32):
+            self.assertAlmostEqual(deq4[i], 0.5 * qs4[i], places=6)
+
+        # Q5_K: K=256 (1 super-block of 256 weights per row)
+        qs5 = [(i * 7) % 32 for i in range(256)]
+        sc5 = [1, 3, 2, 5, 17, 9, 4, 21]
+        mn5 = [0, 2, 1, 3, 6, 4, 18, 7]
+        raw5 = _q5_k_block(qs5, sc5, mn5, 0.25, 0.125) * N
+        wq5 = torch.frombuffer(raw5, dtype=torch.q5_k).reshape(N, K)
+        self.assertEqual(wq5.dtype, torch.q5_k)
+        self.assertEqual(len(wq5._bytes()), N * 176)
+        deq5 = wq5.dequantize().reshape(-1).tolist()
+        for j in range(8):
+            for l in range(32):
+                want = 0.25 * sc5[j] * qs5[j * 32 + l] - 0.125 * mn5[j]
+                self.assertAlmostEqual(deq5[j * 32 + l], want, places=6)
+
+        x64 = torch.tensor([[((i % 7) - 3) * 0.1 for i in range(64)]
+                            for _ in range(M)])
+        for device in ("cpu", "kuda"):
+            self._check_linear(wq5.to(device), device)
+            xd = x64.to(device)
+            for wq in (wq8.to(device), wq4.to(device)):
+                ref = F.linear(xd, wq.dequantize())
+                got = F.linear(xd, wq)
+                for a, b in zip(got.reshape(-1).tolist(),
+                                ref.reshape(-1).tolist()):
+                    self.assertAlmostEqual(a, b, places=3)
+
     def test_quant_rejects_elementwise(self):
         raw = _vllm.quantize_q4_k(_pack_f32(_weights()))
         wq = torch.frombuffer(raw, dtype=torch.q4_k).reshape(N, K)
@@ -170,7 +252,11 @@ def _write_quant_gguf(path):
     token_embd stays F32 (and its K is not 256-divisible anyway)."""
     vals = _weights()                       # 3 x 256 fp32 source
     q4 = _vllm.quantize_q4_k(_pack_f32(vals))
+    q5 = _q5_k_block([(i * 3) % 32 for i in range(256)],
+                     [2] * 8, [1] * 8, 0.25, 0.125) * N
     q6 = _q6_block([(i % 64) - 32 for i in range(256)], [1] * 16, 0.5) * N
+    q8 = _q8_0_block([(i % 15) - 7 for i in range(32)], 0.25) * (N * 8)
+    q40 = _q4_0_block([(i % 16) - 8 for i in range(32)], 0.5) * (N * 8)
     emb = _pack_f32([0.01] * (4 * 256))     # vocab 4, embd 256
     kvs = [
         _kv("general.architecture", 8, _gstr("llama")),
@@ -184,6 +270,9 @@ def _write_quant_gguf(path):
     tensors = [
         ("token_embd.weight", (256, 4), 0, emb),
         ("blk.0.attn_q.weight", (256, 3), 12, q4),
+        ("blk.0.attn_k.weight", (256, 3), 8, q8),
+        ("blk.0.attn_v.weight", (256, 3), 2, q40),
+        ("blk.0.ffn_up.weight", (256, 3), 13, q5),
         ("blk.0.ffn_gate.weight", (256, 3), 14, q6),
     ]
     header = struct.pack("<IIQQ", 0x46554747, 3, len(tensors), len(kvs)) + kv
@@ -224,6 +313,12 @@ class TestQuantizedLoader(unittest.TestCase):
             wg = weights["layers.0.mlp.gate_proj.weight"]
             self.assertEqual(wg.dtype, torch.q6_k)
             self.assertEqual(tuple(wg.shape), (3, 256))
+            self.assertEqual(weights["layers.0.self_attn.k_proj.weight"].dtype,
+                             torch.q8_0)
+            self.assertEqual(weights["layers.0.self_attn.v_proj.weight"].dtype,
+                             torch.q4_0)
+            self.assertEqual(weights["layers.0.mlp.up_proj.weight"].dtype,
+                             torch.q5_k)
             # non-projection tensors expand to fp32
             self.assertEqual(weights["embed_tokens.weight"].dtype,
                              torch.float32)
@@ -237,6 +332,43 @@ class TestQuantizedLoader(unittest.TestCase):
                     self.assertAlmostEqual(a, b, places=3)
         finally:
             os.remove(path)
+
+
+class TestFusedAttendDecode(unittest.TestCase):
+
+    @staticmethod
+    def _ref_attend_decode(q, k, v, n_head_kv, group, scale, softcap=0.0):
+        outs = []
+        for kvh in range(n_head_kv):
+            kh = k.select(1, kvh)
+            vh = v.select(1, kvh)
+            for g in range(group):
+                qh = q.select(0, 0).select(0, kvh * group + g)
+                scores = torch.matmul(kh, qh) * scale
+                if softcap > 0:
+                    scores = torch.tanh(scores * (1.0 / softcap)) * softcap
+                probs = torch.softmax(scores.reshape(1, scores.shape[0]), -1)
+                outs.append(torch.matmul(probs, vh))
+        return torch.cat(outs, 1)
+
+    def test_attend_decode_matches_reference_cpu_and_kuda(self):
+        from vllm.model_executor.layers import attend_decode
+        torch.manual_seed(123)
+        H, KVH, D, S = 8, 2, 64, 33
+        q = torch.randn(1, H, D)
+        k = torch.randn(S, KVH, D)
+        v = torch.randn(S, KVH, D)
+        scale = D ** -0.5
+        for softcap in (0.0, 2.5):
+            ref = self._ref_attend_decode(q, k, v, KVH, H // KVH,
+                                          scale, softcap)
+            for dev in ("cpu", "kuda"):
+                got = attend_decode(q.to(dev), k.to(dev), v.to(dev),
+                                    KVH, H // KVH, scale, softcap)
+                self.assertEqual(tuple(got.shape), (1, H * D))
+                for a, b in zip(got.reshape(-1).tolist(),
+                                ref.reshape(-1).tolist()):
+                    self.assertAlmostEqual(a, b, delta=1e-4)
 
 
 if __name__ == "__main__":

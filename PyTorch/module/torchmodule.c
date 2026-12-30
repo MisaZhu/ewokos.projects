@@ -32,6 +32,9 @@ static PyObject *dtype_repr(PyObject *self)
     if (d->dt == TORCH_I64) s = "torch.int64";
     else if (d->dt == TORCH_Q4_K) s = "torch.q4_k";
     else if (d->dt == TORCH_Q6_K) s = "torch.q6_k";
+    else if (d->dt == TORCH_Q8_0) s = "torch.q8_0";
+    else if (d->dt == TORCH_Q5_K) s = "torch.q5_k";
+    else if (d->dt == TORCH_Q4_0) s = "torch.q4_0";
     return PyUnicode_FromString(s);
 }
 
@@ -80,6 +83,9 @@ static DtypeObject dtype_f32 = {PyObject_HEAD_INIT(NULL) TORCH_F32};
 static DtypeObject dtype_i64 = {PyObject_HEAD_INIT(NULL) TORCH_I64};
 static DtypeObject dtype_q4_k = {PyObject_HEAD_INIT(NULL) TORCH_Q4_K};
 static DtypeObject dtype_q6_k = {PyObject_HEAD_INIT(NULL) TORCH_Q6_K};
+static DtypeObject dtype_q8_0 = {PyObject_HEAD_INIT(NULL) TORCH_Q8_0};
+static DtypeObject dtype_q5_k = {PyObject_HEAD_INIT(NULL) TORCH_Q5_K};
+static DtypeObject dtype_q4_0 = {PyObject_HEAD_INIT(NULL) TORCH_Q4_0};
 static DeviceObject device_cpu = {PyObject_HEAD_INIT(NULL) TORCH_CPU};
 static DeviceObject device_kuda = {PyObject_HEAD_INIT(NULL) TORCH_KUDA};
 
@@ -111,9 +117,21 @@ static int parse_dtype(PyObject *o, torch_dtype *out)
             *out = TORCH_Q6_K;
             return 0;
         }
+        if (!strcmp(s, "q8_0")) {
+            *out = TORCH_Q8_0;
+            return 0;
+        }
+        if (!strcmp(s, "q5_k")) {
+            *out = TORCH_Q5_K;
+            return 0;
+        }
+        if (!strcmp(s, "q4_0")) {
+            *out = TORCH_Q4_0;
+            return 0;
+        }
     }
     PyErr_SetString(PyExc_TypeError,
-                    "dtype must be torch.float32/int64/q4_k/q6_k");
+                    "dtype must be torch.float32/int64/q4_k/q5_k/q6_k/q8_0/q4_0");
     return -1;
 }
 
@@ -255,6 +273,9 @@ static PyObject *tensor_get_dtype(TensorObject *self, void *closure)
     if (self->t->dtype == TORCH_I64) d = &dtype_i64;
     else if (self->t->dtype == TORCH_Q4_K) d = &dtype_q4_k;
     else if (self->t->dtype == TORCH_Q6_K) d = &dtype_q6_k;
+    else if (self->t->dtype == TORCH_Q8_0) d = &dtype_q8_0;
+    else if (self->t->dtype == TORCH_Q5_K) d = &dtype_q5_k;
+    else if (self->t->dtype == TORCH_Q4_0) d = &dtype_q4_0;
     return Py_NewRef((PyObject *)d);
 }
 
@@ -548,7 +569,9 @@ static PyObject *m_to(TensorObject *self, PyObject *args, PyObject *kw)
             const char *s = PyUnicode_AsUTF8(arg);
             if (s && (!strcmp(s, "float32") || !strcmp(s, "float") ||
                       !strcmp(s, "int64") || !strcmp(s, "long") ||
-                      !strcmp(s, "q4_k") || !strcmp(s, "q6_k")))
+                      !strcmp(s, "q4_k") || !strcmp(s, "q6_k") ||
+                      !strcmp(s, "q8_0") || !strcmp(s, "q5_k") ||
+                      !strcmp(s, "q4_0")))
                 dto = arg;
             else
                 devo = arg;
@@ -1213,8 +1236,9 @@ static PyObject *f_frombuffer(PyObject *self, PyObject *args, PyObject *kw)
     size_t es = torch_dtype_size(dt);
     int64_t n;
     if (torch_dtype_is_quant(dt)) {
-        size_t blk = dt == TORCH_Q4_K ? 144 : 210;
-        n = (int64_t)(buf->len / (Py_ssize_t)blk) * 256;
+        size_t blk = torch_quant_type_size(dt);
+        int bs = torch_quant_block_size(dt);
+        n = (int64_t)(buf->len / (Py_ssize_t)blk) * bs;
     } else {
         n = buf->len / (Py_ssize_t)es;
     }
@@ -1354,6 +1378,22 @@ static PyObject *f_rms_norm(PyObject *self, PyObject *args)
         return NULL;
     return wrap(torch_rms_norm(((TensorObject *)x)->t, ((TensorObject *)w)->t,
                                eps));
+}
+
+static PyObject *f_attention_decode_gqa(PyObject *self, PyObject *args,
+                                        PyObject *kw)
+{
+    static char *kwlist[] = {"q", "k", "v", "scale", "softcap", NULL};
+    PyObject *q, *k, *v;
+    double scale, softcap = 0.0;
+    if (!PyArg_ParseTupleAndKeywords(args, kw, "O!O!O!d|d", kwlist,
+                                     &TensorType, &q, &TensorType, &k,
+                                     &TensorType, &v, &scale, &softcap))
+        return NULL;
+    return wrap(torch_attention_decode_gqa(((TensorObject *)q)->t,
+                                           ((TensorObject *)k)->t,
+                                           ((TensorObject *)v)->t,
+                                           scale, softcap));
 }
 
 #define MODULE_BINARY(name, op) \
@@ -1550,12 +1590,14 @@ static PyObject *f_kuda_download_rows(PyObject *self, PyObject *args)
     if (parse_dtype(dto, &dt) < 0)
         return NULL;
     int is_f32 = dt == TORCH_F32;
+    int bs = is_f32 ? 1 : torch_quant_block_size(dt);
     if ((!torch_dtype_is_quant(dt) && !is_f32) || cols <= 0 ||
-        (!is_f32 && cols % 256 != 0) ||
+        (!is_f32 && (bs <= 0 || cols % bs != 0 ||
+                     row_bytes != (unsigned long long)torch_quant_nbytes(dt, cols))) ||
         (is_f32 && row_bytes != (unsigned long long)cols * 4)) {
         PyErr_SetString(PyExc_ValueError,
-                        "download_rows: quant cols%256==0 or fp32 "
-                        "row_bytes==cols*4 required");
+                        "download_rows: quant cols%block_size==0 with matching "
+                        "row_bytes or fp32 row_bytes==cols*4 required");
         return NULL;
     }
     PyObject *fast = PySequence_Fast(ids, "ids must be a sequence");
@@ -1619,6 +1661,8 @@ static PyMethodDef module_methods[] = {
     {"softmax", f_softmax, METH_VARARGS, NULL},
     {"layer_norm", f_layer_norm, METH_VARARGS, NULL},
     {"rms_norm", f_rms_norm, METH_VARARGS, NULL},
+    {"attention_decode_gqa", _PyCFunction_CAST(f_attention_decode_gqa),
+     METH_VARARGS | METH_KEYWORDS, NULL},
     {"add", f_add, METH_VARARGS, NULL},
     {"sub", f_sub, METH_VARARGS, NULL},
     {"mul", f_mul, METH_VARARGS, NULL},
@@ -1665,6 +1709,9 @@ PyMODINIT_FUNC PyInit__torch(void)
     PyObject_Init((PyObject *)&dtype_i64, &DtypeType);
     PyObject_Init((PyObject *)&dtype_q4_k, &DtypeType);
     PyObject_Init((PyObject *)&dtype_q6_k, &DtypeType);
+    PyObject_Init((PyObject *)&dtype_q8_0, &DtypeType);
+    PyObject_Init((PyObject *)&dtype_q5_k, &DtypeType);
+    PyObject_Init((PyObject *)&dtype_q4_0, &DtypeType);
     PyObject_Init((PyObject *)&device_cpu, &DeviceType);
     PyObject_Init((PyObject *)&device_kuda, &DeviceType);
 
@@ -1676,6 +1723,9 @@ PyMODINIT_FUNC PyInit__torch(void)
     PyModule_AddObject(m, "int64", Py_NewRef((PyObject *)&dtype_i64));
     PyModule_AddObject(m, "q4_k", Py_NewRef((PyObject *)&dtype_q4_k));
     PyModule_AddObject(m, "q6_k", Py_NewRef((PyObject *)&dtype_q6_k));
+    PyModule_AddObject(m, "q8_0", Py_NewRef((PyObject *)&dtype_q8_0));
+    PyModule_AddObject(m, "q5_k", Py_NewRef((PyObject *)&dtype_q5_k));
+    PyModule_AddObject(m, "q4_0", Py_NewRef((PyObject *)&dtype_q4_0));
     PyModule_AddObject(m, "_device_cpu", Py_NewRef((PyObject *)&device_cpu));
     PyModule_AddObject(m, "_device_kuda", Py_NewRef((PyObject *)&device_kuda));
     return m;

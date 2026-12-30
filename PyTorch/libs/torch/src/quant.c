@@ -1,45 +1,108 @@
 /*
- * quant.c - weights-only Q4_K / Q6_K support for the torch subset.
+ * quant.c - weights-only Q4_K / Q5_K / Q6_K / Q8_0 / Q4_0 support for the
+ * torch subset.
  *
- * Storage is the raw ggml super-block layout (256 weights per block:
- * 144 bytes for Q4_K, 210 for Q6_K), row-major [N, K].  The dequantize
- * twins below mirror projects/llm/libs/gguf/src/dequant.c so libtorch
- * stays self-contained (no libllmgguf dependency); the KUDA q4k_gemv /
- * q6k_gemv kernels read the very same blocks on the accelerated path.
+ * Storage is the raw ggml block layout in row-major [N, K]:
+ *   - Q4_K: 256 weights / 144 B
+ *   - Q5_K: 256 weights / 176 B
+ *   - Q6_K: 256 weights / 210 B
+ *   - Q8_0:  32 weights /  34 B
+ *   - Q4_0:  32 weights /  18 B
+ * The dequantize twins below mirror projects/llm/libs/gguf/src/dequant.c so
+ * libtorch stays self-contained (no libllmgguf dependency); the KUDA
+ * q4k_gemv / q5k_gemv / q6k_gemv / q8_0_gemv / q4_0_gemv kernels read the
+ * very same blocks on the accelerated path.
  */
 #include "torch.h"
 #include <stdlib.h>
 #include <string.h>
 
-#define QK_K 256
+#define QK_K       256
+#define QK_0       32
 #define Q4_K_BYTES 144
+#define Q5_K_BYTES 176
 #define Q6_K_BYTES 210
+#define Q8_0_BYTES 34
+#define Q4_0_BYTES 18
 
 static void deq_q4_k(const uint8_t *b, float *y);
+static void deq_q5_k(const uint8_t *b, float *y);
 static void deq_q6_k(const uint8_t *b, float *y);
+static void deq_q8_0(const uint8_t *b, float *y);
+static void deq_q4_0(const uint8_t *b, float *y);
 
 int torch_dtype_is_quant(torch_dtype dt)
 {
-    return dt == TORCH_Q4_K || dt == TORCH_Q6_K;
+    return dt == TORCH_Q4_K || dt == TORCH_Q6_K || dt == TORCH_Q8_0 ||
+           dt == TORCH_Q5_K || dt == TORCH_Q4_0;
+}
+
+int torch_quant_block_size(torch_dtype dt)
+{
+    switch (dt) {
+    case TORCH_Q4_K:
+    case TORCH_Q5_K:
+    case TORCH_Q6_K:
+        return QK_K;
+    case TORCH_Q8_0:
+    case TORCH_Q4_0:
+        return QK_0;
+    default:
+        return 0;
+    }
+}
+
+size_t torch_quant_type_size(torch_dtype dt)
+{
+    switch (dt) {
+    case TORCH_Q4_K: return Q4_K_BYTES;
+    case TORCH_Q5_K: return Q5_K_BYTES;
+    case TORCH_Q6_K: return Q6_K_BYTES;
+    case TORCH_Q8_0: return Q8_0_BYTES;
+    case TORCH_Q4_0: return Q4_0_BYTES;
+    default:         return 0;
+    }
 }
 
 size_t torch_quant_nbytes(torch_dtype dt, int64_t n)
 {
-    size_t blk = dt == TORCH_Q4_K ? Q4_K_BYTES : Q6_K_BYTES;
-    return (size_t)(n / QK_K) * blk;
+    int bs = torch_quant_block_size(dt);
+    size_t ts = torch_quant_type_size(dt);
+    return bs > 0 ? (size_t)(n / bs) * ts : 0;
 }
 
 void torch_quant_dequantize_row(torch_dtype dt, const uint8_t *raw,
                                 float *out, int64_t cols)
 {
-    size_t ts = dt == TORCH_Q4_K ? Q4_K_BYTES : Q6_K_BYTES;
-    int64_t nb = cols / QK_K;
-    if (dt == TORCH_Q4_K)
+    int bs = torch_quant_block_size(dt);
+    size_t ts = torch_quant_type_size(dt);
+    if (bs <= 0 || cols <= 0)
+        return;
+    int64_t nb = cols / bs;
+    switch (dt) {
+    case TORCH_Q4_K:
         for (int64_t i = 0; i < nb; i++)
-            deq_q4_k(raw + (size_t)i * ts, out + (size_t)i * QK_K);
-    else
+            deq_q4_k(raw + (size_t)i * ts, out + (size_t)i * bs);
+        break;
+    case TORCH_Q5_K:
         for (int64_t i = 0; i < nb; i++)
-            deq_q6_k(raw + (size_t)i * ts, out + (size_t)i * QK_K);
+            deq_q5_k(raw + (size_t)i * ts, out + (size_t)i * bs);
+        break;
+    case TORCH_Q6_K:
+        for (int64_t i = 0; i < nb; i++)
+            deq_q6_k(raw + (size_t)i * ts, out + (size_t)i * bs);
+        break;
+    case TORCH_Q8_0:
+        for (int64_t i = 0; i < nb; i++)
+            deq_q8_0(raw + (size_t)i * ts, out + (size_t)i * bs);
+        break;
+    case TORCH_Q4_0:
+        for (int64_t i = 0; i < nb; i++)
+            deq_q4_0(raw + (size_t)i * ts, out + (size_t)i * bs);
+        break;
+    default:
+        break;
+    }
 }
 
 static float h2f(uint16_t h)
@@ -101,6 +164,35 @@ static void deq_q4_k(const uint8_t *b, float *y)
     }
 }
 
+/* Q5_K: 176-byte super-block: Q4_K scales/mins, 32 high-bit bytes,
+ * then 128 low-nibble bytes. */
+static void deq_q5_k(const uint8_t *b, float *y)
+{
+    float d = h2f(rd16(b));
+    float min = h2f(rd16(b + 2));
+    const uint8_t *sc = b + 4;
+    const uint8_t *qh = b + 16;
+    const uint8_t *ql = b + 48;
+    for (int j = 0; j < 8; j++) {
+        uint32_t s, m;
+        if (j < 4) {
+            s = sc[j] & 63;
+            m = sc[j + 4] & 63;
+        } else {
+            s = (sc[j + 4] & 0xF) | ((sc[j - 4] >> 6) << 4);
+            m = (sc[j + 4] >> 4) | ((sc[j] >> 6) << 4);
+        }
+        float ds = d * (float)s;
+        float mm = min * (float)m;
+        for (int l = 0; l < 32; l++) {
+            uint8_t byte = ql[(j / 2) * 32 + l];
+            uint32_t v = (j & 1) ? (byte >> 4) : (byte & 0xF);
+            v |= ((uint32_t)((qh[l] >> j) & 1)) << 4;
+            y[j * 32 + l] = ds * (float)v - mm;
+        }
+    }
+}
+
 /* Q6_K: 128 low nibbles + 64 high 2-bit pairs + 16 int8 scales + f16 d. */
 static void deq_q6_k(const uint8_t *b, float *y)
 {
@@ -127,32 +219,51 @@ static void deq_q6_k(const uint8_t *b, float *y)
     }
 }
 
+/* Q8_0: f16 d + 32 int8 quants (34 B). */
+static void deq_q8_0(const uint8_t *b, float *y)
+{
+    float d = h2f(rd16(b));
+    const int8_t *q = (const int8_t *)(b + 2);
+    for (int l = 0; l < 32; l++)
+        y[l] = d * (float)q[l];
+}
+
+/* Q4_0: f16 d + 16 nibble-pair bytes, low nibble -> [0..15], high -> [16..31]. */
+static void deq_q4_0(const uint8_t *b, float *y)
+{
+    float d = h2f(rd16(b));
+    const uint8_t *q = b + 2;
+    for (int l = 0; l < 16; l++) {
+        y[l]      = d * (float)((int)(q[l] & 0xF) - 8);
+        y[l + 16] = d * (float)((int)(q[l] >> 4) - 8);
+    }
+}
+
 torch_tensor *torch_dequantize(const torch_tensor *t, torch_device dev)
 {
     if (!t || !torch_dtype_is_quant(t->dtype)) {
-        torch_set_error("dequantize: expects a Q4_K / Q6_K tensor");
+        torch_set_error("dequantize: expects a quantized weight tensor");
         return NULL;
     }
     if (!torch_tensor_is_contiguous(t) || t->offset != 0) {
         torch_set_error("dequantize: quantized tensor must be contiguous");
         return NULL;
     }
+    int bs = torch_quant_block_size(t->dtype);
     int64_t n = torch_tensor_numel(t);
-    if (n % QK_K != 0) {
-        torch_set_error("dequantize: numel %% 256 != 0");
+    if (bs <= 0 || n % bs != 0) {
+        torch_set_error("dequantize: numel %% %d != 0", bs > 0 ? bs : 256);
         return NULL;
     }
     torch_tensor *out = torch_tensor_new(TORCH_F32, dev, t->ndim, t->shape);
     if (!out)
         return NULL;
-    size_t ts = t->dtype == TORCH_Q4_K ? Q4_K_BYTES : Q6_K_BYTES;
-    int64_t nb = n / QK_K;
     /* device-only weight: pull the raw blocks back to a temporary host
      * buffer first (CPU fallback / sim path; the KUDA path never lands here). */
     uint8_t *tmp = NULL;
     const uint8_t *src = torch_tensor_data(t);
     if (!src) {
-        size_t raw_n = (size_t)nb * ts;
+        size_t raw_n = torch_quant_nbytes(t->dtype, n);
         tmp = malloc(raw_n ? raw_n : 1);
         if (!tmp) {
             torch_tensor_release(out);
@@ -167,12 +278,7 @@ torch_tensor *torch_dequantize(const torch_tensor *t, torch_device dev)
         src = tmp;
     }
     float *dst = torch_tensor_data(out);
-    if (t->dtype == TORCH_Q4_K)
-        for (int64_t i = 0; i < nb; i++)
-            deq_q4_k(src + (size_t)i * ts, dst + (size_t)i * QK_K);
-    else
-        for (int64_t i = 0; i < nb; i++)
-            deq_q6_k(src + (size_t)i * ts, dst + (size_t)i * QK_K);
+    torch_quant_dequantize_row(t->dtype, src, dst, n);
     free(tmp);
     return out;
 }

@@ -45,6 +45,15 @@ def _upload_table(buf, rows, cols):
     return torch.from_device(torch.float32, (rows, cols), d, len(buf))
 
 
+_QUANT_BLOCK = {
+    torch.q4_k: (256, 144),
+    torch.q5_k: (256, 176),
+    torch.q6_k: (256, 210),
+    torch.q8_0: (32, 34),
+    torch.q4_0: (32, 18),
+}
+
+
 def gather_rows(weight, ids):
     """Embedding lookup: [V, E] weight + int ids -> [len(ids), E].
 
@@ -58,8 +67,8 @@ def gather_rows(weight, ids):
         if dt == torch.float32:
             row_bytes = cols * 4
         else:
-            blk = 144 if dt == torch.q4_k else 210
-            row_bytes = (cols // 256) * blk
+            bs, blk = _QUANT_BLOCK[dt]
+            row_bytes = (cols // bs) * blk
         dptr = torch._tensor_dptr(weight)
         raw = torch._kuda_download_rows(dptr, row_bytes, list(ids), dt, cols)
         return torch.frombuffer(raw, torch.float32) \
@@ -117,22 +126,15 @@ def apply_rope(x, positions, cos, sin, style):
 def attend_decode(q, k, v, n_head_kv, group, scale, softcap=0.0):
     """One-token attention. q [1,H,D]; k/v [S,KVH,D] -> [1, H*D].
 
-    Per query head: scores = K_h @ q_h (2D x 1D gemv), softmax, then
-    probs [1,S] @ V_h (2D gemm) — both on the torch subset's KUDA path.
-    softcap > 0 (gemma2) caps scores via tanh(s/cap)*cap before softmax.
+    Dispatches in one fused C/KUDA call (attention_decode_gqa2 /
+    attention_decode_gqa when softcap <= 0, attention_decode_gqa_sc for
+    gemma2 softcap > 0, with exact C fallback on CPU or unsupported
+    shapes).  Contiguous device-only KV slices bind directly on KUDA with
+    zero host transfer.
     """
-    outs = []
-    for kvh in range(n_head_kv):
-        kh = k.select(1, kvh)           # [S, D]
-        vh = v.select(1, kvh)
-        for g in range(group):
-            qh = q.select(0, 0).select(0, kvh * group + g)   # [D]
-            scores = torch.matmul(kh, qh) * scale            # [S]
-            if softcap > 0:
-                scores = torch.tanh(scores * (1.0 / softcap)) * softcap
-            probs = torch.softmax(scores.reshape(1, scores.shape[0]), -1)
-            outs.append(torch.matmul(probs, vh))             # [1, D]
-    return torch.cat(outs, 1)
+    H = n_head_kv * group
+    D = q.shape[2]
+    return torch.attention_decode_gqa(q, k, v, scale, softcap).reshape(1, H * D)
 
 
 def attend_prefill(q, k, v, positions, n_head_kv, group, scale, mask_base,

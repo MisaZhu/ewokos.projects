@@ -20,7 +20,8 @@ from torch import functional as F
 import _vllm
 
 import helpers
-from test_quant import _pack_f32, _weights, _q6_block, _gstr, _kv, N, K
+from test_quant import (_pack_f32, _weights, _q6_block, _q5_k_block,
+                        _q8_0_block, _q4_0_block, _gstr, _kv, N, K)
 from vllm.model_executor.loader import load_gguf
 from vllm.model_executor.layers import gather_rows
 
@@ -37,7 +38,11 @@ def _write_device_gguf(path):
     head_q4 = _vllm.quantize_q4_k(_pack_f32(
         [((i * 5) % 83) / 41.0 - 1.0 for i in range(VOCAB * EMB)]))
     q4 = _vllm.quantize_q4_k(_pack_f32(_weights()))
+    q5 = _q5_k_block([(i * 3) % 32 for i in range(256)],
+                     [2] * 8, [1] * 8, 0.25, 0.125) * N
     q6 = _q6_block([(i % 64) - 32 for i in range(256)], [1] * 16, 0.5) * N
+    q8 = _q8_0_block([(i % 15) - 7 for i in range(32)], 0.25) * (N * 8)
+    q40 = _q4_0_block([(i % 16) - 8 for i in range(32)], 0.5) * (N * 8)
     kvs = [
         _kv("general.architecture", 8, _gstr("llama")),
         _kv("llama.block_count", 4, struct.pack("<I", 1)),
@@ -51,6 +56,9 @@ def _write_device_gguf(path):
         ("token_embd.weight", (EMB, VOCAB), 12, emb_q4),
         ("output.weight", (EMB, VOCAB), 12, head_q4),
         ("blk.0.attn_q.weight", (EMB, N), 12, q4),
+        ("blk.0.attn_k.weight", (EMB, N), 8, q8),
+        ("blk.0.attn_v.weight", (EMB, N), 2, q40),
+        ("blk.0.ffn_up.weight", (EMB, N), 13, q5),
         ("blk.0.ffn_gate.weight", (EMB, N), 14, q6),
     ]
     header = struct.pack("<IIQQ", 0x46554747, 3, len(tensors), len(kvs)) + kv
@@ -150,6 +158,47 @@ class TestDeviceStorage(unittest.TestCase):
         finally:
             torch._kuda_free(d)
 
+    def test_device_q5k_q8_0_q4_0_linear_and_download_rows(self):
+        cases = [
+            (torch.q5_k, K, 176,
+             _q5_k_block([(i * 5) % 32 for i in range(256)],
+                         [1, 2, 3, 4, 17, 9, 5, 21],
+                         [0, 1, 2, 1, 6, 3, 18, 4], 0.25, 0.125) * N),
+            (torch.q8_0, 64, 2 * 34,
+             _q8_0_block([((i * 5) % 31) - 15 for i in range(32)], 0.25)
+             * (N * 2)),
+            (torch.q4_0, 64, 2 * 18,
+             _q4_0_block([((i * 3) % 16) - 8 for i in range(32)], 0.5)
+             * (N * 2)),
+        ]
+        for dt, cols, row_bytes, raw in cases:
+            host = torch.frombuffer(raw, dt).reshape(N, cols).to("kuda")
+            d = torch._kuda_alloc(len(raw))
+            try:
+                torch._kuda_upload_at(d, 0, raw)
+                dev = torch.from_device(dt, (N, cols), d, len(raw))
+            except BaseException:
+                torch._kuda_free(d)
+                raise
+            self.assertTrue(torch._is_device_only(dev))
+            x = torch.tensor([[((i % 7) - 3) * 0.1 for i in range(cols)]],
+                             device="kuda")
+            self.assertEqual(_flat(F.linear(x, dev)),
+                             _flat(F.linear(x, host)))
+            # gather_rows -> _kuda_download_rows per-row dequant matches host
+            ids = [2, 0]
+            gathered = gather_rows(dev, ids)
+            self.assertEqual(tuple(gathered.shape), (len(ids), cols))
+            ref = host.dequantize()
+            for r, i in enumerate(ids):
+                for a, b in zip(gathered.tolist()[r], ref.tolist()[i]):
+                    self.assertEqual(a, b)
+            # clone + fp32 expansion match host
+            c = dev.clone()
+            self.assertFalse(torch._is_device_only(c))
+            self.assertEqual(_flat(c.dequantize()), _flat(ref))
+            self.assertEqual(_flat(dev.to(torch.float32)), _flat(ref))
+
 
 class TestDeviceLoader(unittest.TestCase):
     """load_gguf(device=...) keeps large tables device-resident on KUDA
@@ -186,6 +235,14 @@ class TestDeviceLoader(unittest.TestCase):
         g = self.w_dev["layers.0.mlp.gate_proj.weight"]
         self.assertTrue(torch._is_device_only(g))
         self.assertEqual(g.dtype, torch.q6_k)
+        for name, dt in (("layers.0.self_attn.k_proj.weight", torch.q8_0),
+                         ("layers.0.self_attn.v_proj.weight", torch.q4_0),
+                         ("layers.0.mlp.up_proj.weight", torch.q5_k)):
+            t = self.w_dev[name]
+            self.assertTrue(torch._is_device_only(t), name)
+            self.assertEqual(t.dtype, dt)
+            self.assertEqual(self.w_cpu[name].dtype, dt)
+            self.assertFalse(torch._is_device_only(self.w_cpu[name]))
         self.assertEqual(tuple(self.w_dev["embed_tokens.weight"].shape),
                          (VOCAB, EMB))
 
@@ -342,6 +399,40 @@ class TestDeviceKV(unittest.TestCase):
         want = apply_rope(x.to("cpu"), pos, cc, sc, "pair")
         for a, b in zip(_flat(got), _flat(want)):
             self.assertAlmostEqual(a, b, places=5)
+
+    def test_device_kv_fused_attend_decode(self):
+        from vllm.model_executor.layers import zeros_device, attend_decode
+        pool_k = zeros_device((self.NB, self.BS, self.KVH, self.HD))
+        pool_v = zeros_device((self.NB, self.BS, self.KVH, self.HD))
+        ref_k = torch.zeros(self.NB, self.BS, self.KVH, self.HD)
+        ref_v = torch.zeros(self.NB, self.BS, self.KVH, self.HD)
+        self._fill_pool(pool_k)
+        self._fill_pool(ref_k)
+        for bid in range(self.NB):
+            for off in range(self.BS):
+                row = torch.tensor(
+                    [[((bid * 19 + off * 11 + kvh * 5 + j) % 29) / 14.0 - 1.0
+                      for j in range(self.HD)] for kvh in range(self.KVH)])
+                pool_v.select(0, bid).select(0, off).copy_(row)
+                ref_v.select(0, bid).select(0, off).copy_(row)
+        kc = torch.cat([pool_k.select(0, 0), pool_k.select(0, 2)], 0)[:11]
+        vc = torch.cat([pool_v.select(0, 0), pool_v.select(0, 2)], 0)[:11]
+        rk = torch.cat([ref_k.select(0, 0), ref_k.select(0, 2)], 0)[:11]
+        rv = torch.cat([ref_v.select(0, 0), ref_v.select(0, 2)], 0)[:11]
+        self.assertTrue(torch._is_device_only(kc))
+        self.assertTrue(torch._is_device_only(vc))
+        H = self.KVH * 2
+        q_cpu = torch.tensor([[[((h * 7 + j) % 13) / 6.0 - 1.0
+                                for j in range(self.HD)] for h in range(H)]])
+        q_kuda = q_cpu.to("kuda")
+        scale = self.HD ** -0.5
+        for softcap in (0.0, 2.5):
+            got = attend_decode(q_kuda, kc, vc, self.KVH, 2, scale, softcap)
+            want = attend_decode(q_cpu, rk, rv, self.KVH, 2, scale, softcap)
+            self.assertEqual(tuple(got.shape), (1, H * self.HD))
+            self.assertEqual(got.device, torch.device("kuda"))
+            for a, b in zip(_flat(got), _flat(want)):
+                self.assertAlmostEqual(a, b, delta=1e-4)
 
 
 if __name__ == "__main__":
