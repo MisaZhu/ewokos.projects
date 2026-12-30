@@ -1123,23 +1123,36 @@ static const char geom_raster_texcol_tile_cs_glsl[] =
  * accumulator and writes the fb word exactly once.
  *
  * Walking EVERY triangle per pixel is O(pixels*tris) (~10 FPS on the ImGui
- * demo).  Apple9 declines shared memory + barrier, so the Vulkan
- * PIXEL_OWNED in-kernel vkBin[64] cannot be used; instead the candidate
- * binning rides a GLOBAL SSBO (binding 2, the unused depth slot) and a
- * second chained dispatch of the SAME kernel (the kind-6 uPass mechanism):
- *   uPass 0: lane w < 64 of each 16x16 tile tests triangles w*32..w*32+31
- *            of each 2048-triangle chunk against the tile and publishes
- *            one bitmask word (ordered by construction, no atomics/sort);
- *   uPass 1: each pixel walks only its tile's mask words, ascending order;
+ * demo, ~1.7 s/draw on a 43k-tri particle frame).  Apple9 declines shared
+ * memory + barrier, so the Vulkan PIXEL_OWNED in-kernel vkBin[64] cannot be
+ * used; instead the candidate binning rides a GLOBAL SSBO (binding 2) and a
+ * second chained dispatch of the SAME kernel (the kind-6 uPass mechanism).
+ * For this kernel the daemon binds its OWN cached bin buffer there (the
+ * client depth slot is far too small for large draws: it only fits 4 chunks,
+ * which silently forced the full-walk fallback on particle scenes):
+ *   uPass 0: SCATTER bin pass, one lane per triangle on a ceil(tris/256) x 1
+ *            grid; each lane atomicOr's its triangle's bit into every 16x16
+ *            tile its bbox touches, plus a per-tile summary bit marking the
+ *            triangle's 2048-chunk present (summary words follow the mask
+ *            region, one word per tile; the daemon caps chunks at 32).
+ *            O(tris * tiles-per-tri), not the old per-tile gather's
+ *            O(tiles * tris).  atomicOr is commutative, so lane order never
+ *            changes the masks; the daemon zeroes the bin buffer before the
+ *            batch (scatter only sets bits);
+ *   uPass 1: each pixel reads its tile's summary word, skips empty chunks,
+ *            and walks the remaining mask words in ascending order;
  *   uPass 2: full-walk fallback when the bin buffer would not fit.
  * The CDM chain (xform -> bin -> colour) provides cross-dispatch visibility
- * exactly like the static xform -> raster pair.  No shared, no barrier, no
- * atomics, no race, correct layering.
+ * exactly like the static xform -> raster pair.  No shared, no barrier,
+ * single-writer fb, correct layering.
  *
- * Dispatched as geom_kind 7 (tpw 0, 16x16): the daemon launches the pixel
- * grid for both passes.  Bindings 0=fb,1=vout,2=bin,4=soft texture (the v2
- * params page owns 3).  Ortho HUD (w==1) -> affine barycentrics; 1x font
- * atlas -> nearest, no V-flip (imgui VS passes v through, atlas top-first).
+ * Dispatched as geom_kind 7 (tpw 0, 16x16): the daemon launches the triangle
+ * grid for uPass 0 and the pixel grid for uPass 1/2 (it recognises this
+ * kernel by the uScatter marker uniform right after uPass; older gather-only
+ * builds lack the marker and keep the legacy pixel-grid bin pass).  Bindings
+ * 0=fb,1=vout,2=bin,4=soft texture (the v2 params page owns 3).  Ortho HUD
+ * (w==1) -> affine barycentrics; 1x font atlas -> nearest, no V-flip (imgui
+ * VS passes v through, atlas top-first).
  * ====================================================================== */
 static const char *geom_raster_texcol_pixord_cs_glsl =
 "#version 310 es\n"
@@ -1158,6 +1171,11 @@ static const char *geom_raster_texcol_pixord_cs_glsl =
 "uniform int  uFbStride;\n"
 "uniform ivec4 uScissor;\n"
 "uniform int  uPass;\n"
+/* Scatter-bin ABI marker: the daemon recognises this kernel by uScatter
+ * following uPass (it patches it to 1) and launches the triangle-grid bin
+ * pass.  Older gather-only builds lack it (uPass last) and keep the legacy
+ * pixel-grid bin pass, so a new daemon never mis-dispatches an old app. */
+"uniform int  uScatter;\n"
 "\n"
 "vec4 unpack(uint w)\n"
 "{\n"
@@ -1168,22 +1186,52 @@ static const char *geom_raster_texcol_pixord_cs_glsl =
 "{\n"
 "    return (p.x - a.x) * (b.y - a.y) - (p.y - a.y) * (b.x - a.x);\n"
 "}\n"
-"/* True when the whole tile rect lies outside the inward half-plane of\n"
-"   edge (a,b) for a triangle of area sign s: the edge function is linear,\n"
-"   so its most-inward value over the rect sits at the corner the gradient\n"
-"   points to. */\n"
-"bool edgeOut(vec2 a, vec2 b, float s, vec2 lo, vec2 hi)\n"
-"{\n"
-"    vec2 g = vec2((b.y - a.y) * s, -(b.x - a.x) * s);\n"
-"    vec2 q = vec2(g.x > 0.0 ? hi.x : lo.x, g.y > 0.0 ? hi.y : lo.y);\n"
-"    return edgef(a, b, q) * s < 0.0;\n"
-"}\n"
 "\n"
 "void main()\n"
 "{\n"
+"    int lane = int(gl_LocalInvocationID.y) * 16 + int(gl_LocalInvocationID.x);\n"
+"    vec2 W = uViewportWH;\n"
+"    int binStride = 64 * ((uTriCount + 2047) / 2048);\n"
+"    if (uPass == 0) {\n"
+"        /* Scatter bin pass: one lane per triangle; the daemon launches a\n"
+"           ceil(uTriCount/256) x 1 grid for this pass (the colour pass keeps\n"
+"           the pixel-tile grid). Each lane ORs its triangle's bit into every\n"
+"           16x16 tile its bbox touches: work is O(tris * tiles-per-tri), not\n"
+"           the old per-tile gather's O(tiles * tris). A 400k-dot particle\n"
+"           frame gathered ~800M bbox tests per draw (~1.4 s measured); small\n"
+"           dots touch 1-2 tiles, so the same frame now does ~1M atomicOr.\n"
+"           atomicOr is commutative, so lane order never changes the masks;\n"
+"           the colour pass keeps the exact per-pixel edge test and ascending\n"
+"           draw order. The daemon zeroes the bin region before the batch\n"
+"           (scatter only sets bits). */\n"
+"        int tri = int(gl_WorkGroupID.x) * 256 + lane;\n"
+"        if (tri >= uTriCount)\n"
+"            return;\n"
+"        int i0 = (uTriFirst + tri) * 3;\n"
+"        vec2 s0 = vec2(vout[i0*12+0], vout[i0*12+1]);\n"
+"        vec2 s1 = vec2(vout[(i0+1)*12+0], vout[(i0+1)*12+1]);\n"
+"        vec2 s2 = vec2(vout[(i0+2)*12+0], vout[(i0+2)*12+1]);\n"
+"        int tilesX = (int(W.x) + 15) / 16;\n"
+"        int tilesY = (int(W.y) + 15) / 16;\n"
+"        int txlo = clamp(int(floor(min(s0.x, min(s1.x, s2.x)))) / 16, 0, tilesX - 1);\n"
+"        int txhi = clamp(int(floor(max(s0.x, max(s1.x, s2.x)))) / 16, 0, tilesX - 1);\n"
+"        int tylo = clamp(int(floor(min(s0.y, min(s1.y, s2.y)))) / 16, 0, tilesY - 1);\n"
+"        int tyhi = clamp(int(floor(max(s0.y, max(s1.y, s2.y)))) / 16, 0, tilesY - 1);\n"
+"        int cword = (tri / 2048) * 64 + ((tri & 2047) >> 5);\n"
+"        uint bit = 1u << uint(tri & 31);\n"
+"        uint cbit = 1u << uint(tri / 2048);\n"
+"        int tiles = tilesX * tilesY;\n"
+"        for (int ty = tylo; ty <= tyhi; ty++) {\n"
+"            for (int tx = txlo; tx <= txhi; tx++) {\n"
+"                int t = ty * tilesX + tx;\n"
+"                atomicOr(bin[t * binStride + cword], bit);\n"
+"                atomicOr(bin[tiles * binStride + t], cbit);\n"
+"            }\n"
+"        }\n"
+"        return;\n"
+"    }\n"
 "    int px = int(gl_GlobalInvocationID.x);\n"
 "    int py = int(gl_GlobalInvocationID.y);\n"
-"    vec2 W = uViewportWH;\n"
 "    if (px >= int(W.x) || py >= int(W.y))\n"
 "        return;\n"
 "    int tx0 = int(gl_WorkGroupID.x) * 16;\n"
@@ -1200,51 +1248,21 @@ static const char *geom_raster_texcol_pixord_cs_glsl =
 "    }\n"
 "    if (tx0 > tx1 || ty0 > ty1)\n"
 "        return;\n"
-"    int lane = int(gl_LocalInvocationID.y) * 16 + int(gl_LocalInvocationID.x);\n"
 "    int tilesX = (int(W.x) + 15) / 16;\n"
 "    int tile = int(gl_WorkGroupID.y) * tilesX + int(gl_WorkGroupID.x);\n"
-"    int binStride = 64 * ((uTriCount + 2047) / 2048);\n"
-"    if (uPass == 0) {\n"
-"        /* bin pass: publish the tile's candidate masks to the global bin\n"
-"           buffer; the colour pass is a separate chained dispatch. */\n"
-"        if (lane >= 64)\n"
-"            return;\n"
-"        vec2 tlo = vec2(float(tx0) - 1.0, float(ty0) - 1.0);\n"
-"        vec2 thi = vec2(float(tx1) + 2.0, float(ty1) + 2.0);\n"
-"        for (int chunk = 0; chunk < uTriCount; chunk += 2048) {\n"
-"            int cn = min(uTriCount - chunk, 2048);\n"
-"            int cbase = uTriFirst + chunk;\n"
-"            uint mask = 0u;\n"
-"            int tb = lane * 32;\n"
-"            int te = min(tb + 32, cn);\n"
-"            for (int t = tb; t < te; t++) {\n"
-"                int tv = (cbase + t) * 3;\n"
-"                vec2 a = vec2(vout[tv*12+0], vout[tv*12+1]);\n"
-"                vec2 b = vec2(vout[(tv+1)*12+0], vout[(tv+1)*12+1]);\n"
-"                vec2 d = vec2(vout[(tv+2)*12+0], vout[(tv+2)*12+1]);\n"
-"                if (int(floor(min(a.x, min(b.x, d.x)))) > tx1) continue;\n"
-"                if (int(ceil (max(a.x, max(b.x, d.x)))) < tx0) continue;\n"
-"                if (int(floor(min(a.y, min(b.y, d.y)))) > ty1) continue;\n"
-"                if (int(ceil (max(a.y, max(b.y, d.y)))) < ty0) continue;\n"
-"                float ar = edgef(a, b, d);\n"
-"                if (ar == 0.0) continue;\n"
-"                float sg = (ar > 0.0) ? 1.0 : -1.0;\n"
-"                if (edgeOut(b, d, sg, tlo, thi) || edgeOut(d, a, sg, tlo, thi) ||\n"
-"                    edgeOut(a, b, sg, tlo, thi)) continue;\n"
-"                mask |= (1u << uint(t - tb));\n"
-"            }\n"
-"            bin[tile * binStride + (chunk / 2048) * 64 + lane] = mask;\n"
-"        }\n"
-"        return;\n"
-"    }\n"
 "    if (px < tx0 || px > tx1 || py < ty0 || py > ty1)\n"
 "        return;\n"
 "    vec2 P = vec2(float(px) + 0.5, float(py) + 0.5);\n"
 "    int idx = py * uFbStride + px;\n"
 "    vec4 acc = unpack(fb[idx]);\n"
 "    if (uPass == 1) {\n"
-"        /* colour pass: walk only the tile's candidates, ascending order. */\n"
+"        /* colour pass: walk only the tile's candidates, ascending order.\n"
+"           The per-tile summary word (one bit per 2048-tri chunk, published\n"
+"           by the bin pass right after the mask region) skips whole chunks\n"
+"           that have no candidates in this tile. */\n"
+"        uint sum = bin[tilesX * ((int(W.y) + 15) / 16) * binStride + tile];\n"
 "        for (int chunk = 0; chunk < uTriCount; chunk += 2048) {\n"
+"            if (uScatter != 0 && (sum & (1u << uint(chunk / 2048))) == 0u) continue;\n"
 "            int cn = min(uTriCount - chunk, 2048);\n"
 "            int cbase = uTriFirst + chunk;\n"
 "            int nword = (cn + 31) / 32;\n"
