@@ -130,7 +130,7 @@ NM = $(patsubst %-ar,%-nm,$(AR))
 LIBGCC_A := $(shell $(CC) -print-file-name=libgcc.a)
 # Some bare-metal toolchains (e.g. gcc-aarch64-embedded 15.3) omit libgcc_eh.a;
 # keep the link valid by dropping it when the compiler cannot resolve a file.
-LIBGCC_EH_A := $(shell p=$$($(CC) -print-file-name=libgcc_eh.a); case "$$p" in /*) [ -f "$$p" ] && printf '%s' "$$p";; esac)
+LIBGCC_EH_A := $(shell p=$$($(CC) -print-file-name=libgcc_eh.a); [ -f "$$p" ] && [ "$${p%%/*}" = "" ] && printf '%s' "$$p")
 LIBGCC_DIR := $(dir $(LIBGCC_A))
 
 GETPATH_DEFS = -DPYTHONPATH='""' -DPREFIX='"$(PREFIX)"' \
