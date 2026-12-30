@@ -162,6 +162,210 @@ __device__ static inline float q6k_row_dot_w(const uint8_t *row, const float *x,
     }
     return acc;
 }
+
+/* Split-K range twin of q6k_row_dot_w (212-byte padded layout): super-blocks
+ * [b0, b1) only, same per-quad FP order; gemv_sk_red reduces the chunk
+ * partials serially in chunk order (ids-verified association). */
+__device__ static inline float q6k_row_dot_w_range(const uint8_t *row,
+                                                   const float *x,
+                                                   int b0, int b1)
+{
+    float acc = 0.0f;
+    float d = 0.0f, s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    for (int g = b0 * 16; g < b1 * 16; g++) {
+        int b = g >> 4, r = g & 15;
+        int n = (r >> 3) * 128, is = (r >> 2) & 1, t = r & 3;
+        const uint8_t *blk = row + (size_t)b * 212;
+        if (t == 0) {
+            if (r == 0)
+                d = qk_h2f((uint16_t)(*(const uint32_t *)(blk + 208) & 0xffffu));
+            uint32_t sa = *(const uint32_t *)(blk + 192 + n / 16);
+            uint32_t sb = *(const uint32_t *)(blk + 196 + n / 16);
+            s0 = d * q6k_sc_w(sa, is);
+            s1 = d * q6k_sc_w(sa, is + 2);
+            s2 = d * q6k_sc_w(sb, is);
+            s3 = d * q6k_sc_w(sb, is + 2);
+        }
+        const uint8_t *ql0 = blk + n / 2 + is * 16 + t * 4;
+        uint32_t a0 = *(const uint32_t *)ql0;
+        uint32_t a1 = *(const uint32_t *)(ql0 + 32);
+        uint32_t h  = *(const uint32_t *)(blk + 128 + n / 4 + is * 16 + t * 4);
+        const float *x0 = x + (size_t)b * 256 + n + is * 16 + t * 4;
+        acc += q6k_quad_dot(a0, a1, h, s0, s1, s2, s3, x0);
+    }
+    return acc;
+}
+
+/* Split-K twin of the padded q6k_gemvw: one thread per (row, K-chunk). */
+// v3d_grid_stride
+__global__ void q6k_gemv_sk(const uint8_t *W, const float *x, float *part,
+                            int N, int K, int S)
+{
+    int nb = K / 256, bc = nb / S;
+    int n = N * S;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n;
+         i += gridDim.x * blockDim.x) {
+        int row = i / S, c = i - row * S;
+        int b0 = c * bc, b1 = c == S - 1 ? nb : b0 + bc;
+        part[i] = q6k_row_dot_w_range(W + (size_t)row * nb * 212, x, b0, b1);
+    }
+}
+
+/* Multi-x prefill GEMM over the 212-byte padded layout (LLM_GEMM_MX, q6_pad).
+ * Weight-stationary tiling twin of q4k_gemm_mx: one thread owns a row and a
+ * tile of 4 tokens, dequantizes each 6-bit weight ONCE (w0..w3 = s*q) and
+ * applies it to all 4 activation vectors, so each weight row is read ceil(T/4)
+ * times instead of T.  Without this, q6k projections (ffn_up, attn_v) have no
+ * no-shuffle multi-x kernel and prefill runs them as T serial decode launches
+ * (a pp~=tg anchor).  The 4 accumulators are NAMED SCALARS, not a local array:
+ * the Apple9 buffer compiler rejects the scratch spill a float[] lowers to.
+ * Expanded dequant summed in quad order differs in FP association from
+ * q6k_row_dot_w's quad-sum-then-add: tolerance + genids verified, not bit-exact.
+ * Out-of-range tile lanes clamp x to token 0 (in-bounds read, result dropped). */
+// v3d_grid_stride
+__global__ void q6k_gemm_mx(const uint8_t *W, const float *x, float *y,
+                            int N, int K, int T)
+{
+    int nb = K / 256;
+    int nt = (T + 3) / 4;
+    int n = N * nt;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n;
+         i += gridDim.x * blockDim.x) {
+        int row = i / nt, tile = i - row * nt;
+        int t0 = tile * 4;
+        const uint8_t *Wrow = W + (size_t)row * nb * 212;
+        const float *x0 = x + (size_t)(t0     < T ? t0     : 0) * K;
+        const float *x1 = x + (size_t)(t0 + 1 < T ? t0 + 1 : 0) * K;
+        const float *x2 = x + (size_t)(t0 + 2 < T ? t0 + 2 : 0) * K;
+        const float *x3 = x + (size_t)(t0 + 3 < T ? t0 + 3 : 0) * K;
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        float d = 0.0f, s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+        for (int g = 0; g < nb * 16; g++) {
+            int b = g >> 4, r = g & 15;
+            int nn = (r >> 3) * 128, is = (r >> 2) & 1, t = r & 3;
+            const uint8_t *blk = Wrow + (size_t)b * 212;
+            if (t == 0) {
+                if (r == 0)
+                    d = qk_h2f((uint16_t)(*(const uint32_t *)(blk + 208)
+                                          & 0xffffu));
+                uint32_t sa = *(const uint32_t *)(blk + 192 + nn / 16);
+                uint32_t sb = *(const uint32_t *)(blk + 196 + nn / 16);
+                s0 = d * q6k_sc_w(sa, is);
+                s1 = d * q6k_sc_w(sa, is + 2);
+                s2 = d * q6k_sc_w(sb, is);
+                s3 = d * q6k_sc_w(sb, is + 2);
+            }
+            const uint8_t *ql0 = blk + nn / 2 + is * 16 + t * 4;
+            uint32_t a0w = *(const uint32_t *)ql0;
+            uint32_t a1w = *(const uint32_t *)(ql0 + 32);
+            uint32_t hw  = *(const uint32_t *)(blk + 128 + nn / 4 + is * 16
+                                               + t * 4);
+            int xoff = b * 256 + nn + is * 16 + t * 4;
+            const float *p0 = x0 + xoff, *p1 = x1 + xoff;
+            const float *p2 = x2 + xoff, *p3 = x3 + xoff;
+            for (int k = 0; k < 4; k++) {
+                uint32_t b0 = (a0w >> (8 * k)) & 0xffu;
+                uint32_t b1 = (a1w >> (8 * k)) & 0xffu;
+                uint32_t bh = (hw >> (8 * k)) & 0xffu;
+                int q0 = (int)((b0 & 0xFu) | ((bh       & 3u) << 4)) - 32;
+                int q1 = (int)((b1 & 0xFu) | (((bh >> 2) & 3u) << 4)) - 32;
+                int q2 = (int)((b0 >> 4)   | (((bh >> 4) & 3u) << 4)) - 32;
+                int q3 = (int)((b1 >> 4)   | (((bh >> 6) & 3u) << 4)) - 32;
+                /* dequant the 4 weights once, reuse across the 4 tokens */
+                float w0 = s0 * (float)q0, w1 = s1 * (float)q1;
+                float w2 = s2 * (float)q2, w3 = s3 * (float)q3;
+                a0 += w0 * p0[k] + w1 * p0[k + 32]
+                    + w2 * p0[k + 64] + w3 * p0[k + 96];
+                a1 += w0 * p1[k] + w1 * p1[k + 32]
+                    + w2 * p1[k + 64] + w3 * p1[k + 96];
+                a2 += w0 * p2[k] + w1 * p2[k + 32]
+                    + w2 * p2[k + 64] + w3 * p2[k + 96];
+                a3 += w0 * p3[k] + w1 * p3[k + 32]
+                    + w2 * p3[k + 64] + w3 * p3[k + 96];
+            }
+        }
+        y[(size_t)t0 * N + row] = a0;
+        if (t0 + 1 < T) y[(size_t)(t0 + 1) * N + row] = a1;
+        if (t0 + 2 < T) y[(size_t)(t0 + 2) * N + row] = a2;
+        if (t0 + 3 < T) y[(size_t)(t0 + 3) * N + row] = a3;
+    }
+}
+
+/* Split-K multi-x prefill GEMM over the 212-byte padded layout (LLM_GEMM_SK,
+ * q6_pad): q4k_gemm_sk twin.  One thread per (row, K-chunk, tile of 4 tokens),
+ * decode-level K fan-out + 4-way weight reuse; part[] layout and the
+ * gemm_sk_red chunk-order reduce are shared with the q4k pair. */
+// v3d_grid_stride
+__global__ void q6k_gemm_sk(const uint8_t *W, const float *x, float *part,
+                            int N, int K, int S, int T)
+{
+    int nb = K / 256, bc = nb / S, rem = nb - bc * S;
+    int nt = (T + 3) / 4;
+    int n = N * S * nt;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n;
+         i += gridDim.x * blockDim.x) {
+        int row = i / (S * nt), ri = i - row * S * nt;
+        int c = ri / nt, tile = ri - c * nt;
+        int b0 = c * bc + (c < rem ? c : rem);
+        int b1 = b0 + bc + (c < rem ? 1 : 0);
+        int t0 = tile * 4;
+        const uint8_t *Wrow = W + (size_t)row * nb * 212;
+        const float *x0 = x + (size_t)(t0     < T ? t0     : 0) * K;
+        const float *x1 = x + (size_t)(t0 + 1 < T ? t0 + 1 : 0) * K;
+        const float *x2 = x + (size_t)(t0 + 2 < T ? t0 + 2 : 0) * K;
+        const float *x3 = x + (size_t)(t0 + 3 < T ? t0 + 3 : 0) * K;
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        float d = 0.0f, s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+        for (int g = b0 * 16; g < b1 * 16; g++) {
+            int b = g >> 4, r = g & 15;
+            int nn = (r >> 3) * 128, is = (r >> 2) & 1, t = r & 3;
+            const uint8_t *blk = Wrow + (size_t)b * 212;
+            if (t == 0) {
+                if (r == 0)
+                    d = qk_h2f((uint16_t)(*(const uint32_t *)(blk + 208)
+                                          & 0xffffu));
+                uint32_t sa = *(const uint32_t *)(blk + 192 + nn / 16);
+                uint32_t sb = *(const uint32_t *)(blk + 196 + nn / 16);
+                s0 = d * q6k_sc_w(sa, is);
+                s1 = d * q6k_sc_w(sa, is + 2);
+                s2 = d * q6k_sc_w(sb, is);
+                s3 = d * q6k_sc_w(sb, is + 2);
+            }
+            const uint8_t *ql0 = blk + nn / 2 + is * 16 + t * 4;
+            uint32_t a0w = *(const uint32_t *)ql0;
+            uint32_t a1w = *(const uint32_t *)(ql0 + 32);
+            uint32_t hw  = *(const uint32_t *)(blk + 128 + nn / 4 + is * 16
+                                               + t * 4);
+            int xoff = b * 256 + nn + is * 16 + t * 4;
+            const float *p0 = x0 + xoff, *p1 = x1 + xoff;
+            const float *p2 = x2 + xoff, *p3 = x3 + xoff;
+            for (int k = 0; k < 4; k++) {
+                uint32_t qb0 = (a0w >> (8 * k)) & 0xffu;
+                uint32_t qb1 = (a1w >> (8 * k)) & 0xffu;
+                uint32_t bh = (hw >> (8 * k)) & 0xffu;
+                int q0 = (int)((qb0 & 0xFu) | ((bh       & 3u) << 4)) - 32;
+                int q1 = (int)((qb1 & 0xFu) | (((bh >> 2) & 3u) << 4)) - 32;
+                int q2 = (int)((qb0 >> 4)   | (((bh >> 4) & 3u) << 4)) - 32;
+                int q3 = (int)((qb1 >> 4)   | (((bh >> 6) & 3u) << 4)) - 32;
+                float w0 = s0 * (float)q0, w1 = s1 * (float)q1;
+                float w2 = s2 * (float)q2, w3 = s3 * (float)q3;
+                a0 += w0 * p0[k] + w1 * p0[k + 32]
+                    + w2 * p0[k + 64] + w3 * p0[k + 96];
+                a1 += w0 * p1[k] + w1 * p1[k + 32]
+                    + w2 * p1[k + 64] + w3 * p1[k + 96];
+                a2 += w0 * p2[k] + w1 * p2[k + 32]
+                    + w2 * p2[k + 64] + w3 * p2[k + 96];
+                a3 += w0 * p3[k] + w1 * p3[k + 32]
+                    + w2 * p3[k + 64] + w3 * p3[k + 96];
+            }
+        }
+        float *pp = part + ((size_t)t0 * N + row) * S + c;
+        pp[0] = a0;
+        pp[(size_t)N * S] = a1;
+        pp[2 * (size_t)N * S] = a2;
+        pp[3 * (size_t)N * S] = a3;
+    }
+}
 #endif
 
 __device__ static inline float q6kr_row_dot(const uint8_t *W, const float *x,
@@ -231,6 +435,58 @@ __global__ void q6k_gemv(const uint8_t *W, const float *x, float *y,
         y[i] = q6k_row_dot(W + (size_t)i * nb * 210, x, nb);
 }
 #endif /* !KUDACC_QC */
+
+/* scalar range twin of q6k_row_dot_pad: blocks [b0, b1) only, same FP order
+ * (split-K chunk partial for the q6k_gemm_sk sim twin) */
+__device__ static inline float q6k_row_dot_pad_range(const uint8_t *row,
+                                                     const float *x,
+                                                     int b0, int b1)
+{
+    float acc = 0.0f;
+    for (int b = b0; b < b1; b++) {
+        const uint8_t *blk = row + (size_t)b * 212;
+        float d = qk_h2f(qk_rd16(blk + 208));
+        const float *xb = x + (size_t)b * 256;
+        for (int n = 0; n < 256; n += 128) {
+            const uint8_t *ql = blk + n / 2;
+            const uint8_t *qh = blk + 128 + n / 4;
+            const int8_t *sc = (const int8_t *)(blk + 192) + n / 16;
+            for (int l = 0; l < 32; l++) {
+                int is = l / 16;
+                float dot = (float)sc[is]     * (float)qk_q6q(ql, qh, l, 0) * xb[n + l]
+                          + (float)sc[is + 2] * (float)qk_q6q(ql, qh, l, 1) * xb[n + l + 32]
+                          + (float)sc[is + 4] * (float)qk_q6q(ql, qh, l, 2) * xb[n + l + 64]
+                          + (float)sc[is + 6] * (float)qk_q6q(ql, qh, l, 3) * xb[n + l + 96];
+                acc += d * dot;
+            }
+        }
+    }
+    return acc;
+}
+
+/* sim twin of the split-K multi-x kernel: same index map / chunk split /
+ * part layout as the device q6k_gemm_sk (reduce twin lives in q4k_gemv.cu) */
+__global__ void q6k_gemm_sk(const uint8_t *W, const float *x, float *part,
+                            int N, int K, int S, int T)
+{
+    int nb = K / 256, bc = nb / S, rem = nb - bc * S;
+    int nt = (T + 3) / 4;
+    int n = N * S * nt;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n;
+         i += gridDim.x * blockDim.x) {
+        int row = i / (S * nt), ri = i - row * S * nt;
+        int c = ri / nt, tile = ri - c * nt;
+        int b0 = c * bc + (c < rem ? c : rem);
+        int b1 = b0 + bc + (c < rem ? 1 : 0);
+        int t0 = tile * 4;
+        const uint8_t *Wrow = W + (size_t)row * nb * 212;
+        for (int j = 0; j < 4; j++) {
+            int t = t0 + j < T ? t0 + j : 0;
+            part[((size_t)(t0 + j) * N + row) * S + c] =
+                q6k_row_dot_pad_range(Wrow, x + (size_t)t * K, b0, b1);
+        }
+    }
+}
 
 
 __global__ void q6k_gemvw(const uint8_t *W, const float *x, float *y,

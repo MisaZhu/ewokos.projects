@@ -43,7 +43,7 @@ CXXFLAGS += -I include -I $(SDK_DIR)/include $(CXXFLAGS_EXTRA)
 # `export ARCH=riscv` land AFTER platform/$(ARCH)/make.rule fixed the aarch64
 # toolchain, flipping only the recursively-expanded SDK/obj paths to riscv and
 # producing a mixed-arch link (aarch64 ld vs EM:243 archives).
-MACHINE_MAKE_INC := $(shell for mk in $(EWOKOS_ROOT_DIR)/hardwares/*/system/make.inc $(EWOKOS_ROOT_DIR)/hardwares/*/*/system/make.inc; do [ -f "$$mk" ] || continue; hw=$$(sed -n 's/^export HW=//p' "$$mk" | head -1); ar=$$(sed -n 's/^export ARCH=//p' "$$mk" | head -1); if [ "$$hw" = "$(HW)" ] && [ "$$ar" = "$(ARCH)" ]; then echo "$$mk"; break; fi; done)
+MACHINE_MAKE_INC := $(shell for mk in $(EWOKOS_ROOT_DIR)/hardwares/*/system/make.inc $(EWOKOS_ROOT_DIR)/hardwares/*/*/system/make.inc $(EWOKOS_ROOT_DIR)/hardwares/*/*/skus/*/make.inc; do [ -f "$$mk" ] || continue; hw=$$(sed -n 's/^export HW=//p' "$$mk" | head -1); ar=$$(sed -n 's/^export ARCH=//p' "$$mk" | head -1); if [ "$$hw" = "$(HW)" ] && [ "$$ar" = "$(ARCH)" ]; then echo "$$mk"; break; fi; done)
 ifneq ($(MACHINE_MAKE_INC),)
 include $(MACHINE_MAKE_INC)
 endif

@@ -196,6 +196,18 @@ typedef struct spirv_geom_layout {
      * adding it changes sizeof(spirv_geom_layout) and invalidates every persisted
      * cache record built by an older back-end. */
     int      fs_route;
+    /* Fullscreen compute workgroup shape actually baked into the emitted kernel
+     * (the back-end derives the dispatch grid from it).  Declared after fs_route
+     * so sizeof keeps changing whenever the layout does (cache invalidation). */
+    uint32_t fs_local_x;
+    uint32_t fs_local_y;
+    /* 1 => the back-end compiled the fullscreen kernel onto a STATIC
+     * precompiled stage (the m4 twin of the GLES tuner): the serialized blob is
+     * the v1 PGL blob the daemon dispatches via bsp_g3d_draw_fs, so the caller
+     * uploads through the PGL verb and draws with vk_gfx_draw instead of the
+     * CL verb.  0 => dynamic compute kernel (v2 blob).  Persisted with the
+     * layout so a cache hit keeps the route. */
+    int      fs_static;
 } spirv_geom_layout;
 
 typedef struct spirv_geom_kernels {
@@ -235,6 +247,45 @@ int spirv_to_geom_kernels(spirv_module *vmod, const spirv_entry *vs,
 #define SPIRV_GEOM_PIXEL_OWNED      0x1u
 #define SPIRV_GEOM_PIXEL_OWNED_MARK "// pglc_raster:pixel_owned\n"
 
+/* SPIRV_GEOM_SOFT_TEX expresses fragment texture sampling as plain SSBO reads
+ * for backends whose machine compiler has no TMU sampling path (apple/m4
+ * Apple9 reject nir_instr_type_tex).  Each FS sampler becomes a uint[] SSBO
+ * at binding 4+unit holding tightly packed RGBA8 texel words (little-endian
+ * memory order: r=w&0xff, g=w>>8, b=w>>16, a=w>>24), and the kernel emits a
+ * vkSoftSample<unit>(uv) helper that unpacks and filters them in software:
+ * nearest (truncated, matching cpu_raster.c) when uTexLin<unit> == 0,
+ * bilinear clamp-to-edge otherwise.  The host packs uTexW<unit>/uTexH<unit>/
+ * uTexLin<unit> per draw.  Bindings 0..2 stay fb/vout/depth and binding 3 is
+ * the params page on that backend, so at most 3 textures fit under the 8-bit
+ * binding/launch-size caps. */
+#define SPIRV_GEOM_SOFT_TEX         0x2u
+
+/* SPIRV_GEOM_ORDERED_PASS expresses an opaque DEPTH-TESTED draw as two raster
+ * passes of ONE kernel over the same triangle grid.  Apple9 has no shared
+ * memory or barriers, so the default single-pass kernel arbitrates depth with
+ * atomicMin while writing colour unordered: a farther triangle can overwrite a
+ * nearer triangle's colour (frame-varying corruption on the teapot).  The
+ * kernel gains `uniform int uPass`; the backend patches it per dispatch:
+ *   uPass 0 (depth prepass): computes the 24-bit depth, packs it with an 8-bit
+ *     triangle tie-break into one word and atomicMin's it into the depth
+ *     buffer; never runs the FS or touches the framebuffer.
+ *   uPass 1 (colour pass): runs only fragments whose packed word equals the
+ *     depth buffer word (the unique winner of each pixel), then shades, blends
+ *     and writes the framebuffer without touching depth.
+ * layout.geom_tpw is 256 (one-lane-per-triangle, 16x16 local) regardless of
+ * the FS.  The daemon needs geom_kind 6 (two raster jobs, uPass patched). */
+#define SPIRV_GEOM_ORDERED_PASS     0x4u
+
+/* SPIRV_GEOM_PIXEL_ORDERED is the Apple9 sibling of SPIRV_GEOM_PIXEL_OWNED for
+ * draws whose pixel result depends on triangle order (blending, or no depth
+ * test).  local_size 16x16, ONE LANE PER PIXEL, launched over the pixel grid of
+ * the target.  Apple9 rejects shared memory and barriers, so instead of the
+ * shared-memory candidate bin each pixel walks uTriCount in submission order,
+ * resolving every triangle that covers it into local colour/depth words and
+ * writing the framebuffer once.  layout.geom_tpw is 0 and the daemon needs
+ * geom_kind 7 to launch the pixel grid. */
+#define SPIRV_GEOM_PIXEL_ORDERED    0x8u
+
 int spirv_to_geom_kernels_ex(spirv_module *vmod, const spirv_entry *vs,
                              spirv_module *fmod, const spirv_entry *fs,
                              uint32_t flags,
@@ -270,13 +321,18 @@ int spirv_to_geom_kernels_ex(spirv_module *vmod, const spirv_entry *vs,
  * spirv_to_fullscreen_kernel() generates the kernel source.  It re-runs the gate
  * first, so a caller may simply try it and fall back on -1.  On success *out_src
  * is a malloc()ed GLSL ES 3.10 source the caller frees, and *Lout carries the
- * sampler list + flattened members with fs_route set.  The kernel declares
- * exactly ONE SSBO (binding 0, the framebuffer), local_size 32x8x1, and the
- * uniforms uViewportWH / uFbStride / uFbSwizzle. */
+ * sampler list + flattened members with fs_route set.  The kernel declares the
+ * framebuffer SSBO at binding 0 and the uniforms uViewportWH / uFbStride /
+ * uFbSwizzle.  With flags==0 it bakes local_size 64x1x1 and hardware sampler2D
+ * uniforms; with SPIRV_GEOM_SOFT_TEX it bakes local_size 8x16x1 (the proven M4
+ * fullscreen shape) and lowers each sampler to a uint[] SSBO at binding 4+unit
+ * with uTexW/H/Lin uniforms (the Apple9 compute path, which rejects texture()).
+ * Lout->fs_local_x / fs_local_y report the baked shape. */
 int spirv_fullscreen_gate(spirv_module *fmod, const spirv_entry *fs,
                           char *err, size_t errsz);
 
 int spirv_to_fullscreen_kernel(spirv_module *fmod, const spirv_entry *fs,
+                               uint32_t flags,
                                spirv_geom_layout *Lout, char **out_src,
                                char *err, size_t errsz);
 

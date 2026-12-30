@@ -19,6 +19,7 @@ extern "C" {
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -446,16 +447,27 @@ class KudaBackend : public Backend {
       LOOKUP_OPT("prefill_rope_q", prefill_rope_q);
       LOOKUP_OPT("prefill_rope_kv", prefill_rope_kv);
       LOOKUP_OPT("attention_prefill_gqa_h64", attention_prefill_gqa_h64);
+      LOOKUP_OPT("attention_prefill_gqa_h64_wmma", attention_prefill_gqa_h64_wmma);
+      LOOKUP_OPT("attention_prefill_gqa_h64_g4", attention_prefill_gqa_h64_g4);
+      LOOKUP_OPT("wmma_probe", wmma_probe);
+      LOOKUP_OPT("q6k_repack_align", q6k_repack_align);
+      LOOKUP_OPT("prefill_sum4_f32", prefill_sum4_f32);
       LOOKUP_OPT("prefill_copy_f32", prefill_copy_f32);
       LOOKUP_OPT("prefill_pack_q4k_x", prefill_pack_q4k_x);
       LOOKUP_OPT("prefill_pack_q6k_x", prefill_pack_q6k_x);
       LOOKUP_OPT("prefill_pack_wmma_x", prefill_pack_wmma_x);
       LOOKUP_OPT("q4k_gemm_wmma", q4k_gemm_wmma);
+      LOOKUP_OPT("q6k_gemm_wmma", q6k_gemm_wmma);
+      LOOKUP_OPT("q6k_gemm_wmma_k4", q6k_gemm_wmma_k4);
+      LOOKUP_OPT("q4k_gemm_wmma_sb", q4k_gemm_wmma_sb);
+      LOOKUP_OPT("q6k_gemm_wmma_sb", q6k_gemm_wmma_sb);
       LOOKUP_OPT("rmsadd_pack_wh", rmsadd_pack_wh);
       LOOKUP_OPT("silu_mul_pack", silu_mul_pack);
       LOOKUP_OPT("q4k_gemm_wmma_k4", q4k_gemm_wmma_k4);
       LOOKUP_OPT("q4k_qkv_wmma", q4k_qkv_wmma);
       LOOKUP_OPT("q4k_qkv_wmma_k4", q4k_qkv_wmma_k4);
+      LOOKUP_OPT("q4k_gate_up_wmma_sb", q4k_gate_up_wmma_sb);
+      LOOKUP_OPT("clock_probe", clock_probe);
       LOOKUP_OPT("q6k_row_batch16", q6k_row_batch16);
       LOOKUP_OPT("q4k_gemv16", q4k_gemv16);
       LOOKUP_OPT("q6k_gemv16", q6k_gemv16);
@@ -1123,16 +1135,17 @@ class KudaBackend : public Backend {
       return false;
     if (down_type == GGMLType::Q4_K) {
       if (!prefill_pack_wmma_x_ || !(q4k_gemm_wmma_ || q4k_gemm_wmma_k4_) ||
-          n_tokens > 48u || out_rows < 1024u)
+          out_rows < 1024u)
         return false;
-      void* wh = prefill_w_scratch(static_cast<size_t>(48u) * cols * 2u);
+      const uint32_t tpad = ((n_tokens + 63u) / 64u) * 64u;
+      void* wh = prefill_w_scratch(static_cast<size_t>(tpad) * cols * 2u);
       if (!wh) return false;
       CUdeviceptr gd = dp(g), ud = dp(u), wd = dp(wh);
-      int T = static_cast<int>(n_tokens), tp = 48;
+      int T = static_cast<int>(n_tokens), tp = static_cast<int>(tpad);
       int K = static_cast<int>(cols), mode = 0;
       void* p[] = {&gd, &ud, &wd, &T, &tp, &K, &mode};
-      check(kuLaunchKernel(silu_mul_pack_, 48u,
-                           static_cast<unsigned>(cols / 256u), 1, 256, 1, 1,
+      check(kuLaunchKernel(silu_mul_pack_, (tpad + 7u) / 8u,
+                           static_cast<unsigned>(cols / 256u), 1, 32, 1, 1,
                            0, nullptr, p, nullptr),
             "kuLaunchKernel silu_mul_pack wh");
       pack_w_ = wd;
@@ -1142,6 +1155,25 @@ class KudaBackend : public Backend {
       return true;
     }
     if (down_type == GGMLType::Q6_K) {
+      if (prefill_pack_wmma_x_ && q6k_gemm_wmma_ && out_rows >= 512u &&
+          (out_rows % 16u) == 0) {
+        const uint32_t tpad = ((n_tokens + 63u) / 64u) * 64u;
+        void* wh = prefill_w_scratch(static_cast<size_t>(tpad) * cols * 2u);
+        if (!wh) return false;
+        CUdeviceptr gd = dp(g), ud = dp(u), wd = dp(wh);
+        int T = static_cast<int>(n_tokens), tp = static_cast<int>(tpad);
+        int K = static_cast<int>(cols), mode = 0;
+        void* p[] = {&gd, &ud, &wd, &T, &tp, &K, &mode};
+        check(kuLaunchKernel(silu_mul_pack_, (tpad + 7u) / 8u,
+                             static_cast<unsigned>(cols / 256u), 1, 32, 1, 1,
+                             0, nullptr, p, nullptr),
+              "kuLaunchKernel silu_mul_pack q6k wh");
+        pack_w_ = wd;
+        pack_wh_src_ = out_key;
+        pack_wh_T_ = n_tokens;
+        pack_wh_K_ = static_cast<uint32_t>(cols);
+        return true;
+      }
       if (!prefill_pack_q6k_x_) return false;
       uint32_t tpad = ((n_tokens + 19u) / 20u) * 20u;
       void* xh = prefill_pack_scratch(static_cast<size_t>(tpad) * cols * 2u);
@@ -1190,16 +1222,17 @@ class KudaBackend : public Backend {
       return true;
     }
     if (!amd_ || !rmsadd_pack_wh_ || !prefill_pack_wmma_x_ || rows == 0 ||
-        rows > 48u || n == 0 || (n % 2048u) != 0)
+        n == 0 || (n % 2048u) != 0)
       return false;
-    void* wh = prefill_w_scratch(static_cast<size_t>(48u) * n * 2u);
+    const uint32_t tpad = static_cast<uint32_t>(((rows + 63u) / 64u) * 64u);
+    void* wh = prefill_w_scratch(static_cast<size_t>(tpad) * n * 2u);
     if (!wh) return false;
     CUdeviceptr ad = dp(dst), bd = dp(add), gd = dp(gamma);
     CUdeviceptr sd = dp(dst), yd = dp(y), wd = dp(wh);
     int ni = static_cast<int>(n), Ti = static_cast<int>(rows);
     float eps_f = eps;
     void* params[] = {&ad, &bd, &gd, &sd, &yd, &wd, &ni, &eps_f, &Ti};
-    check(kuLaunchKernel(rmsadd_pack_wh_, 48u, 1, 1, 256, 1, 1, 0, nullptr,
+    check(kuLaunchKernel(rmsadd_pack_wh_, tpad, 1, 1, 256, 1, 1, 0, nullptr,
                          params, nullptr),
           "kuLaunchKernel rmsadd_pack_wh");
     pack_w_ = wd;
@@ -2902,15 +2935,76 @@ class KudaBackend : public Backend {
     return true;
   }
 
+  CUdeviceptr q6_prepacked(const void* w, uint64_t rows, uint64_t cols) {
+    if (!w || !amd_ || !q6k_repack_align_ || rows == 0 || cols == 0 ||
+        (cols % 256u) != 0)
+      return 0;
+    if (q6_pack_src_ == w && q6_pack_rows_ == rows &&
+        q6_pack_cols_ == cols && q6_pack_buf_)
+      return dp(q6_pack_buf_->data());
+    const uint64_t nb = cols / 256u;
+    const size_t bytes = static_cast<size_t>(rows) * nb * 224u;
+    if (!q6_pack_buf_ || q6_pack_buf_->size() < bytes) {
+      if (q6_pack_buf_) synchronize();
+      q6_pack_buf_ = alloc(bytes);
+      if (!q6_pack_buf_) return 0;
+    }
+    CUdeviceptr sd = dp(w), dd = dp(q6_pack_buf_->data());
+    int ri = static_cast<int>(rows), nbi = static_cast<int>(nb);
+    void* pp[] = {&sd, &dd, &ri, &nbi};
+    check(kuLaunchKernel(q6k_repack_align_, static_cast<unsigned>(rows), 1, 1,
+                         256, 1, 1, 0, nullptr, pp, nullptr),
+          "kuLaunchKernel q6k_repack_align");
+    q6_pack_src_ = w;
+    q6_pack_rows_ = rows;
+    q6_pack_cols_ = cols;
+    return dd;
+  }
+  bool prefill_prepare_weight(GGMLType type, const void* w, uint64_t rows,
+                              uint64_t cols) override {
+    if (type != GGMLType::Q6_K || !amd_) return false;
+    return q6_prepacked(w, rows, cols) != 0;
+  }
+  void prefill_reserve_scratch(size_t wh_bytes, size_t split_bytes) override {
+    if (!amd_) return;
+    if (wh_bytes && (!prefill_wh_ || prefill_wh_->size() < wh_bytes)) {
+      prefill_wh_ = alloc(wh_bytes);
+      if (prefill_wh_)
+        kuMemsetD8(dp(prefill_wh_->data()), 0, prefill_wh_->size());
+    }
+    if (split_bytes &&
+        (!prefill_split_buf_ || prefill_split_buf_->size() < split_bytes)) {
+      prefill_split_buf_ = alloc(split_bytes);
+      if (prefill_split_buf_)
+        kuMemsetD8(dp(prefill_split_buf_->data()), 0, prefill_split_buf_->size());
+    }
+  }
+  void* prefill_split_scratch(size_t bytes) {
+    if (bytes == 0) return nullptr;
+    if (!prefill_split_buf_ || prefill_split_buf_->size() < bytes) {
+      synchronize();
+      prefill_split_buf_ = alloc(bytes);
+      if (prefill_split_buf_)
+        kuMemsetD8(dp(prefill_split_buf_->data()), 0, bytes);
+    }
+    return prefill_split_buf_ ? prefill_split_buf_->data() : nullptr;
+  }
+
   void* prefill_pack_scratch(size_t bytes) {
     if (bytes == 0) return nullptr;
-    if (!prefill_xh_ || prefill_xh_->size() < bytes) prefill_xh_ = alloc(bytes);
-    return prefill_xh_->data();
+    if (!prefill_xh_ || prefill_xh_->size() < bytes) {
+      prefill_xh_ = alloc(bytes);
+      if (prefill_xh_) kuMemsetD8(dp(prefill_xh_->data()), 0, bytes);
+    }
+    return prefill_xh_ ? prefill_xh_->data() : nullptr;
   }
   void* prefill_w_scratch(size_t bytes) {
     if (bytes == 0) return nullptr;
-    if (!prefill_wh_ || prefill_wh_->size() < bytes) prefill_wh_ = alloc(bytes);
-    return prefill_wh_->data();
+    if (!prefill_wh_ || prefill_wh_->size() < bytes) {
+      prefill_wh_ = alloc(bytes);
+      if (prefill_wh_) kuMemsetD8(dp(prefill_wh_->data()), 0, bytes);
+    }
+    return prefill_wh_ ? prefill_wh_->data() : nullptr;
   }
   bool prefill_pack_x(const void* xkey, CUdeviceptr xd, uint32_t n_tokens,
                       uint32_t cols, int kind, CUdeviceptr& out) {
@@ -2941,8 +3035,9 @@ class KudaBackend : public Backend {
 
   bool prefill_pack_wh(const void* xkey, CUdeviceptr xd, uint32_t n_tokens,
                        uint32_t cols, CUdeviceptr& outw) {
-    if (!prefill_pack_wmma_x_ || n_tokens > 48u) return false;
-    void* wh = prefill_w_scratch(static_cast<size_t>(48u) * cols * 2u);
+    if (!prefill_pack_wmma_x_ || n_tokens == 0u) return false;
+    const uint32_t tpad = ((n_tokens + 63u) / 64u) * 64u;
+    void* wh = prefill_w_scratch(static_cast<size_t>(tpad) * cols * 2u);
     if (!wh) return false;
     outw = dp(wh);
     if (pack_wh_src_ == xkey && pack_wh_T_ == n_tokens && pack_wh_K_ == cols) {
@@ -2952,7 +3047,7 @@ class KudaBackend : public Backend {
     CUdeviceptr xorig = xd;
     int T = static_cast<int>(n_tokens), K = static_cast<int>(cols);
     void* pw[] = {&xorig, &outw, &T, &K};
-    check(kuLaunchKernel(prefill_pack_wmma_x_, 48u,
+    check(kuLaunchKernel(prefill_pack_wmma_x_, tpad,
                          static_cast<unsigned>(cols / 256u), 1, 32, 1, 1, 0,
                          nullptr, pw, nullptr),
           "kuLaunchKernel prefill_pack_wmma_x");
@@ -3045,6 +3140,70 @@ class KudaBackend : public Backend {
 
   bool prefill_gemm(GGMLType type, const void* w, const void* x, void* y,
                     uint64_t rows, uint64_t cols, uint32_t n_tokens) override {
+    gemm_calls_++;
+    if (std::getenv("KLLM_WMMA_PROBE") && !wmma_probed_ && wmma_probe_) {
+      wmma_probed_ = true;
+      const int ngrid = 80, nblk = 128, nloop = 4000;
+      auto ob = alloc(static_cast<size_t>(ngrid) * nblk * sizeof(float));
+      if (ob) {
+        CUdeviceptr od = dp(ob->data());
+        int n = nloop;
+        void* wp[] = {&od, &n};
+        synchronize();
+        auto t0 = std::chrono::steady_clock::now();
+        check(kuLaunchKernel(wmma_probe_, ngrid, 1, 1, nblk, 1, 1, 0, nullptr,
+                             wp, nullptr),
+              "kuLaunchKernel wmma_probe");
+        synchronize();
+        auto t1 = std::chrono::steady_clock::now();
+        const double ms =
+            std::chrono::duration<double>(t1 - t0).count() * 1000.0;
+        const double warps = (double)ngrid * (nblk / 32);
+        const double count = warps * 4.0 * nloop;
+        const double gps = ms > 0.0 ? count / (ms * 1e-3) / 1e9 : 0.0;
+        std::printf("wmma_probe: wmma=%.0f ms=%.3f G/s=%.2f TF=%.2f\n",
+                    count, ms, gps, gps * 8192.0 / 1000.0);
+        std::fflush(stdout);
+      }
+    }
+    if (std::getenv("KLLM_CLOCK_PROBE") && !clock_probed_ && clock_probe_ &&
+        gemm_calls_ >= 8) {
+      clock_probed_ = true;
+      auto ob = alloc(16);
+      if (ob) {
+        CUdeviceptr od = dp(ob->data());
+        int nd = 200000, md = 0;
+        void* cpd[] = {&od, &nd, &md};
+        int ni = 25000, mi = 1;
+        void* cpi[] = {&od, &ni, &mi};
+        synchronize();
+        auto d0 = std::chrono::steady_clock::now();
+        check(kuLaunchKernel(clock_probe_, 1, 1, 1, 32, 1, 1, 0, nullptr,
+                             cpd, nullptr),
+              "kuLaunchKernel clock_probe dep");
+        synchronize();
+        auto d1 = std::chrono::steady_clock::now();
+        unsigned long long vd[2] = {0, 0};
+        copy_to_host_async(vd, ob->data(), 16);
+        synchronize();
+        auto i0 = std::chrono::steady_clock::now();
+        check(kuLaunchKernel(clock_probe_, 1, 1, 1, 32, 1, 1, 0, nullptr,
+                             cpi, nullptr),
+              "kuLaunchKernel clock_probe ind");
+        synchronize();
+        auto i1 = std::chrono::steady_clock::now();
+        unsigned long long vi[2] = {0, 0};
+        copy_to_host_async(vi, ob->data(), 16);
+        synchronize();
+        const double msd =
+            std::chrono::duration<double>(d1 - d0).count() * 1000.0;
+        const double msi =
+            std::chrono::duration<double>(i1 - i0).count() * 1000.0;
+        std::printf("clock_probe: dep_cyc=%llu dep_ms=%.3f ind_cyc=%llu ind_ms=%.3f\n",
+                    vd[0], msd, vi[0], msi);
+        std::fflush(stdout);
+      }
+    }
     if (!amd_ && type == GGMLType::NVFP4 && nvfp4_gemm_omma_ &&
         nvfp4_quant_rows_ && w && x && y && rows > 0 && cols > 0 &&
         n_tokens > 0 && (rows % 16u) == 0 && (cols % 512u) == 0 &&
@@ -3088,20 +3247,50 @@ class KudaBackend : public Backend {
     if (type == GGMLType::Q4_K) {
       CUfunction ffull = q4k_gemm_bt20f_;
       if (!ffull || (rows % 16u) != 0) return false;
-      if (q4k_gemm_wmma_ && n_tokens <= 48u && rows >= 1024u &&
+      if (q4k_gemm_wmma_ && rows >= 512u &&
           (rows % 16u) == 0 && (cols % 256u) == 0) {
         CUdeviceptr wf = 0;
         if (!prefill_pack_wh(x, xd, n_tokens, static_cast<uint32_t>(cols), wf))
           return false;
-        void* pw[] = {&wd, &wf, &yd, &rows_i, &cols_i, &Tvalid};
-        if (q4k_gemm_wmma_k4_ && rows <= 2048u) {
+        const unsigned gy = static_cast<unsigned>((n_tokens + 63u) / 64u);
+        if (q4k_gemm_wmma_sb_ && prefill_sum4_f32_ && rows >= 1024u &&
+            (rows % 128u) == 0 && cols >= 4096u && (cols % 1024u) == 0 &&
+            n_tokens > 0) {
+          const size_t pe = static_cast<size_t>(n_tokens) * rows;
+          void* spb = prefill_split_scratch(pe * 4u * sizeof(float));
+          if (spb) {
+            CUdeviceptr pd = dp(spb);
+            int ns = 4;
+            void* ps[] = {&wd, &wf, &pd, &rows_i, &cols_i, &Tvalid, &ns};
+            check(kuLaunchKernel(q4k_gemm_wmma_sb_,
+                                 static_cast<unsigned>((rows / 128u) * 4u), gy,
+                                 1, 256, 1, 1, 0, nullptr, ps, nullptr),
+                  "kuLaunchKernel q4k_gemm_wmma_sb_splitx");
+            int ni = static_cast<int>(pe);
+            void* sr[] = {&pd, &yd, &ni};
+            unsigned ng = static_cast<unsigned>(((ni >> 2) + 255) / 256);
+            if (ng > 512u) ng = 512u;
+            check(kuLaunchKernel(prefill_sum4_f32_, ng, 1, 1, 256, 1, 1, 0,
+                                 nullptr, sr, nullptr),
+                  "kuLaunchKernel prefill_sum4_f32");
+            return true;
+          }
+        }
+        int ns1 = 1;
+        void* pw[] = {&wd, &wf, &yd, &rows_i, &cols_i, &Tvalid, &ns1};
+        if (q4k_gemm_wmma_sb_ && (rows % 128u) == 0) {
+          check(kuLaunchKernel(q4k_gemm_wmma_sb_,
+                               static_cast<unsigned>(rows / 128u), gy, 1, 256,
+                               1, 1, 0, nullptr, pw, nullptr),
+                "kuLaunchKernel q4k_gemm_wmma_sb");
+        } else if (q4k_gemm_wmma_k4_) {
           check(kuLaunchKernel(q4k_gemm_wmma_k4_,
-                               static_cast<unsigned>(rows / 16u), 1, 1, 128, 1,
+                               static_cast<unsigned>(rows / 16u), gy, 1, 128, 1,
                                1, 0, nullptr, pw, nullptr),
                 "kuLaunchKernel q4k_gemm_wmma_k4");
         } else {
           check(kuLaunchKernel(q4k_gemm_wmma_,
-                               static_cast<unsigned>(rows / 16u), 1, 1, 32, 1,
+                               static_cast<unsigned>(rows / 16u), gy, 1, 32, 1,
                                1, 0, nullptr, pw, nullptr),
                 "kuLaunchKernel q4k_gemm_wmma");
         }
@@ -3141,6 +3330,36 @@ class KudaBackend : public Backend {
       return true;
     }
     if (type == GGMLType::Q6_K) {
+      if (q6k_gemm_wmma_ && prefill_pack_wmma_x_ && rows >= 512u &&
+          (rows % 16u) == 0) {
+        CUdeviceptr wf = 0;
+        if (!prefill_pack_wh(x, xd, n_tokens, static_cast<uint32_t>(cols), wf))
+          return false;
+        const unsigned gy = static_cast<unsigned>((n_tokens + 63u) / 64u);
+        int ns1 = 1;
+        void* pw[] = {&wd, &wf, &yd, &rows_i, &cols_i, &Tvalid, &ns1};
+        if (q6k_gemm_wmma_sb_ && (rows % 128u) == 0) {
+          check(kuLaunchKernel(q6k_gemm_wmma_sb_,
+                               static_cast<unsigned>(rows / 128u), gy, 1, 256,
+                               1, 1, 0, nullptr, pw, nullptr),
+                "kuLaunchKernel q6k_gemm_wmma_sb");
+        } else if (q6k_gemm_wmma_k4_) {
+          CUdeviceptr wr = dp(w);
+          void* pr[] = {&wr, &wf, &yd, &rows_i, &cols_i, &Tvalid};
+          check(kuLaunchKernel(q6k_gemm_wmma_k4_,
+                               static_cast<unsigned>(rows / 16u), gy, 1, 128,
+                               1, 1, 0, nullptr, pr, nullptr),
+                "kuLaunchKernel q6k_gemm_wmma_k4");
+        } else {
+          CUdeviceptr wr = dp(w);
+          void* pr[] = {&wr, &wf, &yd, &rows_i, &cols_i, &Tvalid};
+          check(kuLaunchKernel(q6k_gemm_wmma_,
+                               static_cast<unsigned>(rows / 16u), gy, 1, 32, 1,
+                               1, 0, nullptr, pr, nullptr),
+                "kuLaunchKernel q6k_gemm_wmma");
+        }
+        return true;
+      }
       CUfunction ffull = q6k_gemm_bt20f_;
       if (!ffull || (rows % 8u) != 0) return false;
       CUdeviceptr xpack = xd;
@@ -3192,11 +3411,11 @@ class KudaBackend : public Backend {
       prefill_nv4_ = true;
       return true;
     }
-    if (!amd_ || (!q4k_qkv_wmma_ && !q4k_qkv_wmma_k4_) || !wq || !wk || !wv ||
+    if (amd_ || (!q4k_qkv_wmma_ && !q4k_qkv_wmma_k4_) || !wq || !wk || !wv ||
         !x || !yq || !yk || !yv)
       return false;
-    if (n_tokens == 0 || n_tokens > 48u || (cols % 256u) != 0 ||
-        (q_rows % 16u) != 0 || (kv_rows % 16u) != 0 || (cols % 256u) != 0)
+    if (n_tokens == 0 || (cols % 256u) != 0 ||
+        (q_rows % 16u) != 0 || (kv_rows % 16u) != 0)
       return false;
     if (tv != GGMLType::Q4_K && tv != GGMLType::Q6_K) return false;
     CUdeviceptr xd = dp(x);
@@ -3220,19 +3439,42 @@ class KudaBackend : public Backend {
     int v_start = v_q4 ? (q_tiles + kv_tiles) : 0;
     unsigned gx = static_cast<unsigned>(q_tiles + kv_tiles +
                                         (v_q4 ? kv_tiles : 0));
+    const unsigned gy = static_cast<unsigned>((n_tokens + 63u) / 64u);
     void* pq[] = {&wqd, &wkd, &wvd, &wh, &yqd, &ykd, &yvd,
                   &Nq, &Nk, &K, &T, &k_start, &v_start};
     if (q4k_qkv_wmma_k4_) {
-      check(kuLaunchKernel(q4k_qkv_wmma_k4_, gx, 1, 1, 128, 1, 1, 0, nullptr,
+      check(kuLaunchKernel(q4k_qkv_wmma_k4_, gx, gy, 1, 128, 1, 1, 0, nullptr,
                            pq, nullptr),
             "kuLaunchKernel q4k_qkv_wmma_k4");
     } else {
-      check(kuLaunchKernel(q4k_qkv_wmma_, gx, 1, 1, 32, 1, 1, 0, nullptr, pq,
+      check(kuLaunchKernel(q4k_qkv_wmma_, gx, gy, 1, 32, 1, 1, 0, nullptr, pq,
                            nullptr),
             "kuLaunchKernel q4k_qkv_wmma");
     }
     if (!v_q4)
       return prefill_gemm(GGMLType::Q6_K, wv, x, yv, kv_rows, cols, n_tokens);
+    return true;
+  }
+
+  bool prefill_gate_up_pair(GGMLType type, const void* wg, const void* wu,
+                            const void* x, void* yg, void* yu, uint64_t rows,
+                            uint64_t cols, uint32_t n_tokens) override {
+    if (!amd_ || type != GGMLType::Q4_K || !q4k_gate_up_wmma_sb_ || !wg ||
+        !wu || !x || !yg || !yu || rows == 0 || cols == 0 || n_tokens == 0 ||
+        (rows % 128u) != 0 || (cols % 256u) != 0)
+      return false;
+    CUdeviceptr xd = dp(x), wf = 0;
+    if (!prefill_pack_wh(x, xd, n_tokens, static_cast<uint32_t>(cols), wf))
+      return false;
+    CUdeviceptr wgd = dp(wg), wud = dp(wu), ygd = dp(yg), yud = dp(yu);
+    int rows_i = static_cast<int>(rows), cols_i = static_cast<int>(cols);
+    int Tvalid = static_cast<int>(n_tokens);
+    const unsigned gy = static_cast<unsigned>((n_tokens + 63u) / 64u);
+    void* p[] = {&wgd, &wud, &wf, &ygd, &yud, &rows_i, &cols_i, &Tvalid};
+    check(kuLaunchKernel(q4k_gate_up_wmma_sb_,
+                         static_cast<unsigned>(rows / 128u), gy, 1, 512, 1, 1,
+                         0, nullptr, p, nullptr),
+          "kuLaunchKernel q4k_gate_up_wmma_sb");
     return true;
   }
 
@@ -3368,9 +3610,65 @@ class KudaBackend : public Backend {
     int pos = static_cast<int>(pos0), kh = kv_half ? 1 : 0;
     float sc = scale;
     void* p[] = {&qd, &kd, &vd, &od, &T, &h, &kvh, &hd_i, &pos, &sc, &kh};
-    check(kuLaunchKernel(attention_prefill_gqa_h64_, heads, n_tokens, 1, 32, 1, 1,
-                         0, nullptr, p, nullptr),
-          "kuLaunchKernel attention_prefill_gqa_h64");
+    if (std::getenv("KLLM_ATTN_COMPARE") && kv_half &&
+        heads == kv_heads * 4u && attention_prefill_gqa_h64_ &&
+        attention_prefill_gqa_h64_wmma_) {
+      const unsigned nqr = (n_tokens + 15u) / 16u;
+      check(kuLaunchKernel(attention_prefill_gqa_h64_, heads, n_tokens, 1, 32,
+                           1, 1, 0, nullptr, p, nullptr),
+            "kuLaunchKernel attn old");
+      const uint64_t qdim = static_cast<uint64_t>(heads) * hd;
+      auto sb = alloc(static_cast<size_t>(n_tokens) * qdim * sizeof(float));
+      if (sb) {
+        CUdeviceptr sd = dp(sb->data());
+        void* p2[] = {&qd, &kd, &vd, &sd, &T, &h, &kvh, &hd_i, &pos, &sc, &kh};
+        check(kuLaunchKernel(attention_prefill_gqa_h64_wmma_, kv_heads, nqr, 1,
+                             128, 1, 1, 0, nullptr, p2, nullptr),
+              "kuLaunchKernel attn wmma dbg");
+        synchronize();
+        uint32_t rows = n_tokens < 16u ? n_tokens : 16u;
+        size_t n = static_cast<size_t>(rows) * qdim;
+        std::vector<float> a(n), b(n);
+        check(kuMemcpyDtoH(a.data(), od, n * sizeof(float)), "attn cmp old");
+        check(kuMemcpyDtoH(b.data(), sd, n * sizeof(float)), "attn cmp new");
+        float maxd = 0.0f;
+        for (size_t i = 0; i < n; i++) {
+          float d = a[i] - b[i];
+          if (d < 0) d = -d;
+          if (d > maxd) maxd = d;
+        }
+        std::printf("attn_cmp: maxdiff=%g old0=%g,%g,%g new0=%g,%g,%g\n",
+                    maxd, a[0], a[1], a[2], b[0], b[1], b[2]);
+        for (int ih = 0; ih < 4; ih++) {
+          float md = 0.0f;
+          for (uint32_t r = 0; r < rows; r++)
+            for (int d = 0; d < 64; d++) {
+              size_t ix = static_cast<size_t>(r) * qdim + ih * 64 + d;
+              float dd = a[ix] - b[ix];
+              if (dd < 0) dd = -dd;
+              if (dd > md) md = dd;
+            }
+          std::printf("attn_cmp: head%d maxdiff=%g old=%g new=%g\n", ih, md,
+                      a[ih * 64], b[ih * 64]);
+        }
+        std::fflush(stdout);
+        return true;
+      }
+    }
+    if (attention_prefill_gqa_h64_wmma_ && kv_half && heads == kv_heads * 4u) {
+      const unsigned nqr = (n_tokens + 15u) / 16u;
+      check(kuLaunchKernel(attention_prefill_gqa_h64_wmma_, kv_heads, nqr, 1,
+                           128, 1, 1, 0, nullptr, p, nullptr),
+            "kuLaunchKernel attention_prefill_gqa_h64_wmma");
+    } else if (attention_prefill_gqa_h64_g4_ && heads == kv_heads * 4u) {
+      check(kuLaunchKernel(attention_prefill_gqa_h64_g4_, kv_heads, n_tokens, 1,
+                           32, 1, 1, 0, nullptr, p, nullptr),
+            "kuLaunchKernel attention_prefill_gqa_h64_g4");
+    } else {
+      check(kuLaunchKernel(attention_prefill_gqa_h64_, heads, n_tokens, 1, 32,
+                           1, 1, 0, nullptr, p, nullptr),
+            "kuLaunchKernel attention_prefill_gqa_h64");
+    }
     return true;
   }
 
@@ -3952,17 +4250,35 @@ class KudaBackend : public Backend {
   CUfunction q6k_gemm_bt20_ = nullptr, q6k_gemm_bt20f_ = nullptr;
   CUfunction prefill_rope_q_ = nullptr, prefill_rope_kv_ = nullptr;
   CUfunction attention_prefill_gqa_h64_ = nullptr;
+  CUfunction attention_prefill_gqa_h64_g4_ = nullptr;
+  CUfunction attention_prefill_gqa_h64_wmma_ = nullptr;
+  CUfunction wmma_probe_ = nullptr;
   CUfunction prefill_copy_f32_ = nullptr;
   CUfunction q6k_gemm_bt39f_ = nullptr;
   CUfunction prefill_pack_q4k_x_ = nullptr;
   CUfunction prefill_pack_q6k_x_ = nullptr;
   CUfunction prefill_pack_wmma_x_ = nullptr;
   CUfunction q4k_gemm_wmma_ = nullptr;
+  CUfunction q6k_gemm_wmma_ = nullptr;
+  CUfunction q6k_gemm_wmma_k4_ = nullptr;
+  CUfunction q4k_gemm_wmma_sb_ = nullptr;
+  CUfunction q4k_gate_up_wmma_sb_ = nullptr;
+  CUfunction q6k_gemm_wmma_sb_ = nullptr;
+  CUfunction q6k_repack_align_ = nullptr;
+  CUfunction prefill_sum4_f32_ = nullptr;
+  std::unique_ptr<Buffer> prefill_split_buf_;
+  std::unique_ptr<Buffer> q6_pack_buf_;
+  const void* q6_pack_src_ = nullptr;
+  uint64_t q6_pack_rows_ = 0, q6_pack_cols_ = 0;
   CUfunction rmsadd_pack_wh_ = nullptr;
   CUfunction silu_mul_pack_ = nullptr;
   CUfunction q4k_gemm_wmma_k4_ = nullptr;
   CUfunction q4k_qkv_wmma_ = nullptr;
   CUfunction q4k_qkv_wmma_k4_ = nullptr;
+  CUfunction clock_probe_ = nullptr;
+  bool clock_probed_ = false;
+  int gemm_calls_ = 0;
+  bool wmma_probed_ = false;
   CUdeviceptr pack_w_ = 0;
   CUfunction q6k_row_batch16_ = nullptr;
   CUfunction q4k_gemv16_ = nullptr, q6k_gemv16_ = nullptr;

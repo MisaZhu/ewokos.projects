@@ -59,6 +59,9 @@ struct PoolConfig {
   // split pool_bytes exactly), so a backend can back each arena with fixed-size
   // shared mappings. 0 keeps page granularity.
   uint64_t slot_granularity = 0;
+  std::vector<uint32_t> packed_q4_layers;
+  std::vector<uint32_t> packed_q5_layers;
+  std::vector<uint32_t> packed_down_q5_layers;
 
   static PoolConfig parse(const std::string& text);
   static PoolConfig from_file(const std::string& path);
@@ -167,6 +170,12 @@ class ExpertPool {
   // Base of `layer`'s arena, nullptr when it has none. The arenas are fixed for
   // the lifetime of the pool, so this needs no lock.
   void* storage(uint32_t layer) const;
+  bool layer_packed_q4(uint32_t layer) const;
+  bool layer_packed_q5(uint32_t layer) const;
+  bool layer_packed_down_q5(uint32_t layer) const;
+  bool all_ready(uint32_t layer) const;
+  bool layer_full(uint32_t layer) const;
+  void repack_q4_layer(uint32_t layer, void (*pack_fn)(const uint8_t*, uint8_t*));
   // Swap a layer arena's backing memory for a backend-allocated region. Only
   // valid while the pool is empty or its contents are copied by the caller.
   void rebind_storage(uint32_t layer, void* base);
@@ -235,6 +244,10 @@ class ExpertPool {
   // Hotness of evicted experts, so one that comes back is not a stranger.
   std::unordered_map<uint32_t, std::pair<float, uint64_t>> ghost_;
   std::deque<uint32_t> ghost_order_;
+  std::vector<uint32_t> expert_count_;
+  std::vector<bool> packed_q4_;
+  std::vector<bool> packed_q5_;
+  std::vector<bool> packed_down_q5_;
   mutable std::mutex mu_;
   PoolStats stats_;
   std::atomic<bool> storage_dirty_{false};

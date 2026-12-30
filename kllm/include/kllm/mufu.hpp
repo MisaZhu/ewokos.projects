@@ -45,9 +45,40 @@ inline float from_bits(uint32_t u) {
 
 inline int bsr64(uint64_t v) { return v ? 63 - __builtin_clzll(v) : 0; }
 
+constexpr uint32_t trunc_square15_slow(uint32_t v) {
+  uint32_t q = 0u;
+  q += ((v >> 0) & 1u) * (v >> 14);
+  q += ((v >> 1) & 1u) * (v >> 13);
+  q += ((v >> 2) & 1u) * (v >> 12);
+  q += ((v >> 3) & 1u) * (v >> 11);
+  q += ((v >> 4) & 1u) * (v >> 10);
+  q += ((v >> 5) & 1u) * (v >> 9);
+  q += ((v >> 6) & 1u) * (v >> 8);
+  q += ((v >> 7) & 1u) * (v >> 7);
+  q += ((v >> 8) & 1u) * (v >> 6);
+  q += ((v >> 9) & 1u) * (v >> 5);
+  q += ((v >> 10) & 1u) * (v >> 4);
+  q += ((v >> 11) & 1u) * (v >> 3);
+  q += ((v >> 12) & 1u) * (v >> 2);
+  q += ((v >> 13) & 1u) * (v >> 1);
+  q += ((v >> 14) & 1u) * v;
+  return q >> 1;
+}
+struct TruncSquare15Table {
+  uint32_t v[32768];
+  constexpr TruncSquare15Table() : v() {
+    for (uint32_t i = 0; i < 32768u; ++i) v[i] = trunc_square15_slow(i);
+  }
+};
+inline constexpr TruncSquare15Table kTruncSquare15{};
+
 // The truncated square the SFU uses for the quadratic term: v*v minus the
 // product bits that fall below the 14 kept, shifted down to 15 bits.
 inline uint32_t trunc_square(uint32_t v, uint32_t shift) {
+  if (shift == 15u) {
+    if (v < 32768u) return kTruncSquare15.v[v];
+    return trunc_square15_slow(v);
+  }
   const uint32_t sq = v * v;
   uint32_t low = 0u;
   for (int m = 0; m < 14; ++m) {
@@ -61,10 +92,9 @@ inline uint32_t ex2_bits(uint32_t bits) {
   const int e = static_cast<int>((bits >> 23) & 0xFFu);
   const int E = e - 127;
   const uint32_t sgn = bits >> 31;
-  if (e == 0xFF) {
+  if (__builtin_expect(e == 0xFF, 0))
     return (bits & 0x7FFFFFu) ? 0x7FFFFFFFu : ((~(0u - sgn)) & 0x7F800000u);
-  }
-  if (E > 6) return ((~(0u - sgn)) & 0x7F800000u);
+  if (__builtin_expect(E > 6, 0)) return ((~(0u - sgn)) & 0x7F800000u);
 
   int64_t n = 0;
   int seg = 0;
@@ -75,38 +105,26 @@ inline uint32_t ex2_bits(uint32_t bits) {
     n = 0;
   } else {
     const uint32_t m24 = (bits & 0x7FFFFFu) | 0x800000u;
-    if (E < 0) {
+    if (__builtin_expect(sgn != 0u, 1)) {
+      const uint64_t fx = (E >= 0) ? (static_cast<uint64_t>(m24) << static_cast<uint32_t>(E))
+                                   : (static_cast<uint64_t>(m24) >> static_cast<uint32_t>(-E));
+      const uint32_t nm = static_cast<uint32_t>(fx >> 23);
+      const uint32_t fr = static_cast<uint32_t>(fx & 0x7FFFFFu);
+      n = -static_cast<int64_t>(nm) - static_cast<int64_t>(fr != 0u);
+      if (__builtin_expect(n == -128, 0)) return 0u;
+      const uint32_t cx = fr ? (0x7FFFFFu - fr) : 0u;
+      seg = static_cast<int>(cx >> 17);
+      ell = cx & 0x1FFFFu;
+    } else if (E < 0) {
       const uint32_t ff = m24 >> static_cast<uint32_t>(-E);
-      if (sgn != 0u) {
-        n = -1;
-        const uint32_t cx = 0x7FFFFFu - ff;
-        seg = static_cast<int>(cx >> 17);
-        ell = cx & 0x1FFFFu;
-      } else {
-        n = 0;
-        seg = static_cast<int>(ff >> 17);
-        ell = ff & 0x1FFFFu;
-      }
+      n = 0;
+      seg = static_cast<int>(ff >> 17);
+      ell = ff & 0x1FFFFu;
     } else {
       const uint64_t fx = static_cast<uint64_t>(m24) << static_cast<uint32_t>(E);
-      if (sgn != 0u) {
-        const uint32_t nm = static_cast<uint32_t>(fx >> 23);
-        const uint32_t fr = static_cast<uint32_t>(fx & 0x7FFFFFu);
-        n = -static_cast<int64_t>(nm) - static_cast<int64_t>(fr != 0u);
-        if (n == -128) return 0u;
-        if (fr == 0u) {
-          seg = 0;
-          ell = 0;
-        } else {
-          const uint32_t cx = 0x7FFFFFu - fr;
-          seg = static_cast<int>(cx >> 17);
-          ell = cx & 0x1FFFFu;
-        }
-      } else {
-        n = static_cast<int64_t>(fx >> 23);
-        seg = static_cast<int>((fx >> 17) & 0x3Fu);
-        ell = static_cast<uint32_t>(fx & 0x1FFFFu);
-      }
+      n = static_cast<int64_t>(fx >> 23);
+      seg = static_cast<int>((fx >> 17) & 0x3Fu);
+      ell = static_cast<uint32_t>(fx & 0x1FFFFu);
     }
   }
 

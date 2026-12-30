@@ -49,7 +49,7 @@ ifeq ($(HW),orin.nano)
 GPU_LIBS = -lkudabsp -lga10br -lbsp
 else ifeq ($(HW),strix.halo)
 GPU_LIBS = -lkudabsp -lbsp
-else ifeq ($(HW),m4)
+else ifeq ($(HW),macmini.m4)
 # Apple9 m4: the shared ops_all scalar image (ops.m4) rides g2dd's kllm IPC,
 # so the backend links libkudabsp + libg2dclient (dma_* come from libewoksys).
 GPU_LIBS = -lkudabsp -lg2dclient
@@ -69,7 +69,16 @@ else
 GPU_LIBS = -lkudabsp
 endif
 
-SUPPORTED_HW := orin.nano strix.halo e300 dgx.spark m4
+ifeq ($(BOARD_KLLM_SHARED_OPS),1)
+GPU_LIBS = $(BOARD_KLLM_GPU_LIBS)
+CXXFLAGS += -DKLLM_SHARED_OPS=1 -DKLLM_NO_SHARED_POOL=1
+CUBIN_SRC = $(BUILD_DIR)/rootfs/lib/kuda/ops.m4
+endif
+
+SUPPORTED_HW := orin.nano strix.halo e300 dgx.spark macmini.m4
+ifeq ($(BOARD_KLLM_SHARED_OPS),1)
+SUPPORTED_HW += $(HW)
+endif
 ifeq ($(HW),dgx.spark)
 CUBIN_SRC = kllm_ops.dgx.cubin
 endif
@@ -106,21 +115,26 @@ endif
 # m4: the device image is ops.m4, built by the machine's kuda BSP lib (host
 # kudacc-m4 packs ops_all.cu).  Build it on demand so a standalone kllm build
 # regenerates the image, and gate the CLI link on it so the cp never races it.
-ifeq ($(HW),m4)
+ifeq ($(HW),macmini.m4)
 $(CUBIN_SRC):
 	$(MAKE) -C $(EWOKOS_ROOT_DIR)/hardwares/apple/m4/system/libs/kuda HW=$(HW) ARCH=$(ARCH)
+$(TASK): $(CUBIN_SRC)
+endif
+ifneq ($(BOARD_KUDA_LIB_DIR),)
+$(CUBIN_SRC):
+	$(MAKE) -C $(BOARD_KUDA_LIB_DIR) HW=$(HW) ARCH=$(ARCH)
 $(TASK): $(CUBIN_SRC)
 endif
 
 ifeq ($(KLLM_CPU_ONLY),1)
 $(TASK): $(TASK_OBJ) $(KLLM_LIB) $(SDK_DIR)/lib/libewoksys.a
 	mkdir -p $(TASK_DIR)
-	$(LD) -z norelro -Ttext=100 $(TASK_OBJ) --start-group $(GPU_LIBS) $(KLLM_LIB) --end-group -o $(TASK_DIR)/$(TASK) $(LDFLAGS) -lsocket -lopenlibm $(EWOK_LIBC) -lewokstl -lcxx
+	$(LD) -z norelro -Ttext=100 $(TASK_OBJ) --start-group $(GPU_LIBS) $(KLLM_LIB) --end-group -o $(TASK_DIR)/$(TASK) $(LDFLAGS) -lsocket -lopenlibm -lewokstl -lcxx $(EWOK_LIBC)
 else
 $(TASK): $(TASK_OBJ) $(KLLM_LIB) $(KUDA_LIB) $(SDK_DIR)/lib/libewoksys.a
 	mkdir -p $(TASK_DIR) $(dir $(CUBIN_OUT))
 	cp -f $(CUBIN_SRC) $(CUBIN_OUT)
-	$(LD) -z norelro -Ttext=100 $(TASK_OBJ) -u kuda_backend_bsp --start-group $(GPU_LIBS) $(KUDA_LIB) $(KLLM_LIB) --end-group -o $(TASK_DIR)/$(TASK) $(LDFLAGS) -lsocket -lopenlibm $(EWOK_LIBC) -lewokstl -lcxx
+	$(LD) -z norelro -Ttext=100 $(TASK_OBJ) -u kuda_backend_bsp --start-group $(GPU_LIBS) $(KUDA_LIB) $(KLLM_LIB) --end-group -o $(TASK_DIR)/$(TASK) $(LDFLAGS) -lsocket -lopenlibm -lewokstl -lcxx $(EWOK_LIBC)
 endif
 
 # Device cubins: compiled offline with nvcc (sm_87) via scripts/build_cubins.sh.

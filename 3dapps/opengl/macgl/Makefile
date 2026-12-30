@@ -20,7 +20,12 @@ SYSTEM_LIBS = $(foreach lib,ewoksys ewokstl x++ x font graph widget++ cxx,$(SDK_
 # raspi5 (interpreter macgl_fs_glsl + GPU macgl_gpu_fs_glsl + macglData atlas);
 # the qcom8gen3 fullscreen-compute kernel stages that REPEAT/linear RGBA8 texture and
 # declines to the (correct) interpreter if it ever cannot.
-GPU_HWS := raspi5 raspix 8gen3 orin.nano strix.halo dgx.spark
+# m4 (apple/m4, m4pglc backend) has the same split: its precompiled AGX fullscreen
+# kernel table matches ONLY macgl_gpu_fs_glsl by source hash (0x4ce0038905c78ee5)
+# and its tex_mask requires the macglData atlas, so without -DPGL_G3D the engine
+# declines the CPU-only shader and silently drops the whole scene to the slow
+# interpreter.  Gate m4 in exactly like the others (the Vulkan apps already do).
+GPU_HWS := raspi5 raspix 8gen3 orin.nano strix.halo dgx.spark macmini.m4 macbookpro.m4
 ifeq ($(PGL_G3D),yes)
 ifneq ($(filter $(HW),$(GPU_HWS)),)
 CXXFLAGS += -DPGL_G3D

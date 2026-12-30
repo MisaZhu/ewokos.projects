@@ -72,6 +72,8 @@ struct EngineOptions {
   // token, so decode never misses. The pool has to be large enough to hold them
   // all, otherwise the inserts that find no room are skipped.
   bool preload_experts = false;
+  bool ple_cache = false;
+  bool pack_routed_q4 = false;
   // experts.pack to read the routed experts from instead of the GGUF shards.
   // Empty keeps the GGUF layout. With a pack, preload_experts() also walks the
   // pack's slot order, so a pool too small for every expert fills with the ones
@@ -144,6 +146,15 @@ struct EngineStats {
   double prof_router_gpu_seconds = 0.0;
   double prof_moe_gpu_seconds = 0.0;
   double prof_head_gpu_seconds = 0.0;
+  // V3-specific synchronous phase breakdown. A value is wall time including the
+  // flush forced at the boundary, not just command encoding.
+  double prof_v3_ple_seconds = 0.0;
+  double prof_v3_attn_mix_seconds = 0.0;
+  double prof_v3_attn_layer_seconds = 0.0;
+  double prof_v3_attn_forward_seconds = 0.0;
+  double prof_v3_attn_combine_seconds = 0.0;
+  double prof_v3_attn_moe_seconds = 0.0;
+  double prof_v3_dn_range_seconds = 0.0;
   PoolStats pool;
   PrefetchStats prefetch;
   // Paged-KV activity, summed over the attention layers.
@@ -234,6 +245,9 @@ class Engine {
   // `embedding` replaces the token table row when it is not null, which is how
   // a caller feeds a soft prompt or measures the pass's sensitivity.
   void decode(Backend& be, uint32_t token, float* logits, const float* embedding = nullptr);
+  // Same pass with the output head reduced to its argmax: no logits are
+  // materialised on the host, which is what greedy decode wants.
+  uint32_t decode_argmax(Backend& be, uint32_t token, const float* embedding = nullptr);
 
   // Runs a window of tokens through the model together, advancing every
   // recurrent state exactly as decode() would. Only the last token's logits are
@@ -254,6 +268,7 @@ class Engine {
   // caller must flush periodically or the command buffer grows without bound.
   void set_head_enabled(bool on) { head_enabled_ = on; }
   bool head_enabled() const { return head_enabled_; }
+  uint32_t last_argmax_ = 0u;
 
   // Page-locks the expert slot storage so a device backend can read the weights
   // in place instead of staging a copy of every slot. Optional: without it the
@@ -265,6 +280,7 @@ class Engine {
   // page of it, so a 9 GiB pool would cost 9 GiB of RSS before the first expert
   // was read.
   void pin_expert_storage(Backend& be);
+  void wait_ple_cache();
   void unpin_expert_storage(Backend& be);
 
   // Fills the pool with every expert of every pooled layer and pins the whole
@@ -274,6 +290,7 @@ class Engine {
   // the pack's slot order, so the ones that fit are the ones the router picks
   // most rather than the lowest ids.
   uint64_t preload_experts();
+  void enable_routed_q4_gpu(Backend& be);
 
   // The expert pack the routed weights come from, or nullptr when the engine
   // reads them out of the GGUF shards.
@@ -321,6 +338,7 @@ class Engine {
     uint32_t reduce_order[kMaxExpertsUsed] = {};
     uint32_t n_ready = 0;
     uint32_t layer = 0;
+    uint64_t slot_bytes = 0;
     std::shared_ptr<ReadTicket> reads[kMaxExpertsUsed];
   };
 
@@ -371,7 +389,15 @@ class Engine {
   PleConfig ple_cfg_;
   std::unique_ptr<TokenEmbedding> emb_;
   std::unique_ptr<OutputHead> head_;
+  std::unique_ptr<Buffer> v3_logits_;
+  std::vector<std::vector<uint32_t>> v3_slot_offs_;
   uint32_t n_layer_ = 0;
+  std::vector<bool> routed_q4_candidate_;
+  std::vector<bool> routed_q4_active_;
+  std::vector<bool> routed_q5_candidate_;
+  std::vector<bool> routed_q5_active_;
+  std::vector<bool> routed_iq4_candidate_;
+  std::vector<bool> routed_iq4_active_;
   // Largest expert count any layer carries, which is the stride of route_table_.
   uint32_t n_expert_ = 0;
 
@@ -475,6 +501,13 @@ class Engine {
   double prof_router_gpu_seconds_ = 0.0;
   double prof_moe_gpu_seconds_ = 0.0;
   double prof_head_gpu_seconds_ = 0.0;
+  double prof_v3_ple_seconds_ = 0.0;
+  double prof_v3_attn_mix_seconds_ = 0.0;
+  double prof_v3_attn_layer_seconds_ = 0.0;
+  double prof_v3_attn_forward_seconds_ = 0.0;
+  double prof_v3_attn_combine_seconds_ = 0.0;
+  double prof_v3_attn_moe_seconds_ = 0.0;
+  double prof_v3_dn_range_seconds_ = 0.0;
   double gather_seconds_ = 0.0;
   double moe_seconds_ = 0.0;
   double graph_seconds_ = 0.0;

@@ -49,7 +49,31 @@ struct CpuMatvecOp {
 bool cpu_matvec_multi(const CpuMatvecOp* ops, int nops, const float* x,
                       uint64_t cols);
 
+// Group matvec over `count` weight/x pairs sharing one row pool dispatch.
+bool cpu_matvec_group(GGMLType type, const void* w, const uint32_t* w_off,
+                      const void* x, const uint32_t* x_off, uint32_t count,
+                      void* y, uint64_t rows, uint64_t cols);
+
+// Full-row Q4_K matvec on original GGUF row layout using the CPU row pool.
+bool cpu_matvec_q4_full(const void* w, const float* x, float* y,
+                        uint64_t rows, uint64_t cols);
+bool cpu_matvec_qkv_full(const void* wq, GGMLType tq, float* yq, uint64_t nq,
+                         const void* wk, GGMLType tk, float* yk, uint64_t nk,
+                         const void* wv, GGMLType tv, float* yv, uint64_t nv,
+                         const float* x, uint64_t cols);
+
+// Fused hyper-connection Q8_0 projections: down projection followed by the
+// SiLU/scaled low-rank epilogue, and the up projection followed by the
+// sigmoid-gated stream mix.
+bool cpu_hc_down_post(GGMLType type, const void* w, const float* x, float* lo,
+                      uint64_t rows, uint64_t cols, uint32_t n_lo, float scale);
+bool cpu_hc_up_mix(GGMLType type, const void* w, const float* lo, const float* xn,
+                   float* out, uint64_t rows, uint64_t cols, uint32_t hc,
+                   uint32_t n_embd, float scale);
+
 void set_cpu_matvec_threads(int n);
+bool cpu_parallel_run(void (*fn)(void*, int, int), void* arg);
+void cpu_matvec_init();
 void set_cpu_matvec_profile(bool on);
 void cpu_matvec_print_profile();
 void cpu_membw_probe(uint64_t bytes, uint32_t reps);

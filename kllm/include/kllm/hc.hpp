@@ -32,6 +32,8 @@ class HcMix {
   const HcConfig& config() const { return cfg_; }
   bool has_inject() const { return down_inject_ != nullptr; }
   const TensorInfo* norm_tensor() const { return norm_; }
+  const TensorInfo* down_tensor() const { return down_inject_ ? down_inject_ : down_; }
+  const TensorInfo* up_tensor() const { return up_; }
   GGMLType down_type() const { return down_type_; }
   GGMLType up_type() const { return up_type_; }
 

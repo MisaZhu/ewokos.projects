@@ -15,6 +15,7 @@
  *   left drag           orbit the camera
  *   right click         remove the clicked block (blocks above fall down)
  *   mouse wheel         zoom
+ *   two-finger pinch    zoom (touch)
  *   palette / 1-0 keys  pick the block colour
  *   Z / Ctrl+Z          undo, H help, ESC quit
  *
@@ -62,7 +63,9 @@ typedef VkResult (VKAPI_PTR *PFN_vkCreateEwokOSSurfaceVK_t)(
 #define TOWER_H 600
 
 /* ---- world layout -------------------------------------------------------- */
-#define GRID_N   20                 /* cells per side of the buildable grid   */
+#define GRID_N   128                /* cells per side of the buildable grid;
+                                     * wide enough that the whole screen is
+                                     * placeable water, not just the island */
 #define NN       (GRID_N * GRID_N)
 #define MAX_H    8                  /* max floors per cell                    */
 #define FLOOR_H  0.72f              /* world height of one block              */
@@ -220,8 +223,9 @@ static void seed_demo_town(void)
 {
     static const int warm[6] = { 1, 2, 3, 4, 5, 15 };
     int i, j, l, h;
-    for (i = 6; i <= 11; i++) {
-        for (j = 8; j <= 11; j++) {
+    const int O = GRID_N / 2 - 10;   /* keep the demo centred on any grid size */
+    for (i = 6 + O; i <= 11 + O; i++) {
+        for (j = 8 + O; j <= 11 + O; j++) {
             int cell = j * GRID_N + i;
             if (hash01(cell, 9, 4) < 0.18f) continue;   /* gaps -> gardens */
             h = 1 + (int)(hash01(cell, 9, 5) * 3.0f);
@@ -229,22 +233,22 @@ static void seed_demo_town(void)
                 g_blk[cell][l] = (uint8_t)warm[(int)(hash01(cell, l, 6) * 6.0f) % 6];
         }
     }
-    for (i = 6; i <= 10; i++) {                       /* curtain wall row */
-        int cell = 13 * GRID_N + i;
+    for (i = 6 + O; i <= 10 + O; i++) {                 /* curtain wall row */
+        int cell = (13 + O) * GRID_N + i;
         g_blk[cell][0] = 5;                           /* one cream stretch */
         g_blk[cell][1] = g_blk[cell][0];
     }
     for (l = 0; l < 5; l++)                           /* tall towers */
-        g_blk[7 * GRID_N + 14][l] = 10;
+        g_blk[(7 + O) * GRID_N + 14 + O][l] = 10;
     for (l = 0; l < 4; l++)
-        g_blk[13 * GRID_N + 4][l] = 12;
+        g_blk[(13 + O) * GRID_N + 4 + O][l] = 12;
     for (l = 0; l < 2; l++) {                         /* bridge anchors */
-        g_blk[9 * GRID_N + 12][l] = 5;
-        g_blk[9 * GRID_N + 15][l] = 3;
+        g_blk[(9 + O) * GRID_N + 12 + O][l] = 5;
+        g_blk[(9 + O) * GRID_N + 15 + O][l] = 3;
     }
-    g_blk[9 * GRID_N + 13][1] = 5;                    /* floating spans */
-    g_blk[9 * GRID_N + 14][1] = 5;
-    g_tower_cell = 11 * GRID_N + 15;                  /* standalone tower */
+    g_blk[(9 + O) * GRID_N + 13 + O][1] = 5;           /* floating spans */
+    g_blk[(9 + O) * GRID_N + 14 + O][1] = 5;
+    g_tower_cell = (11 + O) * GRID_N + 15 + O;         /* standalone tower */
     for (l = 0; l < 4; l++)
         g_blk[g_tower_cell][l] = 8;
 }
@@ -274,7 +278,6 @@ static int undo_pop(void)
 
 /* ---- camera -------------------------------------------------------------- */
 static float g_yaw = 40.0f, g_pitch = 33.0f, g_dist = 17.0f;
-static float g_aspect = 1.7778f;   /* last rendered w/h, for the auto-fit */
 static const float g_target[3] = { 0.0f, 1.2f, 0.0f };
 static float g_time = 0.0f;
 
@@ -853,13 +856,18 @@ static void wf_opening(meshb_t *m, const wf_t *w, float xc, float hw,
         mid[0] = (c[0] + d[0]) * 0.5f; mid[1] = (c[1] + d[1]) * 0.5f; mid[2] = (c[2] + d[2]) * 0.5f;
         set_hint(m, mid[0] - cen[0], mid[1] - cen[1], mid[2] - cen[2]);
         emit_quad(m, d, c, b0, a0, frame, seed);
-        /* inner reveal: surround face back to the recessed leaf */
-        wf_pt(w, I[i][0], I[i][1], depth, a0); wf_pt(w, I[j][0], I[j][1], depth, b0);
-        mid[0] = (a[0] + b[0]) * 0.5f; mid[1] = (a[1] + b[1]) * 0.5f; mid[2] = (a[2] + b[2]) * 0.5f;
-        set_hint(m, cen[0] - mid[0], cen[1] - mid[1], cen[2] - mid[2]);
-        m->ao = ao * 0.74f;
-        emit_quad(m, a, b, b0, a0, frame, seed);
-        m->ao = ao;
+        /* inner reveal: surround face back to the recessed leaf.  The bottom
+         * outline edge (i==0) would extrude into a horizontal threshold floor;
+         * a true through-hole (fill==NULL) must stay open underneath, so skip
+         * it there -- an elevated gate opens onto the void, not a sill. */
+        if (fill || i != 0) {
+            wf_pt(w, I[i][0], I[i][1], depth, a0); wf_pt(w, I[j][0], I[j][1], depth, b0);
+            mid[0] = (a[0] + b[0]) * 0.5f; mid[1] = (a[1] + b[1]) * 0.5f; mid[2] = (a[2] + b[2]) * 0.5f;
+            set_hint(m, cen[0] - mid[0], cen[1] - mid[1], cen[2] - mid[2]);
+            m->ao = ao * 0.74f;
+            emit_quad(m, a, b, b0, a0, frame, seed);
+            m->ao = ao;
+        }
     }
 
     /* the recessed leaf, sitting in the shade of its own surround; a NULL
@@ -883,10 +891,13 @@ static void wf_opening(meshb_t *m, const wf_t *w, float xc, float hw,
 }
 
 /* a true through-opening in a wall face: masonry laid around the arch (side
- * strips, head strip and curved spandrels), a proud stone rim whose inner
- * reveals run deep into the wall, and a passage floor.  No leaf: the hole
- * reads straight through to whatever stands behind the wall. */
-static void cut_gate(meshb_t *m, const wf_t *w, float ta, float tb,
+ * strips, head strip and curved spandrels) and a proud stone rim whose inner
+ * reveals run deep into the wall.  No leaf and no floor: the hole reads
+ * straight through to whatever stands behind the wall, so an elevated gate
+ * opens onto the void below rather than a bogus sill.
+ * xa/xb are the trimmed face edges (same convention as build_wall's ta and
+ * len-tb), NOT trim amounts: the right strip runs x1..xb. */
+static void cut_gate(meshb_t *m, const wf_t *w, float xa, float xb,
                      float xc, float hw, float yb, float rise,
                      float course, float blen, float contrast,
                      const float *base, uint32_t seed, float depth)
@@ -895,13 +906,13 @@ static void cut_gate(meshb_t *m, const wf_t *w, float ta, float tb,
     float stone[3] = { 0.80f, 0.76f, 0.68f };
     int s, mode = m->mode;
     m->mode = MESH_REFL;
-    wf_rect(m, w, ta, x0, 0, FLOOR_H, 0, base, seed);
-    wf_rect(m, w, x1, w->len - tb, 0, FLOOR_H, 0, base, seed);
+    wf_rect(m, w, xa, x0, 0, FLOOR_H, 0, base, seed);
+    wf_rect(m, w, x1, xb, 0, FLOOR_H, 0, base, seed);
     wf_rect(m, w, x0, x1, top, FLOOR_H, 0, base, seed);
     m->mode = MESH_MAIN;
-    wf_masonry(m, w, ta, x0, 0, FLOOR_H, 0, 0, course, blen, base, seed,
+    wf_masonry(m, w, xa, x0, 0, FLOOR_H, 0, 0, course, blen, base, seed,
                contrast, 1);
-    wf_masonry(m, w, x1, w->len - tb, 0, FLOOR_H, 0, 0, course, blen, base,
+    wf_masonry(m, w, x1, xb, 0, FLOOR_H, 0, 0, course, blen, base,
                seed + 1, contrast, 1);
     wf_masonry(m, w, x0, x1, top, FLOOR_H, 0, 0, course, blen, base,
                seed + 2, contrast, 1);
@@ -919,16 +930,6 @@ static void cut_gate(meshb_t *m, const wf_t *w, float ta, float tb,
     /* rim + deep inner reveals, empty inside */
     wf_opening(m, w, xc, hw, 0.0f, yb, rise, 0.05f, 0.0f, 0.020f, -depth,
                stone, NULL, seed + 40);
-    /* passage floor running into the tunnel */
-    m->mode = MESH_MAIN;
-    set_hint(m, 0, 1, 0);
-    {
-        float p0[3], p1[3], p2[3], p3[3], fl[3];
-        for (s = 0; s < 3; s++) fl[s] = base[s] * 0.62f;
-        wf_pt(w, x0, 0, 0, p0); wf_pt(w, x1, 0, 0, p1);
-        wf_pt(w, x1, 0, -depth, p2); wf_pt(w, x0, 0, -depth, p3);
-        emit_quad(m, p0, p1, p2, p3, fl, seed + 60);
-    }
     m->mode = mode;
     set_hint(m, w->n[0], 0, w->n[2]);
 }
@@ -1234,6 +1235,8 @@ static void foam_quad(meshb_t *m, const float *a0, const float *b0,
     emit_tri_raw(m, a0, b1, a1, white, none, none, 0.0f, 1.0f, 1.0f);
 }
 
+static int open_struct(int cell, int l);   /* wall-run helper, defined below */
+
 static void build_quay(meshb_t *m)
 {
     const float H = -WATER_Y;                   /* wall height above the water */
@@ -1249,8 +1252,9 @@ static void build_quay(meshb_t *m)
         if (!g_quay[cell]) continue;
         for (d = 0; d < 4; d++) cell_corner(cell, d, &cx[d], &cz[d]);
 
-        /* paved top where no house covers it */
-        if (!g_blk[cell][0]) {
+        /* paved top where no house covers it, or where the ground block is an
+         * open gate/curtain: that passage keeps the quay as its foundation */
+        if (!g_blk[cell][0] || open_struct(cell, 0)) {
             float p[4][3];
             for (d = 0; d < 4; d++) { p[d][0] = cx[d]; p[d][1] = 0; p[d][2] = cz[d]; }
             m->mode = MESH_MAIN;
@@ -2197,6 +2201,78 @@ static int curtain_gate_cell(int cell, int l, int axis)
     return before == (before + after + 1) / 2;
 }
 
+/* an open structure (bridge span or curtain wall) rather than a solid room:
+ * such a cell does not seal the floor of the building it stands on, so the
+ * supporting building keeps its own top plane underneath the passage. */
+static int open_struct(int cell, int l)
+{
+    if (!occupied_at(cell, l)) return 0;
+    if (l > 0 && !g_blk[cell][l - 1] &&
+        ((occupied_at(neighbor(cell, 1), l) && occupied_at(neighbor(cell, 3), l)) ||
+         (occupied_at(neighbor(cell, 0), l) && occupied_at(neighbor(cell, 2), l))))
+        return 1;
+    return wall_run_axis(cell, l) >= 0;
+}
+
+/* round-tower candidacy: a ground-rooted tall stack the hash singles out (or
+ * the forced demo cell).  A candidate keeps its round shaft even when ordinary
+ * blocks attach to it -- those neighbours fuse into the wall via tower_link.
+ * Only when two candidates stand side by side do both give up the round form
+ * and become ordinary merged houses. */
+static int tower_candidate(int cell)
+{
+    int top;
+    if (cell < 0) return 0;
+    top = cell_top(cell);
+    return top >= 3 && cell_lowest(cell) == 0 &&
+           (cell == g_tower_cell || hash01(cell, top, 211) < 0.25f);
+}
+
+static int tower_active(int cell)
+{
+    int d;
+    if (!tower_candidate(cell)) return 0;
+    for (d = 0; d < 4; d++)
+        if (tower_candidate(neighbor(cell, d))) return 0;
+    return 1;
+}
+
+/* a house block attached to a round tower keeps its own facade on the shared
+ * edge; a solid neck in the house colour runs from that edge into the shaft
+ * (its sides tangent to the cylinder, its far face buried inside) so the two
+ * volumes read as one fused building with no gap and no open side. */
+static void tower_link(meshb_t *m, int cell, int l, int dir, int twr,
+                       const float *base)
+{
+    wf_t w;
+    float ax, az, bx, bz, tx, tz, len, xc, d, r = 0.30f;
+    float y0 = l * FLOOR_H, y1 = (l + 1) * FLOOR_H;
+    float ys = (cell_top(twr) + 1) * FLOOR_H + 0.9f * FLOOR_H;
+    int k0 = dir, k1 = (dir + 1) & 3, mode = m->mode;
+
+    if (y0 >= ys) return;
+    if (y1 > ys) y1 = ys;
+    cell_corner(cell, k0, &ax, &az);
+    cell_corner(cell, k1, &bx, &bz);
+    w.e[0] = bx - ax; w.e[1] = 0; w.e[2] = bz - az;
+    len = sqrtf(w.e[0] * w.e[0] + w.e[2] * w.e[2]);
+    if (len < 1e-8f) return;
+    w.e[0] /= len; w.e[2] /= len;
+    w.n[0] = w.e[2]; w.n[1] = 0; w.n[2] = -w.e[0];
+    w.A[0] = ax; w.A[1] = y0; w.A[2] = az;
+    w.y0 = y0; w.len = len; w.h = y1 - y0;
+    cell_center(twr, &tx, &tz);
+    xc = (tx - ax) * w.e[0] + (tz - az) * w.e[2];
+    d  = (tx - ax) * w.n[0] + (tz - az) * w.n[2];
+    if (d < 0.05f) return;
+    if (r > xc) r = xc;
+    if (r > len - xc) r = len - xc;
+    m->mode = MESH_BOTH;
+    wf_box(m, &w, xc - r, xc + r, 0, y1 - y0, 0, d, base,
+           hash3(cell, l * 4 + dir, 733));
+    m->mode = mode;
+}
+
 static void build_town_into(void)
 {
     meshb_t m;
@@ -2217,22 +2293,15 @@ static void build_town_into(void)
             continue;
         }
 
-        /* rare standalone round tower: a ground-rooted stack with no
-         * neighbours becomes a building of its own, not a roof ornament */
-        if (top >= 3 && low == 0 &&
-            (cell == g_tower_cell || hash01(cell, top, 211) < 0.25f)) {
-            int solo = 1, ll;
-            for (ll = low; ll <= top && solo; ll++)
-                if (occupied_at(neighbor(cell, 0), ll) ||
-                    occupied_at(neighbor(cell, 1), ll) ||
-                    occupied_at(neighbor(cell, 2), ll) ||
-                    occupied_at(neighbor(cell, 3), ll)) solo = 0;
-            if (solo) {
-                float rc[3] = { 0.78f, 0.32f, 0.20f };
-                build_tower(&m, cell, g_palette[g_blk[cell][top] - 1],
-                            rc, hash3(cell, top, 217));
-                continue;
-            }
+        /* a ground-rooted tall stack the hash singles out becomes a round
+         * tower of its own.  Ordinary blocks attached to it leave the shaft
+         * intact (they fuse via tower_link); only an adjacent round tower
+         * makes both fall back to ordinary houses. */
+        if (tower_active(cell)) {
+            float rc[3] = { 0.78f, 0.32f, 0.20f };
+            build_tower(&m, cell, g_palette[g_blk[cell][top] - 1],
+                        rc, hash3(cell, top, 217));
+            continue;
         }
 
         for (l = 0; l < MAX_H; l++) {
@@ -2250,25 +2319,42 @@ static void build_town_into(void)
             wr = wall_run_axis(cell, l);
             is_curtain = (wr >= 0 && !is_bridge);
             for (dir = 0; dir < 4; dir++) {
-                int perp, gate;
-                if (occupied_at(neighbor(cell, dir), l)) continue;
+                int perp, gate, nb = neighbor(cell, dir);
+                int nb_tower = occupied_at(nb, l) && tower_active(nb);
+                if (occupied_at(nb, l) && !nb_tower) continue;
                 perp = is_curtain &&
                        (dir == (wr ? 1 : 0) || dir == (wr ? 3 : 2));
-                gate = (perp && l == cell_lowest(cell) &&
-                        curtain_gate_cell(cell, l, wr)) ||
-                       (is_bridge &&
-                        ((dir == 0 || dir == 2) ?
-                         (occupied_at(neighbor(cell, 1), l) &&
-                          occupied_at(neighbor(cell, 3), l)) :
-                         (occupied_at(neighbor(cell, 0), l) &&
-                          occupied_at(neighbor(cell, 2), l))));
+                gate = !nb_tower &&
+                       ((perp && l == cell_lowest(cell) &&
+                         curtain_gate_cell(cell, l, wr)) ||
+                        (is_bridge &&
+                         ((dir == 0 || dir == 2) ?
+                          (occupied_at(neighbor(cell, 1), l) &&
+                           occupied_at(neighbor(cell, 3), l)) :
+                          (occupied_at(neighbor(cell, 0), l) &&
+                           occupied_at(neighbor(cell, 2), l)))));
                 build_wall(&m, cell, l, dir, base, is_bridge, perp, gate);
+                if (nb_tower) tower_link(&m, cell, l, dir, nb, base);
             }
 
             /* roof on every exposed top; bridge tops become walkways */
             if (!occupied_at(cell, l + 1)) {
                 if (is_bridge || is_curtain) build_walkway(&m, cell, l, base);
                 else build_roof(&m, cell, l, base);
+            } else if (open_struct(cell, l + 1)) {
+                /* a gate / bridge stands on this building: keep THIS building's
+                 * top plane as the walkable floor under the passage (a flat
+                 * deck in its own colour, no roof pitch and no railing).  The
+                 * gate itself adds no bottom of its own. */
+                float cx[4], cz[4], p[4][3];
+                float y1 = (l + 1) * FLOOR_H + 0.01f;
+                int k;
+                for (k = 0; k < 4; k++) {
+                    cell_corner(cell, k, &cx[k], &cz[k]);
+                    p[k][0] = cx[k]; p[k][1] = y1; p[k][2] = cz[k];
+                }
+                set_hint(&m, 0, 1, 0);
+                emit_quad(&m, p[0], p[3], p[2], p[1], base, hash3(cell, l, 809));
             }
 
             /* bottom face + stilts under a floating lowest block; the stilts
@@ -2825,7 +2911,6 @@ static void stream_town(uint32_t w, uint32_t h)
     s.h = (float)h;
     s.k = 0.5f * (float)h / VIEW_TAN;
     s.aspect = s.w / s.h;
-    g_aspect = s.aspect;
     s.edge2 = (g_split_edge > 0) ? g_split_edge * g_split_edge : 1e30f;
     s.nbig = s.nsmall = 0;
     s.cap = MAX_VERTS - DYN_OFF;
@@ -2942,62 +3027,9 @@ static pick_t pick_at(int mx, int my, uint32_t w, uint32_t h)
 }
 
 /* ---- town edits ----------------------------------------------------------- */
-/* keep the whole town in frame: after an edit, pull the camera back until
- * every occupied corner (plus spire headroom) projects inside a safe margin.
- * Only ever zooms out -- zooming in stays a manual wheel gesture. */
-static void town_fit_zoom(void)
-{
-    float minx = 1e9f, maxx = -1e9f, minz = 1e9f, maxz = -1e9f, maxy = 0;
-    float pts[8][3], ylo = WATER_Y - 0.4f;
-    int cell, l, k, i, it, any = 0;
-    for (cell = 0; cell < GRID_N * GRID_N; cell++)
-        for (l = 0; l < MAX_H; l++) {
-            float top;
-            if (!g_blk[cell][l]) continue;
-            any = 1;
-            for (k = 0; k < 4; k++) {
-                float x, z;
-                cell_corner(cell, k, &x, &z);
-                if (x < minx) minx = x;
-                if (x > maxx) maxx = x;
-                if (z < minz) minz = z;
-                if (z > maxz) maxz = z;
-            }
-            top = (l + 1) * FLOOR_H + 1.8f;   /* roofs / spires above the deck */
-            if (top > maxy) maxy = top;
-        }
-    if (!any) return;
-    minx -= 0.4f; maxx += 0.4f; minz -= 0.4f; maxz += 0.4f;  /* eaves overhang */
-    for (i = 0; i < 8; i++) {
-        pts[i][0] = (i & 1) ? maxx : minx;
-        pts[i][1] = (i & 2) ? maxy : ylo;
-        pts[i][2] = (i & 4) ? maxz : minz;
-    }
-    for (it = 0; it < 24; it++) {
-        float worst = 0;
-        camera_basis();
-        for (i = 0; i < 8; i++) {
-            float d[3], ex, ey, ez, r;
-            for (k = 0; k < 3; k++) d[k] = pts[i][k] - g_eye[k];
-            ex = d[0] * g_side[0] + d[1] * g_side[1] + d[2] * g_side[2];
-            ey = d[0] * g_up[0] + d[1] * g_up[1] + d[2] * g_up[2];
-            ez = d[0] * g_fwd[0] + d[1] * g_fwd[1] + d[2] * g_fwd[2];
-            if (ez < 0.5f) { worst = 2.0f; break; }
-            r = fabsf(ex / (ez * VIEW_TAN * g_aspect)) / 0.90f;
-            if (r < fabsf(ey / (ez * VIEW_TAN)) / 0.84f)
-                r = fabsf(ey / (ez * VIEW_TAN)) / 0.84f;
-            if (r > worst) worst = r;
-        }
-        if (worst <= 1.0f) break;
-        g_dist *= 1.0f + (worst - 1.0f) * 0.85f + 0.005f;
-        if (g_dist > 80.0f) { g_dist = 80.0f; break; }
-    }
-}
-
 static void town_changed(void)
 {
     build_town_into();
-    town_fit_zoom();
 }
 
 static void do_place(void)
@@ -3606,7 +3638,6 @@ static void recreate_swapchain(uint32_t w, uint32_t h)
         printf("towerbuilder: mesh arrays failed\n"); return -1;
     }
     build_town_into();
-    town_fit_zoom();
 
     memset(&ub, 0, sizeof(ub));
     ub.binding = 0;
@@ -3975,6 +4006,75 @@ static void refresh_hover(void)
     }
 }
 
+/* two-finger pinch zoom.  XEVT_TOUCH_MT frames carry contact EDGES only (a
+ * stationary finger is absent), so track the live contacts here; the two
+ * lowest down ids drive the zoom, same pair rule as xterm's font pinch.
+ * A single finger stays on the synthetic mouse path (tap / orbit). */
+static struct { bool down; int32_t x, y; } g_mt[X_TOUCH_MAX];
+static int g_mt_active = 0;
+static bool g_pinching = false;
+static uint32_t g_pinch_a = 0, g_pinch_b = 0;
+static float g_pinch_dist0 = 0;   /* finger distance when the pinch began */
+static float g_pinch_cam0 = 0;    /* camera distance when the pinch began */
+
+static void on_touch_mt(xwin_t *xwin, xevent_t *ev)
+{
+    int n = ev->state, i, active = 0, ida = -1, idb = -1;
+    gpos_t pa, pb;
+    float dx, dy, dist;
+    if (n < 0) n = 0;
+    if (n > X_TOUCH_MAX) n = X_TOUCH_MAX;
+    for (i = 0; i < n; i++) {
+        const touch_evt_t *t = &ev->value.touch.touchs[i];
+        if (t->id >= X_TOUCH_MAX) continue;
+        if (t->state == TOUCH_STATE_RELEASE || t->state == TOUCH_STATE_CANCEL) {
+            g_mt[t->id].down = false;
+        }
+        else {
+            g_mt[t->id].down = true;
+            g_mt[t->id].x = t->x;
+            g_mt[t->id].y = t->y;
+        }
+    }
+    for (i = 0; i < X_TOUCH_MAX; i++) {
+        if (!g_mt[i].down) continue;
+        active++;
+        if (ida < 0) ida = i;
+        else if (idb < 0) idb = i;
+    }
+    g_mt_active = active;
+    if (idb < 0) {
+        g_pinching = false;
+        return;
+    }
+    /* second finger landed: a pinch, not an orbit -- drop any live drag */
+    g_orbiting = false;
+    g_drag_live = false;
+
+    pa = xwin_get_inside_pos(xwin, g_mt[ida].x, g_mt[ida].y);
+    pb = xwin_get_inside_pos(xwin, g_mt[idb].x, g_mt[idb].y);
+    dx = (float)(pa.x - pb.x);
+    dy = (float)(pa.y - pb.y);
+    dist = sqrtf(dx * dx + dy * dy);
+    if (dist < 32.0f) dist = 32.0f;   /* fingers on top of each other: no divide blow-up */
+
+    if (!g_pinching || g_pinch_a != (uint32_t)ida || g_pinch_b != (uint32_t)idb) {
+        /* a new pair of fingers: the zoom is measured from here */
+        g_pinching = true;
+        g_pinch_a = (uint32_t)ida;
+        g_pinch_b = (uint32_t)idb;
+        g_pinch_dist0 = dist;
+        g_pinch_cam0 = g_dist;
+        return;
+    }
+    /* spread zooms in, pinch zooms out -- same distance range as the wheel */
+    g_dist = g_pinch_cam0 * g_pinch_dist0 / dist;
+    if (g_dist < 6) g_dist = 6;
+    if (g_dist > 80) g_dist = 80;
+    refresh_hover();
+    repaint_soon(xwin);
+}
+
 static void on_event(xwin_t *xwin, xevent_t *ev)
 {
     if (g_nohud) {
@@ -3985,6 +4085,10 @@ static void on_event(xwin_t *xwin, xevent_t *ev)
     }
     ImGuiIO &io = ImGui::GetIO();
 
+    if (ev->type == XEVT_TOUCH_MT) {
+        on_touch_mt(xwin, ev);
+        return;
+    }
     if (ev->type == XEVT_IM) {
         int key = ev->value.im.value;
         int32_t state = ev->state;
@@ -4049,7 +4153,8 @@ static void on_event(xwin_t *xwin, xevent_t *ev)
                 rebuild_hover();   /* ghost appears on press, even without motion */
             }
             else if (state == MOUSE_STATE_CLICK && !g_press_on_ui &&
-                     !g_orbiting && !g_drag_live && !g_ui_release) {
+                     !g_orbiting && !g_drag_live && !g_ui_release &&
+                     g_mt_active < 2) {
                 refresh_hover();
                 do_place();
                 refresh_hover();
@@ -4084,8 +4189,10 @@ static void on_event(xwin_t *xwin, xevent_t *ev)
         /* motion events may carry button NONE (xmouse promotes the state but
          * not the button), so the held latch decides which button drags.  A
          * stale DRAG backlog arriving after UP sees the latch clear and is
-         * ignored: the camera must stop the instant the button is released */
-        if (state == MOUSE_STATE_DRAG && mouse_buttons[0] && !g_press_on_ui) {
+         * ignored: the camera must stop the instant the button is released.
+         * Two live contacts mean a pinch owns the gesture, not an orbit. */
+        if (state == MOUSE_STATE_DRAG && mouse_buttons[0] && !g_press_on_ui &&
+            g_mt_active < 2) {
             int dx = pos.x - g_press_mx, dy = pos.y - g_press_my;
             if (!g_orbiting && dx * dx + dy * dy > 25) {
                 g_orbiting = true;
@@ -4281,7 +4388,7 @@ static void process_imgui_frame(void)
         ImGui::TextUnformatted("Left click water: place a block");
         ImGui::TextUnformatted("Click a roof: stack a floor on top");
         ImGui::TextUnformatted("Click a wall: extend sideways at that floor");
-        ImGui::TextUnformatted("Left drag: orbit camera   Wheel: zoom");
+        ImGui::TextUnformatted("Left drag: orbit   Wheel / pinch: zoom");
         ImGui::TextUnformatted("Right click: remove (blocks above fall)");
         ImGui::TextUnformatted("Palette / 1-0: colour   Z: undo   H: help");
         ImGui::TextUnformatted("ESC: quit");
@@ -4369,6 +4476,8 @@ int main(int argc, char *argv[])
             if (strcmp(argv[a], "--demo") == 0) seed_demo_town();
             /* stream tuning: keep back faces / set the split length (0 = off) */
             if (strcmp(argv[a], "--nocull") == 0) g_cull = 0;
+            /* --cpu: force the software rasteriser (A/B against the GPU path) */
+            if (strcmp(argv[a], "--cpu") == 0) setenv("EWOK_VULKAN_CPU", "1", 1);
             if (strncmp(argv[a], "--edge=", 7) == 0) g_split_edge = (float)atof(argv[a] + 7);
             if (strncmp(argv[a], "--backdist=", 11) == 0) g_back_dist = (float)atof(argv[a] + 11);
             /* --cam=yaw,pitch,dist: start from a given viewpoint */

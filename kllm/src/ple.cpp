@@ -10,6 +10,9 @@
 #include "kllm/ops.hpp"
 #include "kllm/mufu.hpp"
 #include "kllm/quant.hpp"
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 namespace kllm {
 
@@ -25,11 +28,48 @@ constexpr int kWarp = 32;
 // the posted partials. A double accumulation is not this sum.
 constexpr int kReduceBlock = 512;
 
+
+// Results are canonical FTZ floats; inputs to these helpers are either raw
+// model activations/weights (finite normals) or outputs of another helper.
+inline float fast_add_ftz(float a, float b) {
+  const float r = a + b;
+  const uint32_t u = mufu::to_bits(r);
+  if (__builtin_expect((u & 0x7F800000u) == 0u, 0))
+    return mufu::from_bits(u & 0x80000000u);
+  if (__builtin_expect((u & 0x7FFFFFFFu) > 0x7F800000u, 0))
+    return mufu::from_bits(0x7FFFFFFFu);
+  return r;
+}
+
+inline float fast_mul_ftz(float a, float b) {
+  const float r = a * b;
+  const uint32_t u = mufu::to_bits(r);
+  if (__builtin_expect((u & 0x7F800000u) == 0u, 0))
+    return mufu::from_bits(u & 0x80000000u);
+  if (__builtin_expect((u & 0x7FFFFFFFu) > 0x7F800000u, 0))
+    return mufu::from_bits(0x7FFFFFFFu);
+  return r;
+}
+
+inline float fast_fma_ftz(float a, float b, float c) {
+  const float r = std::fmaf(a, b, c);
+  const uint32_t u = mufu::to_bits(r);
+  if (__builtin_expect((u & 0x7F800000u) == 0u, 0))
+    return mufu::from_bits(u & 0x80000000u);
+  if (__builtin_expect((u & 0x7FFFFFFFu) > 0x7F800000u, 0))
+    return mufu::from_bits(0x7FFFFFFFu);
+  return r;
+}
+
 void warp_butterfly_sum(float* lane) {
   for (int off = kWarp / 2; off > 0; off >>= 1) {
-    float snap[kWarp];
-    std::memcpy(snap, lane, sizeof snap);
-    for (int i = 0; i < kWarp; ++i) lane[i] = mufu::fadd(lane[i], snap[i ^ off]);
+    for (int i = 0; i < kWarp; ++i) {
+      if ((i & off) == 0) {
+        const float s = fast_add_ftz(lane[i], lane[i | off]);
+        lane[i] = s;
+        lane[i | off] = s;
+      }
+    }
   }
 }
 
@@ -40,10 +80,10 @@ void warp_butterfly_sum(float* lane) {
 // products and the partials in a different order.
 float mmvf_dot(const float* w, const float* y, uint32_t ncols) {
   if (ncols == 4) {
-    const float lo = mufu::fma_f(w[1], y[1], mufu::fma_f(w[0], y[0], 0.0f));
-    const float hi = mufu::fma_f(w[3], y[3], mufu::fma_f(w[2], y[2], 0.0f));
+    const float lo = fast_fma_ftz(w[1], y[1], fast_fma_ftz(w[0], y[0], 0.0f));
+    const float hi = fast_fma_ftz(w[3], y[3], fast_fma_ftz(w[2], y[2], 0.0f));
     // Empty reduction lanes canonicalize signed zero.
-    return mufu::fadd(mufu::fadd(mufu::fadd(lo, 0.0f), mufu::fadd(hi, 0.0f)), 0.0f);
+    return fast_add_ftz(fast_add_ftz(fast_add_ftz(lo, 0.0f), fast_add_ftz(hi, 0.0f)), 0.0f);
   }
   // launch_mul_mat_vec_f_cuda's block-size ladder.
   int block = kWarp;
@@ -79,22 +119,32 @@ float mmvf_dot(const float* w, const float* y, uint32_t ncols) {
 float ggml_reduce_row(const float* x, uint32_t ncols) {
   float posted[kWarp] = {0.0f};
   const int n_warps = kReduceBlock / kWarp;
+  const int n = static_cast<int>(ncols);
   for (int w = 0; w < n_warps; ++w) {
     float lane[kWarp];
     for (int l = 0; l < kWarp; ++l) {
       const int tid = w * kWarp + l;
-      float sum_temp[8] = {0.0f};
-      for (int i = tid; i < static_cast<int>(ncols);) {
-        float temp[8];
-        for (int j = 0; j < 8; ++j) {
-          temp[j] = i < static_cast<int>(ncols) ? x[i] : 0.0f;
-          i += kReduceBlock;
+      float lane_sum = 0.0f;
+      if (tid < n) {
+        float sum_temp[8];
+        int cnt = 0;
+        int i = tid;
+        for (int j = 0; j < 8; ++j, i += kReduceBlock) {
+          if (i >= n) break;
+          sum_temp[j] = fast_add_ftz(0.0f, x[i]);
+          cnt = j + 1;
         }
-        for (int j = 0; j < 8; ++j) sum_temp[j] = mufu::fadd(sum_temp[j], temp[j]);
+        // Extra 8-wide batches only exist for rows wider than 4096.
+        while (i < n) {
+          for (int j = 0; j < 8; ++j, i += kReduceBlock) {
+            const float v = i < n ? x[i] : 0.0f;
+            sum_temp[j] = fast_add_ftz(sum_temp[j], v);
+          }
+        }
+        for (int j = 0; j < cnt; ++j) lane_sum = fast_add_ftz(lane_sum, sum_temp[j]);
+        if (mufu::to_bits(lane_sum) == 0x80000000u) lane_sum = 0.0f;
       }
-      float s = 0.0f;
-      for (int j = 0; j < 8; ++j) s = mufu::fadd(s, sum_temp[j]);
-      lane[l] = s;
+      lane[l] = lane_sum;
     }
     warp_butterfly_sum(lane);
     posted[w] = lane[0];
@@ -266,7 +316,78 @@ PleLayer::PleLayer(const GGUFSet& set, const WeightStore& store, uint32_t layer,
   if (!rowbuf_) throw std::bad_alloc();
 }
 
-PleLayer::~PleLayer() { WeightStore::free_aligned(rowbuf_); }
+PleLayer::~PleLayer() {
+  wait_table_cache();
+  for (uint8_t* p : table_cache_chunks_) WeightStore::free_aligned(p);
+  table_cache_chunks_.clear();
+  WeightStore::free_aligned(rowbuf_);
+}
+
+void PleLayer::start_table_cache() {
+  if (table_ == nullptr || store_ == nullptr || store_->mapped()) return;
+  int expected = 0;
+  if (!table_cache_state_.compare_exchange_strong(expected, 1)) return;
+  table_cache_total_rows_ = table_->dims.size() >= 2 ? table_->dims[1] : 0;
+  table_cache_chunk_rows_ = 4000000ull;
+  if (row_bytes_ == 0 || table_cache_total_rows_ == 0) {
+    table_cache_state_.store(3, std::memory_order_release);
+    return;
+  }
+  table_cache_thread_ = std::thread([this]() {
+    try {
+      const uint64_t n_chunks =
+          (table_cache_total_rows_ + table_cache_chunk_rows_ - 1) / table_cache_chunk_rows_;
+      table_cache_chunks_.assign(static_cast<size_t>(n_chunks), nullptr);
+      const uint64_t chunk = 16ull << 20;
+      for (uint64_t c = 0; c < n_chunks; ++c) {
+        const uint64_t row0 = c * table_cache_chunk_rows_;
+        const uint64_t nr = std::min<uint64_t>(table_cache_chunk_rows_,
+                                               table_cache_total_rows_ - row0);
+        const uint64_t chunk_bytes = nr * row_bytes_;
+        uint8_t* buf = static_cast<uint8_t*>(WeightStore::alloc_aligned(chunk_bytes));
+        if (buf == nullptr) throw std::bad_alloc();
+        table_cache_chunks_[static_cast<size_t>(c)] = buf;
+        const uint64_t file_off = table_->file_offset + row0 * row_bytes_;
+        for (uint64_t off = 0; off < chunk_bytes; off += chunk) {
+          const uint64_t n = std::min<uint64_t>(chunk, chunk_bytes - off);
+          store_->read(table_->shard, file_off + off, n, buf + off);
+        }
+      }
+      table_cache_state_.store(2, std::memory_order_release);
+    } catch (...) {
+      for (uint8_t* p : table_cache_chunks_) {
+        if (p != nullptr) WeightStore::free_aligned(p);
+      }
+      table_cache_chunks_.clear();
+      table_cache_state_.store(3, std::memory_order_release);
+    }
+  });
+}
+
+void PleLayer::wait_table_cache() {
+  if (table_cache_thread_.joinable()) table_cache_thread_.join();
+}
+
+void PleLayer::prefetch_rows(Prefetcher& pre, const uint32_t* rows) const {
+  if (rows_prefetched_) {
+    pre.wait_idle();
+    rows_prefetched_ = false;
+  }
+  if (table_cache_state_.load(std::memory_order_acquire) == 2 &&
+      !table_cache_chunks_.empty()) {
+    return;
+  }
+  const uint32_t n_heads = cfg_.n_heads();
+  std::vector<ExpertRange> ranges(n_heads);
+  for (uint32_t h = 0; h < n_heads; ++h) {
+    ExpertRange& r = ranges[h];
+    r.shard = table_->shard;
+    r.file_offset = table_->file_offset + rows[h] * row_bytes_;
+    r.nbytes = row_bytes_;
+  }
+  pre.submit_rows(ranges.data(), rowbuf_, row_bytes_, n_heads);
+  rows_prefetched_ = true;
+}
 
 namespace {
 // KLLM_PLE_TRACE=1 prints the first few values of every PLE stage, in the same
@@ -368,14 +489,31 @@ bool PleLayer::prepare_table_device(Backend& be) const {
 
 void PleLayer::fetch_embedding(Prefetcher& pre, const uint32_t* rows, float* emb) const {
   const uint32_t n_heads = cfg_.n_heads();
-  std::vector<ExpertRange> ranges(n_heads);
-  for (uint32_t h = 0; h < n_heads; ++h) {
-    ExpertRange& r = ranges[h];
-    r.shard = table_->shard;
-    r.file_offset = table_->file_offset + rows[h] * row_bytes_;
-    r.nbytes = row_bytes_;
+  bool rows_ready = false;
+  if (rows_prefetched_) {
+    pre.wait_idle();
+    rows_prefetched_ = false;
+    rows_ready = true;
   }
-  pre.read_rows(ranges.data(), rowbuf_, row_bytes_, n_heads);
+  if (table_cache_state_.load(std::memory_order_acquire) == 2 &&
+      !table_cache_chunks_.empty()) {
+    for (uint32_t h = 0; h < cfg_.n_heads(); ++h) {
+      const uint64_t row = rows[h];
+      const uint64_t c = row / table_cache_chunk_rows_;
+      const uint64_t r = row % table_cache_chunk_rows_;
+      std::memcpy(rowbuf_ + static_cast<size_t>(h) * row_bytes_,
+                  table_cache_chunks_[static_cast<size_t>(c)] + r * row_bytes_, row_bytes_);
+    }
+  } else if (!rows_ready) {
+    std::vector<ExpertRange> ranges(n_heads);
+    for (uint32_t h = 0; h < n_heads; ++h) {
+      ExpertRange& r = ranges[h];
+      r.shard = table_->shard;
+      r.file_offset = table_->file_offset + rows[h] * row_bytes_;
+      r.nbytes = row_bytes_;
+    }
+    pre.read_rows(ranges.data(), rowbuf_, row_bytes_, n_heads);
+  }
   for (uint32_t h = 0; h < cfg_.n_heads(); ++h) {
     dequantize(table_->type, rowbuf_ + h * row_bytes_, emb + h * cfg_.head_dim, cfg_.head_dim);
   }
@@ -389,8 +527,19 @@ void PleLayer::forward(Backend& be, TensorCache& cache, Prefetcher& pre, const u
   ple_trace("emb", emb.data(), emb.size());
   be.copy_to_device_async(s.dx->data(), emb.data(), emb.size() * sizeof(float));
   const auto* dx = static_cast<const float*>(s.dx->data());
-  be.matvec_device(key_type_, cache.get(be, *key_), dx, s.key->data(), cfg_.hc_dim(), cfg_.n_embd);
-  be.matvec_device(value_type_, cache.get(be, *value_), dx, s.value->data(), cfg_.n_embd, cfg_.n_embd);
+  bool kv_fused = false;
+  if (key_type_ == value_type_) {
+    kv_fused = be.matvec_fused3(
+        key_type_, cache.get(be, *key_), s.key->data(), cfg_.hc_dim(),
+        cache.get(be, *value_), s.value->data(), cfg_.n_embd,
+        nullptr, nullptr, 0, dx, cfg_.n_embd);
+  }
+  if (!kv_fused) {
+    be.matvec_device(key_type_, cache.get(be, *key_), dx, s.key->data(), cfg_.hc_dim(),
+                     cfg_.n_embd);
+    be.matvec_device(value_type_, cache.get(be, *value_), dx, s.value->data(), cfg_.n_embd,
+                     cfg_.n_embd);
+  }
   forward_projected(be, cache, static_cast<const float*>(s.key->data()),
                     static_cast<const float*>(s.value->data()), hidden, st);
 }
@@ -583,6 +732,87 @@ void PleLayer::forward_device_projected(Backend& be, TensorCache& cache, const f
                   static_cast<float*>(st.conv_dev->data()), cfg_.hc_dim(), cfg_.ngram_size, 1u);
 }
 
+struct PleConvJob {
+  const float* conv1d;
+  float* conv;
+  const float* normed;
+  const float* gated;
+  float* hidden;
+  uint32_t channels;
+  uint32_t K;
+  uint32_t dil;
+  uint32_t hist;
+};
+
+static void ple_conv_worker(void* vp, int tid, int nthreads) {
+  const PleConvJob* j = static_cast<const PleConvJob*>(vp);
+  const uint32_t nt = static_cast<uint32_t>(nthreads);
+  const uint32_t utid = static_cast<uint32_t>(tid);
+  const uint32_t c0 = j->channels * utid / nt;
+  const uint32_t c1 = j->channels * (utid + 1) / nt;
+  float win_x[32];
+  #pragma GCC unroll 2
+  for (uint32_t c = c0; c < c1; ++c) {
+    const float* w = j->conv1d + static_cast<size_t>(c) * j->K;
+    float* win = j->conv + static_cast<size_t>(c) * j->hist;
+    for (uint32_t k = 0; k < j->K; ++k) {
+      const uint32_t jj = j->hist - (j->K - 1 - k) * j->dil;
+      win_x[k] = (jj == j->hist) ? j->normed[c] : win[jj];
+    }
+    const float sum = mmvf_dot(w, win_x, j->K);
+    const float conv = mufu::div_f(sum, mufu::fadd(1.0f, mufu::exp_f(-sum)));
+    for (uint32_t t = 0; t + 1 < j->hist; ++t) win[t] = win[t + 1];
+    win[j->hist - 1] = j->normed[c];
+    j->hidden[c] += j->gated[c] + conv;
+  }
+}
+
+struct PleProdJob {
+  const float* kn;
+  const float* qn;
+  float* prod;
+  float* sc;
+  uint32_t hc;
+  uint32_t n;
+  float inv_sqrt;
+};
+
+static void ple_prod_worker(void* vp, int tid, int nthreads) {
+  const PleProdJob* j = static_cast<const PleProdJob*>(vp);
+  const uint32_t nt = static_cast<uint32_t>(nthreads);
+  for (uint32_t c = static_cast<uint32_t>(tid); c < j->hc; c += nt) {
+    const float* kn = j->kn + static_cast<size_t>(c) * j->n;
+    const float* qn = j->qn + static_cast<size_t>(c) * j->n;
+    float* p = j->prod + static_cast<size_t>(c) * j->n;
+    for (uint32_t i = 0; i < j->n; ++i) p[i] = fast_mul_ftz(kn[i], qn[i]);
+    const float row = ggml_reduce_row(p, j->n);
+    j->sc[c] = mufu::fmul(row, j->inv_sqrt);
+  }
+}
+
+#if defined(__aarch64__)
+static inline void ple_mul_ftz_neon(const float* src, float* dst, float gv, uint32_t n) {
+  const float32x4_t vg = vdupq_n_f32(gv);
+  const uint32x4_t mask_abs = vdupq_n_u32(0x7fffffffu);
+  const uint32x4_t inf = vdupq_n_u32(0x7f800000u);
+  const uint32x4_t zero = vdupq_n_u32(0u);
+  uint32_t i = 0;
+  for (; i + 4 <= n; i += 4) {
+    const float32x4_t r = vmulq_f32(vld1q_f32(src + i), vg);
+    const uint32x4_t u = vreinterpretq_u32_f32(r);
+    const uint32x4_t absu = vandq_u32(u, mask_abs);
+    const uint32x4_t e = vandq_u32(absu, inf);
+    const uint32x4_t bad = vorrq_u32(vceqq_u32(e, zero), vcgtq_u32(absu, inf));
+    if (vmaxvq_u32(bad) != 0u) {
+      for (uint32_t j = 0; j < 4; ++j) dst[i + j] = fast_mul_ftz(src[i + j], gv);
+    } else {
+      vst1q_f32(dst + i, r);
+    }
+  }
+  for (; i < n; ++i) dst[i] = fast_mul_ftz(src[i], gv);
+}
+#endif
+
 void PleLayer::forward_projected(Backend& be, TensorCache& cache, const float* key,
                                  const float* projected_value, float* hidden, PleState& st) const {
   const uint32_t hc = cfg_.hc;
@@ -600,37 +830,87 @@ void PleLayer::forward_projected(Backend& be, TensorCache& cache, const float* k
     throw std::runtime_error("PLE state has the wrong size");
   }
   Scratch& s = scratch_;
-  std::vector<float> value(n_embd);
-  std::vector<float> kn(hc_dim), qn(hc_dim), gated(hc_dim), normed(hc_dim);
-  be.copy_to_host_async(value.data(), projected_value, value.size() * sizeof(float));
-  be.rms_norm_grouped(key, static_cast<const float*>(cache.get(be, *norm_key_)),
-                      static_cast<float*>(s.ny->data()), hc, n_embd, cfg_.eps, hc);
-  be.copy_to_host_async(kn.data(), s.ny->data(), kn.size() * sizeof(float));
-  const float* hin = hidden;
-  if (!be.is_device_addressable(hidden)) {
-    be.copy_to_device_async(s.nx->data(), hidden, static_cast<size_t>(hc_dim) * sizeof(float));
-    hin = static_cast<const float*>(s.nx->data());
+  const bool direct = be.kind() == DeviceKind::Cpu &&
+                      be.is_device_addressable(key) &&
+                      be.is_device_addressable(projected_value) &&
+                      be.is_device_addressable(hidden);
+  std::vector<float> value_store, kn_store, qn_store, gated_store, normed_store, prod_store;
+  const float* value_p = nullptr;
+  const float* kn_p = nullptr;
+  const float* qn_p = nullptr;
+  float* gated_p = nullptr;
+  const float* normed_p = nullptr;
+  float* prod_p = nullptr;
+  if (direct) {
+    const float* hin = hidden;
+    be.rms_norm_grouped(key, static_cast<const float*>(cache.get(be, *norm_key_)),
+                        static_cast<float*>(s.ny->data()), hc, n_embd, cfg_.eps, hc);
+    kn_p = static_cast<const float*>(s.ny->data());
+    be.rms_norm_grouped(hin, static_cast<const float*>(cache.get(be, *norm_query_)),
+                        static_cast<float*>(s.nx->data()), hc, n_embd, cfg_.eps, hc);
+    qn_p = static_cast<const float*>(s.nx->data());
+    value_p = projected_value;
+    prod_p = static_cast<float*>(s.dx->data());
+  } else {
+    if (s.h_value.size() != n_embd) s.h_value.assign(n_embd, 0.0f);
+    if (s.h_kn.size() != hc_dim) s.h_kn.assign(hc_dim, 0.0f);
+    if (s.h_qn.size() != hc_dim) s.h_qn.assign(hc_dim, 0.0f);
+    if (s.h_gated.size() != hc_dim) s.h_gated.assign(hc_dim, 0.0f);
+    if (s.h_normed.size() != hc_dim) s.h_normed.assign(hc_dim, 0.0f);
+    value_store.resize(n_embd);
+    kn_store.resize(hc_dim);
+    qn_store.resize(hc_dim);
+    gated_store.resize(hc_dim);
+    normed_store.resize(hc_dim);
+    prod_store.resize(n_embd);
+    be.copy_to_host_async(value_store.data(), projected_value,
+                          value_store.size() * sizeof(float));
+    be.rms_norm_grouped(key, static_cast<const float*>(cache.get(be, *norm_key_)),
+                        static_cast<float*>(s.ny->data()), hc, n_embd, cfg_.eps, hc);
+    be.copy_to_host_async(kn_store.data(), s.ny->data(), kn_store.size() * sizeof(float));
+    const float* hin = hidden;
+    if (!be.is_device_addressable(hidden)) {
+      be.copy_to_device_async(s.nx->data(), hidden, static_cast<size_t>(hc_dim) * sizeof(float));
+      hin = static_cast<const float*>(s.nx->data());
+    }
+    be.rms_norm_grouped(hin, static_cast<const float*>(cache.get(be, *norm_query_)),
+                        static_cast<float*>(s.ny->data()), hc, n_embd, cfg_.eps, hc);
+    be.copy_to_host_async(qn_store.data(), s.ny->data(), qn_store.size() * sizeof(float));
+    be.set_sync_tag("ple key/value");
+    be.synchronize();
+    value_p = value_store.data();
+    kn_p = kn_store.data();
+    qn_p = qn_store.data();
+    gated_p = gated_store.data();
+    normed_p = normed_store.data();
+    prod_p = prod_store.data();
   }
-  be.rms_norm_grouped(hin, static_cast<const float*>(cache.get(be, *norm_query_)),
-                      static_cast<float*>(s.ny->data()), hc, n_embd, cfg_.eps, hc);
-  be.copy_to_host_async(qn.data(), s.ny->data(), qn.size() * sizeof(float));
-  be.set_sync_tag("ple key/value");
-  be.synchronize();
-  ple_trace("key", kn.data(), kn.size());
-  ple_trace("query", qn.data(), qn.size());
+  ple_trace("key", kn_p, hc_dim);
+  ple_trace("query", qn_p, hc_dim);
 
   const float inv_sqrt = 1.0f / std::sqrt(static_cast<float>(n_embd));
-  std::vector<float> sc_v(hc), g_v(hc), prod(n_embd);
-  for (uint32_t c = 0; c < hc; ++c) {
-    // ggml builds mul(key, query) as its own kernel, so every product is
-    // rounded before sum_rows sees it; the reduction topology is the one above.
-    for (uint32_t i = 0; i < n_embd; ++i) {
-      prod[i] = mufu::fmul(kn[c * n_embd + i], qn[c * n_embd + i]);
+  std::vector<float> sc_v(hc), g_v(hc);
+  bool prod_done = false;
+#if defined(__aarch64__) && defined(__ARM_FEATURE_DOTPROD)
+  if (direct && std::getenv("KLLM_PLE_TRACE") == nullptr) {
+    const size_t need = static_cast<size_t>(hc) * n_embd;
+    if (s.prod_buf.size() < need) s.prod_buf.resize(need);
+    PleProdJob job{kn_p, qn_p, s.prod_buf.data(), sc_v.data(), hc, n_embd, inv_sqrt};
+    if (cpu_parallel_run(&ple_prod_worker, &job)) prod_done = true;
+  }
+#endif
+  if (!prod_done) {
+    for (uint32_t c = 0; c < hc; ++c) {
+      // ggml builds mul(key, query) as its own kernel, so every product is
+      // rounded before sum_rows sees it; the reduction topology is the one above.
+      for (uint32_t i = 0; i < n_embd; ++i) {
+        prod_p[i] = fast_mul_ftz(kn_p[c * n_embd + i], qn_p[c * n_embd + i]);
+      }
+      if (c == 3) ple_trace("prod", prod_p, n_embd);
+      const float row = ggml_reduce_row(prod_p, n_embd);
+      if (c == 3) ple_trace("row", &row, 1);
+      sc_v[c] = mufu::fmul(row, inv_sqrt);
     }
-    if (c == 3) ple_trace("prod", prod.data(), prod.size());
-    const float row = ggml_reduce_row(prod.data(), n_embd);
-    if (c == 3) ple_trace("row", &row, 1);
-    sc_v[c] = mufu::fmul(row, inv_sqrt);
   }
   if (!be.ple_gate(sc_v.data(), g_v.data(), hc)) {
     for (uint32_t c = 0; c < hc; ++c) {
@@ -641,48 +921,51 @@ void PleLayer::forward_projected(Backend& be, TensorCache& cache, const float* k
       g_v[c] = mufu::div_f(1.0f, mufu::fadd(1.0f, mufu::exp_f(mufu::fsub(0.0f, arg))));
     }
   }
+  if (direct) {
+    gated_p = static_cast<float*>(s.nx->data());
+  }
   for (uint32_t c = 0; c < hc; ++c) {
-    for (uint32_t i = 0; i < n_embd; ++i) {
-      gated[c * n_embd + i] = mufu::fmul(value[i], g_v[c]);
-    }
+    const float gv = g_v[c];
+    float* dst = gated_p + static_cast<size_t>(c) * n_embd;
+#if defined(__aarch64__)
+    ple_mul_ftz_neon(value_p, dst, gv, n_embd);
+#else
+    for (uint32_t i = 0; i < n_embd; ++i) dst[i] = fast_mul_ftz(value_p[i], gv);
+#endif
   }
   ple_trace("s", sc_v.data(), sc_v.size());
   ple_trace("gate", g_v.data(), g_v.size());
-  ple_trace("value", value.data(), value.size());
-  ple_trace("gated", gated.data(), gated.size());
+  ple_trace("value", value_p, n_embd);
+  ple_trace("gated", gated_p, hc_dim);
 
-  be.copy_to_device_async(s.nx->data(), gated.data(), static_cast<size_t>(hc_dim) * sizeof(float));
-  be.rms_norm_grouped(static_cast<const float*>(s.nx->data()),
-                      static_cast<const float*>(cache.get(be, *norm_conv_)),
-                      static_cast<float*>(s.ny->data()), hc, n_embd, cfg_.eps, hc);
-  be.copy_to_host_async(normed.data(), s.ny->data(), normed.size() * sizeof(float));
-  be.set_sync_tag("ple norm conv");
-  be.synchronize();
-  ple_trace("normalized", normed.data(), normed.size());
+  const float* gated_norm_in;
+  if (direct) {
+    gated_norm_in = gated_p;
+    be.rms_norm_grouped(gated_norm_in, static_cast<const float*>(cache.get(be, *norm_conv_)),
+                        static_cast<float*>(s.ny->data()), hc, n_embd, cfg_.eps, hc);
+    normed_p = static_cast<const float*>(s.ny->data());
+  } else {
+    be.copy_to_device_async(s.nx->data(), gated_p,
+                            static_cast<size_t>(hc_dim) * sizeof(float));
+    be.rms_norm_grouped(static_cast<const float*>(s.nx->data()),
+                        static_cast<const float*>(cache.get(be, *norm_conv_)),
+                        static_cast<float*>(s.ny->data()), hc, n_embd, cfg_.eps, hc);
+    be.copy_to_host_async(normed_store.data(), s.ny->data(),
+                          normed_store.size() * sizeof(float));
+    be.set_sync_tag("ple norm conv");
+    be.synchronize();
+    normed_p = normed_store.data();
+  }
+  ple_trace("normalized", normed_p, hc_dim);
 
   // out[c] = sum_k w[k, c] * x[c, t - (K - 1 - k) * dilation]
-  std::vector<float> conv_out(hc_dim);
-  std::vector<float> win_x(K);
-  for (uint32_t c = 0; c < hc_dim; ++c) {
-    const float* w = conv1d_.data() + static_cast<size_t>(c) * K;
-    const float* win = st.conv.data() + static_cast<size_t>(c) * hist;
-    for (uint32_t k = 0; k < K; ++k) {
-      const uint32_t j = hist - (K - 1 - k) * dil;
-      win_x[k] = (j == hist) ? normed[c] : win[j];
-    }
-    const float sum = mmvf_dot(w, win_x.data(), K);
-    // ggml's silu_f32 is x / (1 + expf(-x)) under -use_fast_math, i.e. a
-    // div.approx of a MUFU.EX2, not libm's expf.
-    conv_out[c] = mufu::div_f(sum, mufu::fadd(1.0f, mufu::exp_f(-sum)));
-  }
-  for (uint32_t c = 0; c < hc_dim; ++c) {
-    float* win = st.conv.data() + static_cast<size_t>(c) * hist;
-    for (uint32_t j = 0; j + 1 < hist; ++j) win[j] = win[j + 1];
-    win[hist - 1] = normed[c];
-  }
-  ple_trace("conv_out", conv_out.data(), conv_out.size());
-
-  for (uint32_t i = 0; i < hc_dim; ++i) hidden[i] += gated[i] + conv_out[i];
+  PleConvJob job{conv1d_.data(), st.conv.data(), normed_p, gated_p, hidden,
+                 hc_dim, K, dil, hist};
+  bool done = false;
+#if defined(__aarch64__) && defined(__ARM_FEATURE_DOTPROD)
+  if (K <= 32) done = cpu_parallel_run(&ple_conv_worker, &job);
+#endif
+  if (!done) ple_conv_worker(&job, 0, 1);
 }
 
 }  // namespace kllm

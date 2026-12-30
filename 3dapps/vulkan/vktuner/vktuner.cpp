@@ -91,8 +91,6 @@ typedef VkResult (VKAPI_PTR *PFN_vkCreateEwokOSSurfaceVK_t)(
  * this must be queried after the first frame has been submitted. */
 typedef int32_t (VKAPI_PTR *PFN_vkGetPipelineGpuActiveEWOK_t)(
     VkDevice device, VkPipeline pipeline);
-typedef int32_t (VKAPI_PTR *PFN_vkGetImageMemoryShmEWOK_t)(
-    VkDevice device, VkImage image);
 
 #define AUDIO_W 512          /* the silent iChannel0 stand-in: 512x2 RGBA8 */
 #define AUDIO_H 2
@@ -129,12 +127,6 @@ typedef struct {
     uint32_t         sc_count;
     VkRenderPass     rp;
     VkRenderPass     rp_load;
-    VkImage          off_img;
-    VkDeviceMemory   off_mem;
-    VkImageView      off_view;
-    VkFramebuffer    off_fb;
-    uint32_t         off_w, off_h;
-    int              off_ok;
     VkDescriptorSetLayout dsl;
     VkPipelineLayout pl;
     VkPipeline       pipeline;
@@ -164,7 +156,6 @@ static uint32_t g_last_w, g_last_h, g_last_stride;
 static int g_last_shm;
 static uint32_t pos_nverts;       /* vertices staged in T.pos */
 static PFN_vkGetPipelineGpuActiveEWOK_t pfn_pipeline_gpu_active;
-static PFN_vkGetImageMemoryShmEWOK_t pfn_image_shm;
 
 /* argv / frame state -- mirrors projects/3dapps/opengl/tuner/tuner.cpp */
 static int width = 800, height = 450;
@@ -357,106 +348,6 @@ static int create_audio(void)
     return 0;
 }
 
-/* ---- reduced-resolution offscreen scene target (2/3 scale, matching the
- * OpenGL tuner's Strix Halo default) --------------------------------------- */
-static void destroy_offscreen(void)
-{
-    if (T.off_fb)    { vkDestroyFramebuffer(T.device, T.off_fb, NULL); T.off_fb = VK_NULL_HANDLE; }
-    if (T.off_view)  { vkDestroyImageView(T.device, T.off_view, NULL); T.off_view = VK_NULL_HANDLE; }
-    if (T.off_img)   { vkDestroyImage(T.device, T.off_img, NULL); T.off_img = VK_NULL_HANDLE; }
-    if (T.off_mem)   { vkFreeMemory(T.device, T.off_mem, NULL); T.off_mem = VK_NULL_HANDLE; }
-    T.off_w = T.off_h = 0;
-    T.off_ok = 0;
-}
-
-static int create_offscreen(uint32_t w, uint32_t h)
-{
-    VkImageCreateInfo ici;
-    VkImageViewCreateInfo ivci;
-    VkFramebufferCreateInfo fbci;
-    VkMemoryRequirements req;
-    VkMemoryAllocateInfo mai;
-    VkPhysicalDeviceMemoryProperties mem;
-    uint32_t rw, rh, mt;
-    const uint32_t num = 3u, den = 2u;
-
-    destroy_offscreen();
-    if (w < 32u || h < 16u)
-        return -1;
-    rw = (uint32_t)(((uint64_t)w * den) / num);
-    rh = (uint32_t)(((uint64_t)h * den) / num);
-    rw &= ~15u;   /* keep row pitch 64-byte aligned for the GPU canvas */
-    if (rw < 16u || rh < 2u)
-        return -1;
-
-    memset(&ici, 0, sizeof(ici));
-    ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
-    ici.imageType = VK_IMAGE_TYPE_2D;
-    ici.format = T.format;
-    ici.extent.width = rw;
-    ici.extent.height = rh;
-    ici.extent.depth = 1;
-    ici.mipLevels = 1;
-    ici.arrayLayers = 1;
-    ici.samples = VK_SAMPLE_COUNT_1_BIT;
-    ici.tiling = VK_IMAGE_TILING_OPTIMAL;
-    ici.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
-    ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-    ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    if (vkCreateImage(T.device, &ici, NULL, &T.off_img) != VK_SUCCESS)
-        return -1;
-    vkGetImageMemoryRequirements(T.device, T.off_img, &req);
-    vkGetPhysicalDeviceMemoryProperties(T.phys, &mem);
-    mt = find_memory_type(&mem, req.memoryTypeBits,
-                          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-                          VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-    if (mt == 0xffffffffu) { destroy_offscreen(); return -1; }
-    memset(&mai, 0, sizeof(mai));
-    mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-    mai.allocationSize = req.size;
-    mai.memoryTypeIndex = mt;
-    if (vkAllocateMemory(T.device, &mai, NULL, &T.off_mem) != VK_SUCCESS) {
-        destroy_offscreen(); return -1;
-    }
-    if (vkBindImageMemory(T.device, T.off_img, T.off_mem, 0) != VK_SUCCESS) {
-        destroy_offscreen(); return -1;
-    }
-
-    memset(&ivci, 0, sizeof(ivci));
-    ivci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
-    ivci.image = T.off_img;
-    ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
-    ivci.format = T.format;
-    ivci.components.r = VK_COMPONENT_SWIZZLE_IDENTITY;
-    ivci.components.g = VK_COMPONENT_SWIZZLE_IDENTITY;
-    ivci.components.b = VK_COMPONENT_SWIZZLE_IDENTITY;
-    ivci.components.a = VK_COMPONENT_SWIZZLE_IDENTITY;
-    ivci.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-    ivci.subresourceRange.baseMipLevel = 0;
-    ivci.subresourceRange.levelCount = 1;
-    ivci.subresourceRange.baseArrayLayer = 0;
-    ivci.subresourceRange.layerCount = 1;
-    if (vkCreateImageView(T.device, &ivci, NULL, &T.off_view) != VK_SUCCESS) {
-        destroy_offscreen(); return -1;
-    }
-
-    memset(&fbci, 0, sizeof(fbci));
-    fbci.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
-    fbci.renderPass = T.rp;
-    fbci.attachmentCount = 1;
-    fbci.pAttachments = &T.off_view;
-    fbci.width = rw;
-    fbci.height = rh;
-    fbci.layers = 1;
-    if (vkCreateFramebuffer(T.device, &fbci, NULL, &T.off_fb) != VK_SUCCESS) {
-        destroy_offscreen(); return -1;
-    }
-    T.off_w = rw;
-    T.off_h = rh;
-    T.off_ok = 1;
-    return 0;
-}
-
 /* ---- swapchain / framebuffers -------------------------------------------- */
 static int create_swapchain_views_fbs(void)
 {
@@ -588,7 +479,6 @@ static void recreate_swapchain(uint32_t w, uint32_t h)
     if (w == T.width && h == T.height) return;
 
     vkDeviceWaitIdle(T.device);
-    destroy_offscreen();
     destroy_sc_objects();
 
     T.width = w; T.height = h;
@@ -598,7 +488,6 @@ static void recreate_swapchain(uint32_t w, uint32_t h)
         printf("vktuner: swapchain recreate failed at %ux%u\n", w, h);
         return;
     }
-    create_offscreen(w, h);   /* optional: falls back to full-res if it fails */
     /* the audio texture and both descriptor bindings survive a resize untouched */
 }
 
@@ -744,8 +633,6 @@ static int init_vulkan(uint32_t width, uint32_t height)
 
     pfn_pipeline_gpu_active = (PFN_vkGetPipelineGpuActiveEWOK_t)(void *)
         vkGetDeviceProcAddr(T.device, "vkGetPipelineGpuActiveEWOK");
-    pfn_image_shm = (PFN_vkGetImageMemoryShmEWOK_t)(void *)
-        vkGetDeviceProcAddr(T.device, "vkGetImageMemoryShmEWOK");
 
     T.format = VK_FORMAT_B8G8R8A8_UNORM;
     {
@@ -796,7 +683,6 @@ static int init_vulkan(uint32_t width, uint32_t height)
     if (create_swapchain_views_fbs() != 0) {
         printf("vktuner: swapchain views/framebuffers failed\n"); return -1;
     }
-    create_offscreen(width, height);
 
     /* viewport coverage: a ~64px cell grid (one raster workgroup per cell
      * triangle on the GPU path). */
@@ -1051,17 +937,15 @@ static int render_frame(uint32_t idx, float time, int hud)
     VkPresentInfoKHR pi;
     VkResult res;
     tuner_ubo_t *u = (tuner_ubo_t *)T.ubo.map;
-    int scaled = (T.off_ok && pfn_image_shm != NULL &&
-                  (T.width % 16u) == 0 && T.off_w > 0 && T.off_h > 0);
-    uint32_t rw = scaled ? T.off_w : T.width;
-    uint32_t rh = scaled ? T.off_h : T.height;
+    uint32_t rw = T.width;
+    uint32_t rh = T.height;
 
     u->resolution[0] = (float)rw;
     u->resolution[1] = (float)rh;
     u->resolution[2] = 1.0f;
     u->time = time;
 
-    /* pass 1: raymarch scene into the reduced target (or swapchain unscaled) */
+    /* pass 1: raymarch scene straight into the swapchain image (native res) */
     memset(&bi, 0, sizeof(bi));
     bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     if (vkBeginCommandBuffer(T.cmd, &bi) != VK_SUCCESS) return -1;
@@ -1073,7 +957,7 @@ static int render_frame(uint32_t idx, float time, int hud)
     memset(&rpi, 0, sizeof(rpi));
     rpi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
     rpi.renderPass = T.rp;
-    rpi.framebuffer = scaled ? T.off_fb : T.sc_fbs[idx];
+    rpi.framebuffer = T.sc_fbs[idx];
     rpi.renderArea.offset.x = 0;
     rpi.renderArea.offset.y = 0;
     rpi.renderArea.extent.width = rw;
@@ -1107,19 +991,6 @@ static int render_frame(uint32_t idx, float time, int hud)
     si.pCommandBuffers = &T.cmd;
     if (vkQueueSubmit(T.queue, 1, &si, T.fence) != VK_SUCCESS) return -1;
     vkWaitForFences(T.device, 1, &T.fence, VK_TRUE, 2000000000ull);
-
-    /* upscale reduced scene into the swapchain image through the 2D device */
-    if (scaled) {
-        int s_shm = pfn_image_shm(T.device, T.off_img);
-        int d_shm = pfn_image_shm(T.device, T.sc_images[idx]);
-        if (s_shm > 0 && d_shm > 0) {
-            g2d_scale_to_req_t sreq;
-            g2d_scale_to_req_init(&sreq,
-                g2d_canvas(s_shm, T.off_w * T.off_h * 4u, T.off_w, T.off_h),
-                g2d_canvas(d_shm, T.width * T.height * 4u, T.width, T.height));
-            g2d_scale_to(&sreq);
-        }
-    }
 
     /* pass 2: native-resolution HUD overlays the finished scene (loadOp LOAD) */
     if (hud) {
@@ -1483,7 +1354,6 @@ static void cleanup_vulkan(void)
 {
     uint32_t i;
     if (!T.device) return;
-    destroy_offscreen();
     for (i = 0; i < T.sc_count; i++) {
         if (T.sc_fbs[i])   vkDestroyFramebuffer(T.device, T.sc_fbs[i], NULL);
         if (T.sc_views[i]) vkDestroyImageView(T.device, T.sc_views[i], NULL);

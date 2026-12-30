@@ -109,6 +109,17 @@ class MoeLayer {
   void forward_stage(Backend& be, const void* const* slots, const ExpertSelection& sel,
                      uint32_t begin, uint32_t end, const float* x) const;
   void forward_shared(Backend& be, const float* x) const;
+  // Start the shared expert's gate/up projections on the device without waiting;
+  // forward_reduce() finishes the chain. Returns false when the backend cannot
+  // queue it, leaving the synchronous path in forward_reduce() untouched.
+  bool forward_shared_async(Backend& be, const float* x) const;
+  const float* forward_q4_gpu_hybrid(Backend& be, const void* const* slots,
+                                     const ExpertSelection& sel, const float* x,
+                                     const uint32_t* reduce_order = nullptr) const;
+  const float* forward_q5_gpu_hybrid(Backend& be, const void* const* slots,
+                                     const ExpertSelection& sel, const float* x,
+                                     const uint32_t* reduce_order = nullptr) const;
+  void set_down_packed_q5(bool v) { down_packed_q5_ = v; }
   const float* forward_reduce(Backend& be, const ExpertSelection& sel, const float* x,
                               float* out, const uint32_t* reduce_order = nullptr,
                               bool shared_ready = false) const;
@@ -128,6 +139,8 @@ class MoeLayer {
   // window so they do not allocate and copy inside the prompt.
   void prepare_device(Backend& be) const;
   void prepare_batch(Backend& be, uint32_t n_tokens) const;
+  void v3_device_ptrs(Backend& be, const void** router_w, const void** shexp_gate_inp,
+                      const void** sh_gate, const void** sh_up, const void** sh_down) const;
   // The 3*k arena offsets route_topk left behind for the last routed token,
   // or nullptr when this layer has not routed on the device yet.
   const uint32_t* route_offsets() const {
@@ -196,6 +209,12 @@ class MoeLayer {
     // Dedicated planes for the shared expert when its branch runs on the
     // auxiliary stream beside the routed chain.
     std::unique_ptr<Buffer> par_gate, par_h;
+    std::unique_ptr<Buffer> shexp_bar;
+    bool shexp_packed = false;
+    bool shexp_async_active = false;
+    bool shexp_fused_active = false;
+    uint32_t shexp_token = 0;
+    uint32_t shexp_epoch = 0;
   };
 
   const TensorIndex* index_;
@@ -207,6 +226,7 @@ class MoeLayer {
   uint32_t n_expert_used_ = 0;
   uint32_t n_ff_shared_ = 0;
 
+  bool down_packed_q5_ = false;
   GGMLType gate_type_ = GGMLType::F32;
   GGMLType up_type_ = GGMLType::F32;
   GGMLType down_type_ = GGMLType::F32;
@@ -240,6 +260,7 @@ class MoeLayer {
   // where the expert pool nearly fills RAM.
   void upload_shexp(Backend& be) const;
   void upload_router(Backend& be) const;
+  void compute_shared_host(Backend& be, const float* x) const;
 };
 
 // Widest window forward_batch_host() hands the backend. 30 is the reference's

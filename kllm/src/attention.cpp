@@ -12,8 +12,95 @@
 #include <utility>
 
 #include "kllm/ops.hpp"
+#include "kllm/quant.hpp"
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 namespace kllm {
+
+
+namespace {
+struct HostGqaF32Job {
+  const float* q;
+  const float* k;
+  const float* v;
+  const uint32_t* cells;
+  uint32_t nh;
+  uint32_t nkv;
+  uint32_t hd;
+  uint32_t group;
+  uint32_t n_sel;
+  float scale;
+  float* attn;
+  float* logits;
+};
+void host_gqa_f32_worker(void* vp, int tid, int nthreads) {
+  const HostGqaF32Job* j = static_cast<const HostGqaF32Job*>(vp);
+  const uint32_t nt = static_cast<uint32_t>(nthreads);
+  for (uint32_t h = static_cast<uint32_t>(tid); h < j->nh; h += nt) {
+    const uint32_t kvh = h / j->group;
+    const float* qh = j->q + static_cast<size_t>(h) * j->hd;
+    float* lg = j->logits + static_cast<size_t>(h) * j->n_sel;
+    float mx = -INFINITY;
+    for (uint32_t i = 0; i < j->n_sel; ++i) {
+      const float* kr = j->k +
+          (static_cast<uint64_t>(j->cells[i]) * j->nkv + kvh) * j->hd;
+      float dot = 0.0f;
+      uint32_t d = 0;
+#if defined(__aarch64__)
+      float32x4_t a0 = vdupq_n_f32(0.0f), a1 = vdupq_n_f32(0.0f);
+      for (; d + 8 <= j->hd; d += 8) {
+        a0 = vfmaq_f32(a0, vld1q_f32(kr + d), vld1q_f32(qh + d));
+        a1 = vfmaq_f32(a1, vld1q_f32(kr + d + 4), vld1q_f32(qh + d + 4));
+      }
+      dot = vaddvq_f32(vaddq_f32(a0, a1));
+#endif
+      for (; d < j->hd; ++d) dot += kr[d] * qh[d];
+      lg[i] = dot * j->scale;
+      if (lg[i] > mx) mx = lg[i];
+    }
+    double sum = 0.0;
+    for (uint32_t i = 0; i < j->n_sel; ++i) {
+      lg[i] = std::exp(lg[i] - mx);
+      sum += lg[i];
+    }
+    float* o = j->attn + static_cast<size_t>(h) * j->hd;
+    std::fill(o, o + j->hd, 0.0f);
+    for (uint32_t i = 0; i < j->n_sel; ++i) {
+      const float wgt = static_cast<float>(lg[i] / sum);
+      const float* vr = j->v +
+          (static_cast<uint64_t>(j->cells[i]) * j->nkv + kvh) * j->hd;
+      uint32_t d = 0;
+#if defined(__aarch64__)
+      const float32x4_t vw = vdupq_n_f32(wgt);
+      for (; d + 8 <= j->hd; d += 8) {
+        vst1q_f32(o + d, vfmaq_f32(vld1q_f32(o + d), vw, vld1q_f32(vr + d)));
+        vst1q_f32(o + d + 4,
+                  vfmaq_f32(vld1q_f32(o + d + 4), vw, vld1q_f32(vr + d + 4)));
+      }
+#endif
+      for (; d < j->hd; ++d) o[d] += wgt * vr[d];
+    }
+  }
+}
+struct AttnGateSigmoidJob {
+  float* attn;
+  const float* gate;
+  size_t n;
+};
+void attn_gate_sigmoid_worker(void* vp, int tid, int nthreads) {
+  const AttnGateSigmoidJob* j = static_cast<const AttnGateSigmoidJob*>(vp);
+  const size_t nt = static_cast<size_t>(nthreads);
+  const size_t ut = static_cast<size_t>(tid);
+  const size_t i0 = j->n * ut / nt;
+  const size_t i1 = j->n * (ut + 1u) / nt;
+  float* attn = j->attn;
+  const float* gate = j->gate;
+  for (size_t i = i0; i < i1; ++i)
+    attn[i] *= 1.0f / (1.0f + std::exp(-gate[i]));
+}
+}  // namespace
 
 // How many of the newest pooled blocks the selection always keeps, whatever
 // the indexer scored them. An instruction at the end of a long prompt spans a
@@ -901,14 +988,32 @@ const float* AttnLayer::forward(Backend& be, TensorCache& cache, const float* x,
     return static_cast<const float*>(s.attn->data());
   }
 
-  be.matvec_device(idx_k_proj_->type, cache.get(be, *idx_k_proj_), dx, s.idx_k->data(),
-                   idx_dim, cfg_.n_embd);
-  be.matvec_device(idx_q_proj_->type, cache.get(be, *idx_q_proj_), dx, s.idx_q->data(),
-                   idx_dim * idx_h, cfg_.n_embd);
-  be.matvec_device(q_->type, cache.get(be, *q_), dx, s.q->data(), 2ull * cfg_.q_dim(),
-                   cfg_.n_embd);
-  be.matvec_device(k_->type, cache.get(be, *k_), dx, s.k->data(), cfg_.kv_dim(), cfg_.n_embd);
-  be.matvec_device(v_->type, cache.get(be, *v_), dx, s.v->data(), cfg_.kv_dim(), cfg_.n_embd);
+  bool idx_fused = false;
+  if (idx_k_proj_->type == idx_q_proj_->type) {
+    idx_fused = be.matvec_fused3(
+        idx_k_proj_->type, cache.get(be, *idx_k_proj_), s.idx_k->data(), idx_dim,
+        cache.get(be, *idx_q_proj_), s.idx_q->data(), idx_dim * idx_h,
+        nullptr, nullptr, 0, dx, cfg_.n_embd);
+  }
+  if (!idx_fused) {
+    be.matvec_device(idx_k_proj_->type, cache.get(be, *idx_k_proj_), dx, s.idx_k->data(),
+                     idx_dim, cfg_.n_embd);
+    be.matvec_device(idx_q_proj_->type, cache.get(be, *idx_q_proj_), dx, s.idx_q->data(),
+                     idx_dim * idx_h, cfg_.n_embd);
+  }
+  bool qkv_fused = false;
+  if (q_->type == k_->type && k_->type == v_->type) {
+    qkv_fused = be.matvec_fused3(
+        q_->type, cache.get(be, *q_), s.q->data(), 2ull * cfg_.q_dim(),
+        cache.get(be, *k_), s.k->data(), cfg_.kv_dim(),
+        cache.get(be, *v_), s.v->data(), cfg_.kv_dim(), dx, cfg_.n_embd);
+  }
+  if (!qkv_fused) {
+    be.matvec_device(q_->type, cache.get(be, *q_), dx, s.q->data(), 2ull * cfg_.q_dim(),
+                     cfg_.n_embd);
+    be.matvec_device(k_->type, cache.get(be, *k_), dx, s.k->data(), cfg_.kv_dim(), cfg_.n_embd);
+    be.matvec_device(v_->type, cache.get(be, *v_), dx, s.v->data(), cfg_.kv_dim(), cfg_.n_embd);
+  }
 
   std::vector<float>& kraw = s.hkraw;
   std::vector<float>& qidx = s.hqidx;
@@ -1080,47 +1185,46 @@ const float* AttnLayer::forward(Backend& be, TensorCache& cache, const float* x,
                       st.k.width() == hd && st.v.width() == hd;
   const float* kb = kv_f32 ? static_cast<const float*>(st.k.base()) : nullptr;
   const float* vb = kv_f32 ? static_cast<const float*>(st.v.base()) : nullptr;
-  for (uint32_t h = 0; h < nh; ++h) {
-    const uint32_t kvh = h / group;
-    const float* qh = q.data() + static_cast<size_t>(h) * hd;
-    float mx = -INFINITY;
-    for (size_t i = 0; i < n_sel; ++i) {
-      if (kv_f32) {
-        const float* kr = kb + (static_cast<uint64_t>(hcell_arg[i]) * nkv + kvh) * hd;
-        float a[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-        uint32_t d = 0;
-        for (; d + 8 <= hd; d += 8)
-          for (uint32_t k = 0; k < 8; ++k) a[k] += kr[d + k] * qh[d + k];
-        float dot = ((a[0] + a[1]) + (a[2] + a[3])) + ((a[4] + a[5]) + (a[6] + a[7]));
-        for (; d < hd; ++d) dot += kr[d] * qh[d];
-        logits[i] = dot * kq_scale;
-      } else {
+  if (kv_f32) {
+    logits.resize(static_cast<size_t>(nh) * n_sel);
+    HostGqaF32Job job{q.data(), kb, vb, hcell_arg, nh, nkv, hd, group,
+                      static_cast<uint32_t>(n_sel), kq_scale, attn.data(),
+                      logits.data()};
+    if (!cpu_parallel_run(&host_gqa_f32_worker, &job))
+      host_gqa_f32_worker(&job, 0, 1);
+  } else {
+    for (uint32_t h = 0; h < nh; ++h) {
+      const uint32_t kvh = h / group;
+      const float* qh = q.data() + static_cast<size_t>(h) * hd;
+      float mx = -INFINITY;
+      for (size_t i = 0; i < n_sel; ++i) {
         const uint64_t hc = st.paged() ? Pager::map_cell(st, st.cells[i])
                                        : static_cast<uint64_t>(st.cells[i]);
         logits[i] = st.k.dot(hc * nkv + kvh, qh) * kq_scale;
+        mx = std::max(mx, logits[i]);
       }
-      mx = std::max(mx, logits[i]);
-    }
-    double sum = 0.0;
-    for (size_t i = 0; i < n_sel; ++i) {
-      logits[i] = std::exp(logits[i] - mx);
-      sum += logits[i];
-    }
-    float* o = attn.data() + static_cast<size_t>(h) * hd;
-    std::fill(o, o + hd, 0.0f);
-    for (size_t i = 0; i < n_sel; ++i) {
-      const float wgt = static_cast<float>(logits[i] / sum);
-      if (kv_f32) {
-        const float* vr = vb + (static_cast<uint64_t>(hcell_arg[i]) * nkv + kvh) * hd;
-        for (uint32_t d = 0; d < hd; ++d) o[d] += wgt * vr[d];
-      } else {
+      double sum = 0.0;
+      for (size_t i = 0; i < n_sel; ++i) {
+        logits[i] = std::exp(logits[i] - mx);
+        sum += logits[i];
+      }
+      float* o = attn.data() + static_cast<size_t>(h) * hd;
+      std::fill(o, o + hd, 0.0f);
+      for (size_t i = 0; i < n_sel; ++i) {
+        const float wgt = static_cast<float>(logits[i] / sum);
         const uint64_t vc = st.paged() ? Pager::map_cell(st, st.cells[i])
                                        : static_cast<uint64_t>(st.cells[i]);
         st.v.axpy(vc * nkv + kvh, wgt, o);
       }
     }
   }
-  for (size_t i = 0; i < attn.size(); ++i) attn[i] *= sigmoid(gate[i]);
+  {
+    AttnGateSigmoidJob job{attn.data(), gate.data(), attn.size()};
+    if (!cpu_parallel_run(&attn_gate_sigmoid_worker, &job)) {
+      for (size_t i = 0; i < attn.size(); ++i)
+        attn[i] *= 1.0f / (1.0f + std::exp(-gate[i]));
+    }
+  }
   since(times_.gqa_seconds);
 
   be.copy_to_device_async(s.ax->data(), attn.data(), attn.size() * sizeof(float));
@@ -1137,6 +1241,256 @@ const float* AttnLayer::forward(Backend& be, TensorCache& cache, const float* x,
   last_.idx_seconds = times_.idx_seconds - before.idx_seconds;
   last_.gqa_seconds = times_.gqa_seconds - before.gqa_seconds;
   return static_cast<const float*>(s.attn->data());
+}
+
+bool AttnLayer::forward_v3(Backend& be, float* res_dev, AttnState& st, uint32_t pos) const {
+  const uint32_t hd = cfg_.head_dim;
+  const uint32_t nh = cfg_.n_head;
+  const uint32_t nkv = cfg_.n_head_kv;
+  const uint32_t idx_dim = cfg_.idx_dim;
+  const uint32_t idx_h = cfg_.idx_n_head;
+  const uint32_t kpool = kpool_;
+
+  if (be.has_attn_prep() || be.has_gqa_attention()) return false;
+  const uint64_t want_rows = st.paged() ? static_cast<uint64_t>(st.pool_blocks) * kpool * nkv
+                                      : static_cast<uint64_t>(st.capacity) * nkv;
+  if (st.k.rows() != want_rows || st.k.width() != hd ||
+      st.v.rows() != want_rows || st.v.width() != hd ||
+      st.idx_k.rows() != (idx_ring_off() ? st.capacity : 2 * kpool) ||
+      st.idx_k.width() != idx_dim ||
+      st.pooled.rows() != st.capacity / kpool + 1 || st.pooled.width() != idx_dim) {
+    throw std::runtime_error("attention state has the wrong size");
+  }
+  if (st.n_kv >= st.capacity) throw std::runtime_error("attention cache is full");
+  if (pos != st.first_pos + st.n_kv) {
+    throw std::runtime_error("attention positions must be contiguous");
+  }
+
+  Scratch& s = scratch_;
+  if (s.be != &be) {
+    s = Scratch{};
+    s.be = &be;
+  }
+  if (s.batch > 0) {
+    s.bx.reset(); s.bidx_q.reset(); s.bq.reset(); s.bqn.reset(); s.bgate.reset();
+    s.bidx_qn.reset(); s.bax.reset(); s.bout.reset(); s.bidx_k.reset();
+    s.bkrow.reset(); s.bvrow.reset();
+    s.batch = 0;
+  }
+  if (!s.q) {
+    s.idx_k = be.alloc(static_cast<uint64_t>(idx_dim) * sizeof(float));
+    s.idx_q = be.alloc(static_cast<uint64_t>(idx_dim) * idx_h * sizeof(float));
+    s.q = be.alloc(2ull * cfg_.q_dim() * sizeof(float));
+    s.k = be.alloc(static_cast<uint64_t>(cfg_.kv_dim()) * sizeof(float));
+    s.v = be.alloc(static_cast<uint64_t>(cfg_.kv_dim()) * sizeof(float));
+    s.attn = be.alloc(static_cast<uint64_t>(cfg_.q_dim()) * sizeof(float));
+    s.dx = be.alloc(static_cast<uint64_t>(cfg_.n_embd) * sizeof(float));
+    s.ax = be.alloc(static_cast<uint64_t>(cfg_.q_dim()) * sizeof(float));
+  }
+
+  const AttnTimes before = times_;
+  auto t = std::chrono::steady_clock::now();
+  auto since = [&t](double& into) {
+    const auto n = std::chrono::steady_clock::now();
+    into += std::chrono::duration<double>(n - t).count();
+    t = n;
+  };
+
+  if (!be.musa_v3_attn_project(layer_, res_dev, s.q->data(), s.k->data(), s.v->data(),
+                               s.idx_k->data(), s.idx_q->data()))
+    return false;
+  ++calls_;
+  be.musa_v3_sync();
+  since(times_.proj_seconds);
+
+  std::vector<float>& kraw = s.hkraw;
+  std::vector<float>& qidx = s.hqidx;
+  std::vector<float>& qfull = s.hqfull;
+  std::vector<float>& kcur = s.hkcur;
+  std::vector<float>& vcur = s.hvcur;
+  kraw.resize(idx_dim);
+  qidx.resize(static_cast<size_t>(idx_dim) * idx_h);
+  qfull.resize(2ull * cfg_.q_dim());
+  kcur.resize(cfg_.kv_dim());
+  vcur.resize(cfg_.kv_dim());
+  be.invalidate_host_range(s.idx_k->data(), kraw.size() * sizeof(float));
+  be.invalidate_host_range(s.idx_q->data(), qidx.size() * sizeof(float));
+  be.invalidate_host_range(s.q->data(), qfull.size() * sizeof(float));
+  be.invalidate_host_range(s.k->data(), kcur.size() * sizeof(float));
+  be.invalidate_host_range(s.v->data(), vcur.size() * sizeof(float));
+  be.copy_to_host_async(kraw.data(), s.idx_k->data(), kraw.size() * sizeof(float));
+  be.copy_to_host_async(qidx.data(), s.idx_q->data(), qidx.size() * sizeof(float));
+  be.copy_to_host_async(qfull.data(), s.q->data(), qfull.size() * sizeof(float));
+  be.copy_to_host_async(kcur.data(), s.k->data(), kcur.size() * sizeof(float));
+  be.copy_to_host_async(vcur.data(), s.v->data(), vcur.size() * sizeof(float));
+  since(times_.wait_seconds);
+
+  // --- indexer key, cached raw: the pooling and the norm both happen later ---
+  const uint32_t cell = st.n_kv;
+  st.idx_k.store(idx_ring_off() ? cell : cell % (2 * kpool), kraw.data());
+
+  const uint32_t n_cells = cell + 1;
+  const uint32_t n_pool = n_cells / kpool;
+  const uint32_t n_tail = n_cells % kpool;
+
+  if (n_tail == 0) {
+    const uint32_t p = n_pool - 1;
+    std::vector<float>& mean = s.hmean;
+    std::vector<float>& row = s.hrow;
+    mean.assign(idx_dim, 0.0f);
+    row.resize(idx_dim);
+    for (uint32_t j = 0; j < kpool; ++j) {
+      st.idx_k.load(idx_ring_off() ? p * kpool + j : (p * kpool) % (2 * kpool) + j,
+                    row.data());
+      for (uint32_t i = 0; i < idx_dim; ++i) mean[i] += row[i];
+    }
+    for (uint32_t i = 0; i < idx_dim; ++i) mean[i] /= static_cast<float>(kpool);
+    rms_norm(mean.data(), idx_k_norm_, mean.data(), idx_dim, cfg_.eps);
+    rope_neox(mean.data(), 1, idx_dim, cfg_.n_rot, cfg_.freq_base,
+              static_cast<float>(st.first_pos + p * kpool));
+    st.pooled.store(p, mean.data());
+  }
+
+  for (uint32_t h = 0; h < idx_h; ++h) {
+    rms_norm(qidx.data() + static_cast<size_t>(h) * idx_dim, idx_q_norm_,
+             qidx.data() + static_cast<size_t>(h) * idx_dim, idx_dim, cfg_.eps);
+  }
+  rope_neox(qidx.data(), idx_h, idx_dim, cfg_.n_rot, cfg_.freq_base, static_cast<float>(pos));
+
+  const float w_idx = cfg_.idx_scale();
+  st.scores.assign(n_pool, 0.0f);
+  for (uint32_t p = 0; p < n_pool; ++p) {
+    float acc = 0.0f;
+    for (uint32_t h = 0; h < idx_h; ++h) {
+      const float* qh = qidx.data() + static_cast<size_t>(h) * idx_dim;
+      acc += std::max(st.pooled.dot(p, qh), 0.0f) * w_idx;
+    }
+    st.scores[p] = acc;
+  }
+
+  const uint32_t n_top = std::min(n_pool, cfg_.idx_top_k / kpool);
+  std::vector<uint32_t> order(n_pool);
+  std::iota(order.begin(), order.end(), 0u);
+  std::partial_sort(order.begin(), order.begin() + n_top, order.end(),
+                    [&](uint32_t a, uint32_t b) {
+                      if (st.scores[a] != st.scores[b]) return st.scores[a] > st.scores[b];
+                      return a < b;
+                    });
+  st.cells.clear();
+  st.cells.reserve(static_cast<size_t>(kpool) * n_top + n_tail);
+  for (uint32_t i = 0; i < n_top; ++i) {
+    const uint32_t p = order[i];
+    for (uint32_t j = 0; j < kpool; ++j) st.cells.push_back(p * kpool + j);
+  }
+  for (uint32_t j = 0; j < n_tail; ++j) st.cells.push_back(cell - j);
+
+  std::vector<float>& q = s.hq;
+  std::vector<float>& gate = s.hgate;
+  q.resize(cfg_.q_dim());
+  gate.resize(cfg_.q_dim());
+  for (uint32_t h = 0; h < nh; ++h) {
+    const float* src = qfull.data() + static_cast<size_t>(h) * 2 * hd;
+    rms_norm(src, q_norm_, q.data() + static_cast<size_t>(h) * hd, hd, cfg_.eps);
+    std::memcpy(gate.data() + static_cast<size_t>(h) * hd, src + hd, hd * sizeof(float));
+  }
+  for (uint32_t h = 0; h < nkv; ++h) {
+    rms_norm(kcur.data() + static_cast<size_t>(h) * hd, k_norm_,
+             kcur.data() + static_cast<size_t>(h) * hd, hd, cfg_.eps);
+  }
+  rope_neox(q.data(), nh, hd, cfg_.n_rot, cfg_.freq_base, static_cast<float>(pos));
+  rope_neox(kcur.data(), nkv, hd, cfg_.n_rot, cfg_.freq_base, static_cast<float>(pos));
+
+  if (st.paged()) {
+    const uint32_t b = cell / kpool;
+    const bool fresh = b >= st.written_blocks;
+    Pager::ensure_block(be, st, b, n_pool, fresh);
+    if (fresh) st.written_blocks = b + 1;
+    st.dirty[b] = true;
+  }
+  const uint64_t store_cell = st.paged() ? Pager::map_cell(st, cell) : static_cast<uint64_t>(cell);
+  for (uint32_t h = 0; h < nkv; ++h) {
+    st.k.store(store_cell * nkv + h, kcur.data() + static_cast<size_t>(h) * hd);
+    st.v.store(store_cell * nkv + h, vcur.data() + static_cast<size_t>(h) * hd);
+  }
+  st.n_kv = n_cells;
+  since(times_.idx_seconds);
+
+  const float kq_scale = cfg_.kq_scale();
+  const uint32_t group = cfg_.group();
+  const size_t n_sel = st.cells.size();
+  std::vector<uint32_t> hcells;
+  const uint32_t* hcell_arg = st.cells.data();
+  if (st.paged()) {
+    for (uint32_t c : st.cells) st.tick[c / kpool] = UINT64_MAX;
+    for (uint32_t c : st.cells) Pager::ensure_block(be, st, c / kpool, n_pool);
+    for (uint32_t c : st.cells) st.tick[c / kpool] = ++st.page_tick;
+    hcells.resize(st.cells.size());
+    for (size_t i = 0; i < st.cells.size(); ++i) {
+      hcells[i] = static_cast<uint32_t>(Pager::map_cell(st, st.cells[i]));
+    }
+    hcell_arg = hcells.data();
+  }
+
+  std::vector<float>& logits = s.hlogits;
+  std::vector<float>& attn = s.hattn;
+  logits.resize(n_sel);
+  attn.resize(cfg_.q_dim());
+  const bool kv_f32 = st.k.format() == KvRows::Format::F32 &&
+                      st.v.format() == KvRows::Format::F32 &&
+                      st.k.width() == hd && st.v.width() == hd;
+  const float* kb = kv_f32 ? static_cast<const float*>(st.k.base()) : nullptr;
+  const float* vb = kv_f32 ? static_cast<const float*>(st.v.base()) : nullptr;
+  if (kv_f32) {
+    logits.resize(static_cast<size_t>(nh) * n_sel);
+    HostGqaF32Job job{q.data(), kb, vb, hcell_arg, nh, nkv, hd, group,
+                      static_cast<uint32_t>(n_sel), kq_scale, attn.data(),
+                      logits.data()};
+    if (!cpu_parallel_run(&host_gqa_f32_worker, &job))
+      host_gqa_f32_worker(&job, 0, 1);
+  } else {
+    for (uint32_t h = 0; h < nh; ++h) {
+      const uint32_t kvh = h / group;
+      const float* qh = q.data() + static_cast<size_t>(h) * hd;
+      float mx = -INFINITY;
+      for (size_t i = 0; i < n_sel; ++i) {
+        const uint64_t hc = st.paged() ? Pager::map_cell(st, st.cells[i])
+                                       : static_cast<uint64_t>(st.cells[i]);
+        logits[i] = st.k.dot(hc * nkv + kvh, qh) * kq_scale;
+        mx = std::max(mx, logits[i]);
+      }
+      double sum = 0.0;
+      for (size_t i = 0; i < n_sel; ++i) {
+        logits[i] = std::exp(logits[i] - mx);
+        sum += logits[i];
+      }
+      float* o = attn.data() + static_cast<size_t>(h) * hd;
+      std::fill(o, o + hd, 0.0f);
+      for (size_t i = 0; i < n_sel; ++i) {
+        const float wgt = static_cast<float>(logits[i] / sum);
+        const uint64_t vc = st.paged() ? Pager::map_cell(st, st.cells[i])
+                                       : static_cast<uint64_t>(st.cells[i]);
+        st.v.axpy(vc * nkv + kvh, wgt, o);
+      }
+    }
+  }
+  {
+    AttnGateSigmoidJob job{attn.data(), gate.data(), attn.size()};
+    if (!cpu_parallel_run(&attn_gate_sigmoid_worker, &job)) {
+      for (size_t i = 0; i < attn.size(); ++i)
+        attn[i] *= 1.0f / (1.0f + std::exp(-gate[i]));
+    }
+  }
+  since(times_.gqa_seconds);
+
+  if (!be.musa_v3_attn_out(layer_, res_dev, attn.data()))
+    throw std::runtime_error("kllm musa_v3: attn out failed");
+  since(times_.wait_seconds);
+  const AttnTimes after = times_;
+  last_ = AttnTimes{after.proj_seconds - before.proj_seconds,
+                    after.wait_seconds - before.wait_seconds,
+                    after.idx_seconds - before.idx_seconds,
+                    after.gqa_seconds - before.gqa_seconds};
+  return true;
 }
 
 void AttnLayer::prepare_batch(Backend& be, uint32_t n_tokens) const {

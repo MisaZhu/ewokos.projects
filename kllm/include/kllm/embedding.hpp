@@ -49,6 +49,7 @@ class OutputHead {
   uint32_t n_embd() const { return n_embd_; }
   GGMLType out_type() const { return out_type_; }
   const HcMix& mix() const { return mix_; }
+  const TensorInfo* out_tensor() const { return out_; }
 
   // `res_hc` holds hc streams of n_embd floats; logits gets n_vocab floats.
   void forward(Backend& be, TensorCache& cache, const float* res_hc, float* logits) const;
