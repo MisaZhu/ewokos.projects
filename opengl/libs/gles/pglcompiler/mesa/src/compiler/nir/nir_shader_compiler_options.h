@@ -985,6 +985,12 @@ typedef struct nir_shader_compiler_options {
 
    /** Maximum compute shader / kernel dispatchable work size. */
    unsigned max_workgroup_count[3];
+
+   /** Apple9: this compute shader is a graphics-origin kernel wrapped as a
+    *  compute dispatch (Vulkan fullscreen/raster/xform kernels, GLES wrapped
+    *  fragment).  Select the graphics-stage math lowerings (bounded-accuracy
+    *  sincos), as the same source compiled as a fragment/vertex shader gets. */
+   bool agx_graphics_math;
 } nir_shader_compiler_options;
 
 #ifdef __cplusplus
