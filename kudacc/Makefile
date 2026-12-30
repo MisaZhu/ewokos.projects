@@ -202,9 +202,15 @@ M4FE_SRC = $(wildcard $(FE)/mesa/src/compiler/nir/*.c \
 	$(FE)/mesa/src/compiler/glsl/*.c $(FE)/mesa/src/compiler/*.c \
 	$(FE)/*.c)
 M4ENG_SRC = $(wildcard $(M4COMP)/src/asahi/compiler/*.c)
+# Header-only syncs (m4_pglc.h / m4_blob.h / agx_apple9_*.h / m4_kuda_image.h)
+# change the tool contract too: the .c wildcards above would miss them.
+M4HDR = $(wildcard $(M4COMP)/*.h $(M4COMP)/port/*.h \
+	$(M4COMP)/src/asahi/compiler/*.h $(M4KUDA)/include/*.h \
+	$(FE)/include/*.h $(FE)/mesa/src/compiler/*.h \
+	$(FE)/mesa/src/compiler/nir/*.h $(FE)/mesa/src/compiler/glsl/*.h)
 bin/kudacc-m4: backends/m4/main.c src/kmeta.h src/kmeta_contract.h $(CONTRACT_SRC) \
                $(M4KUDA)/include/m4_kuda_image.h $(M4FE_SRC) $(M4ENG_SRC) \
-               $(M4COMP)/m4_pglc.c $(M4COMP)/m4_blob.c
+               $(M4COMP)/m4_pglc.c $(M4COMP)/m4_blob.c $(M4HDR)
 	mkdir -p bin
 	$(MAKE) -C $(FE) -f Makefile -f $(M4COMP)/port/host_deps.mk \
 	 HOST_SHADER_DIR=$(M4COMP)/port ARCH=aarch64 HW=raspi5 PGL_G3D=yes \
