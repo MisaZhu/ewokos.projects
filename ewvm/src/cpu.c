@@ -6,6 +6,7 @@
  * (vector loads/stores, logic, add/sub, moves, dup/ins/umov) is implemented.
  */
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include "internal.h"
 #include <ewvm/machine.h>
@@ -227,6 +228,14 @@ uint64_t cpu_cntvct(const ewvm_cpu_t* cpu) {
 	return cntpct_now(cpu) - cpu->cntvoff;
 }
 
+uint64_t ewvm_dbg_timer_raise; /* TEMP diag */
+uint64_t ewvm_dbg_irq_take;    /* TEMP diag */
+uint64_t ewvm_dbg_exc;         /* TEMP diag */
+uint64_t ewvm_dbg_abort;       /* TEMP diag */
+uint32_t ewvm_dbg_last_esr;    /* TEMP diag */
+uint64_t ewvm_dbg_last_far;    /* TEMP diag */
+uint64_t ewvm_dbg_wfi;         /* TEMP diag */
+
 void cpu_timer_poll(ewvm_cpu_t* cpu) {
 	uint64_t pc = cntpct_now(cpu);
 	uint64_t vc = pc - cpu->cntvoff;
@@ -234,9 +243,10 @@ void cpu_timer_poll(ewvm_cpu_t* cpu) {
 	int pst = (cpu->cntp_ctl & 1) && ((int64_t)(pc - cpu->cntp_cval) >= 0);
 	cpu->cntv_ctl = (cpu->cntv_ctl & ~4u) | (vst ? 4u : 0u);
 	cpu->cntp_ctl = (cpu->cntp_ctl & ~4u) | (pst ? 4u : 0u);
-	if(vst && (cpu->cntv_ctl & 2) == 0)
+	if(vst && (cpu->cntv_ctl & 2) == 0) {
+		ewvm_dbg_timer_raise++; /* TEMP diag */
 		vm_raise_irq(cpu->vm, EWVM_TIMER_VIRQ);
-	else
+	} else
 		vm_lower_irq(cpu->vm, EWVM_TIMER_VIRQ);
 	if(pst && (cpu->cntp_ctl & 2) == 0)
 		vm_raise_irq(cpu->vm, EWVM_TIMER_PHYS_IRQ);
@@ -666,6 +676,12 @@ static void take_exception(ewvm_cpu_t* cpu, uint32_t type, uint32_t esr,
 	 * hardware); otherwise an IRQ between LDXR and STXR could let the
 	 * store "succeed" over a concurrent update and silently lose it. */
 	cpu->excl_valid = 0;
+	ewvm_dbg_exc++; /* TEMP diag */
+	if(type == 0) { /* TEMP diag */
+		ewvm_dbg_abort++;
+		ewvm_dbg_last_esr = esr;
+		ewvm_dbg_last_far = far;
+	}
 	int from_el0 = PSTATE_EL(cpu->pstate) == 0;
 	uint64_t base;
 	if(from_el0)
@@ -706,6 +722,7 @@ int cpu_take_irq(ewvm_cpu_t* cpu) {
 		return 0;
 	if(!gic_pending(cpu->vm->gic))
 		return 0;
+	ewvm_dbg_irq_take++; /* TEMP diag */
 	take_exception(cpu, 1, 0, 0, cpu->pc);
 	return 1;
 }
@@ -1232,8 +1249,39 @@ static int exec_branch_sys(ewvm_cpu_t* cpu, uint32_t insn, uint64_t cur_pc) {
 				return undefined_insn(cpu, cur_pc);
 			}
 			if(op1 == 3 && crn == 2) { /* hints */
-				if(op2 == 3)
+				if(op2 == 3) {
 					cpu->wfi = 1;
+					if(ewvm_dbg_wfi < 20) { /* TEMP diag */
+						uint32_t prev = 0;
+						va_fetch(cpu, cur_pc - 4, &prev);
+						fprintf(stderr, "[wfi] #%llu pc=%016llx ins=%08x prev=%08x ic=%llu\n",
+								(unsigned long long)ewvm_dbg_wfi,
+								(unsigned long long)cur_pc, insn, prev,
+								(unsigned long long)cpu->icount);
+					}
+					if(ewvm_dbg_wfi == 0) { /* TEMP diag: dump RAM + regs */
+						FILE* rf = fopen("/tmp/ewvm_dbg_ram.bin", "wb");
+						if(rf != NULL) {
+							fwrite(cpu->vm->ram, 1,
+									(size_t)cpu->vm->ram_size, rf);
+							fclose(rf);
+						}
+						fprintf(stderr, "[wfi] x0=%llx x1=%llx x2=%llx x8=%llx sp=%llx elr=%llx vbar=%llx ttbr0=%llx ttbr1=%llx tcr=%llx sctlr=%llx pstate=%x\n",
+								(unsigned long long)get_x(cpu, 0),
+								(unsigned long long)get_x(cpu, 1),
+								(unsigned long long)get_x(cpu, 2),
+								(unsigned long long)get_x(cpu, 8),
+								(unsigned long long)cpu->sp_el[1],
+								(unsigned long long)cpu->elr_el1,
+								(unsigned long long)cpu->vbar_el1,
+								(unsigned long long)cpu->ttbr0_el1,
+								(unsigned long long)cpu->ttbr1_el1,
+								(unsigned long long)cpu->tcr_el1,
+								(unsigned long long)cpu->sctlr_el1,
+								cpu->pstate);
+					}
+					ewvm_dbg_wfi++;
+				}
 				return 0;
 			}
 			if(op1 == 3 && crn == 3) { /* barriers + CLREX */
@@ -3280,6 +3328,11 @@ static int exec_insn(ewvm_cpu_t* cpu, uint32_t insn, uint64_t cur_pc) {
 int cpu_run(ewvm_cpu_t* cpu, uint32_t max_insns) {
 	ewvm_vm_t* vm = cpu->vm;
 	uint32_t n = 0;
+	/* TEMP diag: sample guest PC / WFI / device activity when EWVM_DBG set. */
+	static uint64_t dbg_acc;
+	static int dbg_on = -1;
+	if(dbg_on < 0)
+		dbg_on = getenv("EWVM_DBG") != NULL ? 1 : 0;
 	while(n < max_insns) {
 		if(cpu->halted || cpu->poweroff || cpu->fault ||
 				cpu->reset || vm->stop_requested)
@@ -3319,6 +3372,32 @@ int cpu_run(ewvm_cpu_t* cpu, uint32_t max_insns) {
 		if(cpu->halted || cpu->poweroff || cpu->fault || cpu->reset ||
 				vm->stop_requested)
 			return 1;
+	}
+	if(dbg_on) {
+		static uint64_t dbg_calls;
+		dbg_calls++;
+		dbg_acc += n;
+		if(dbg_calls < 6 || (dbg_calls & 4095) == 0) {
+			uint32_t dbg_ins = 0;
+			va_fetch(cpu, cpu->pc, &dbg_ins);
+			fprintf(stderr, "[dbg] pc=%016llx ins=%08x wfi=%d uart=%llu blk=%llu ic=%llu mono=%llu vct=%llu vctl=%llx vcval=%llu tr=%llu it=%llu I=%d exc=%llu ab=%llu esr=%08x far=%llx nwfi=%llu\n",
+					(unsigned long long)cpu->pc, dbg_ins, cpu->wfi,
+					(unsigned long long)ewvm_dbg_uart_tx,
+					(unsigned long long)ewvm_dbg_blk_req,
+					(unsigned long long)cpu->icount,
+					(unsigned long long)host_mono(vm),
+					(unsigned long long)cpu_cntvct(cpu),
+					(unsigned long long)cpu->cntv_ctl,
+					(unsigned long long)cpu->cntv_cval,
+					(unsigned long long)ewvm_dbg_timer_raise,
+					(unsigned long long)ewvm_dbg_irq_take,
+					(cpu->pstate & PSTATE_I) ? 1 : 0,
+					(unsigned long long)ewvm_dbg_exc,
+					(unsigned long long)ewvm_dbg_abort,
+					ewvm_dbg_last_esr,
+					(unsigned long long)ewvm_dbg_last_far,
+					(unsigned long long)ewvm_dbg_wfi);
+		}
 	}
 	return 0;
 }

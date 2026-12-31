@@ -19,6 +19,8 @@
 
 #define BLK_QUEUE_MAX 128
 
+uint64_t ewvm_dbg_blk_req; /* TEMP diag */
+
 struct virtio_blk_state {
 	ewvm_virtio_dev_t* dev;
 	ewvm_disk_t* disk;
@@ -58,6 +60,7 @@ static uint32_t blk_queue_max(void* priv, uint32_t queue) {
 
 static void blk_req(ewvm_virtio_dev_t* dev, struct virtio_blk_state* s,
 		uint16_t head) {
+	ewvm_dbg_blk_req++; /* TEMP diag */
 	vq_desc_t chain[BLK_QUEUE_MAX];
 	int n = 0;
 	if(vq_chain(dev, 0, head, chain, BLK_QUEUE_MAX, &n) != 0 || n < 2) {

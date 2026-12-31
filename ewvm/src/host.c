@@ -153,6 +153,7 @@ static void on_sigint(int sig) {
 #endif
 
 static int host_run_headless(const ewvm_config_t* cfg, host_ctx_t* ctx) {
+	setvbuf(stderr, NULL, _IONBF, 0); /* TEMP diag */
 	ewvm_host_t h;
 	memset(&h, 0, sizeof(h));
 	h.priv = ctx;
@@ -376,7 +377,7 @@ static void scan_iso_dir(const char* dir) {
 /* Resolve a listed ISO name to a real path: prefer the per-user data dir,
    fall back to the shared /data/ewvm drop directory (used in place). */
 static void resolve_iso_path(const char* name, char* out, size_t len) {
-	char full[512];
+	char full[256];
 	struct stat st;
 	snprintf(full, sizeof(full), "%s/%s", g_front.data_dir, name);
 	if(stat(full, &st) == 0 && S_ISREG(st.st_mode)) {
@@ -388,7 +389,8 @@ static void resolve_iso_path(const char* name, char* out, size_t len) {
 		snprintf(out, len, "%s", full);
 		return;
 	}
-	snprintf(out, len, "%s/%s", g_front.data_dir, name);
+	snprintf(full, sizeof(full), "%s/%s", g_front.data_dir, name);
+	snprintf(out, len, "%s", full);
 }
 
 static void refresh_isos(int keep_selection) {

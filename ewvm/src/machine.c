@@ -567,6 +567,13 @@ static int boot_from_sources(ewvm_vm_t* vm, load_src_t* ksrc,
 	vm->dtb_buf = dtb_mem;
 	vm->dtb_pa = dtb_pa;
 	vm->dtb_size = (uint64_t)fdt_size;
+	{ /* TEMP diag: dump the generated FDT for offline inspection */
+		FILE* df = fopen("/tmp/ewvm_dbg.dtb", "wb");
+		if(df != NULL) {
+			fwrite(dtb_mem, 1, (size_t)fdt_size, df);
+			fclose(df);
+		}
+	}
 	vm->initrd_pa = initrd_pa;
 	vm->initrd_size = initrd_size;
 	vm->boot_pc = KERNEL_LOAD_PA;

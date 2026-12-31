@@ -76,6 +76,12 @@ struct ewvm_vm {
 void vm_log(ewvm_vm_t* vm, const char* fmt, ...);
 void vm_error(ewvm_vm_t* vm, const char* fmt, ...);
 
+/* TEMP diag counters (EWVM_DBG) */
+extern uint64_t ewvm_dbg_uart_tx;
+extern uint64_t ewvm_dbg_blk_req;
+extern uint64_t ewvm_dbg_timer_raise;
+extern uint64_t ewvm_dbg_irq_take;
+
 /* interrupt plumbing */
 void vm_raise_irq(ewvm_vm_t* vm, uint32_t intid);
 void vm_lower_irq(ewvm_vm_t* vm, uint32_t intid);
