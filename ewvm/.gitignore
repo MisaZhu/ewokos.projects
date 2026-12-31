@@ -1,0 +1,11 @@
+# cross build objects / deps
+/aarch64/
+/arm/
+/riscv/
+/x86/
+*.d
+# host selftest binary
+/tests/test_ewvm
+/tests/test_ewvm.dSYM/
+# scratch debug artifacts
+.tmp_*
