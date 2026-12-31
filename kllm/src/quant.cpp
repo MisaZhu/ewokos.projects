@@ -758,9 +758,8 @@ static inline uint64_t row_chunk(uint64_t units) {
   return c;
 }
 
-static inline bool next_row_range(RowCursor* cur, uint64_t units,
-                                  uint64_t* r0, uint64_t* r1) {
-  const uint64_t chunk = row_chunk(units);
+static inline bool claim_rows(RowCursor* cur, uint64_t units, uint64_t chunk,
+                              uint64_t* r0, uint64_t* r1) {
   const uint64_t start = cur->next.fetch_add(chunk, std::memory_order_relaxed);
   if (start >= units) return false;
   uint64_t end = start + chunk;
@@ -768,6 +767,25 @@ static inline bool next_row_range(RowCursor* cur, uint64_t units,
   *r0 = start;
   *r1 = end;
   return true;
+}
+
+static inline bool next_row_range(RowCursor* cur, uint64_t units,
+                                  uint64_t* r0, uint64_t* r1) {
+  return claim_rows(cur, units, row_chunk(units), r0, r1);
+}
+
+static inline bool next_q4_rows(RowCursor* cur, uint64_t units, uint64_t cols,
+                                uint64_t* r0, uint64_t* r1) {
+#if defined(KLLM_RASPI5)
+  // For short Q4_K rows the default can require 256 atomic claims per
+  // projection. Keep at least 16 chunks for load balancing on the four
+  // Cortex-A76 cores. Wider rows and large matrices keep the default.
+  if (cols <= 2048 && units >= 32 && units < 8192) {
+    const uint64_t chunk = std::min<uint64_t>(units / 16, 32);
+    return claim_rows(cur, units, chunk, r0, r1);
+  }
+#endif
+  return next_row_range(cur, units, r0, r1);
 }
 
 class RowPool {
@@ -1389,7 +1407,7 @@ static void q8k_matvec_rows(void* vp, int tid, int nthreads) {
   const uint64_t nb = j->cols / 256;
   if (j->type == GGMLType::Q4_K) {
     uint64_t r0, r1;
-    while (next_row_range(j->cur, j->rows, &r0, &r1)) {
+    while (next_q4_rows(j->cur, j->rows, j->cols, &r0, &r1)) {
       for (uint64_t r = r0; r < r1; ++r) {
         const uint8_t* row = j->w + r * j->row_bytes;
         for (uint32_t t = 0; t < j->n_tokens; ++t) {
@@ -1688,7 +1706,7 @@ static void multi_matvec_rows(void* vp, int tid, int nthreads) {
     const MultiMatvecOp& op = j->ops[oi];
     if (op.type == GGMLType::Q4_K) {
       uint64_t r0, r1;
-      while (next_row_range(&j->cur[oi], op.rows, &r0, &r1)) {
+      while (next_q4_rows(&j->cur[oi], op.rows, j->cols, &r0, &r1)) {
         for (uint64_t r = r0; r < r1; ++r)
           op.y[r] = dot_q4_k_q8_k_arm_opt(op.w + r * op.row_bytes, j->xq, j->cols);
       }

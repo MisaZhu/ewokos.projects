@@ -84,7 +84,7 @@ ifeq ($(HW),raspi5)
 ifeq ($(KLLM_CPU_ONLY),1)
 SUPPORTED_HW += raspi5
 CXXFLAGS += -march=armv8.2-a+dotprod
-$(TASK_OBJ): CXXFLAGS += -DKLLM_RASPI5=1
+$(TASK_OBJ) $(OBJDIR)/src/quant.o: CXXFLAGS += -DKLLM_RASPI5=1
 endif
 endif
 ifeq ($(HW),dgx.spark)
