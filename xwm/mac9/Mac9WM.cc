@@ -436,11 +436,17 @@ void Mac9WM::drawDragFrame(graph_t* g, grect_t* r) {
 void Mac9WM::drawResize(graph_t* g, xinfo_t* info, grect_t* r, bool top) {
 	if(!top)
 		return;
-	if(r->x + r->w/2 < info->winr.w/2)
-		return;
 	int t = hs(1);
 	if(t < 1) t = 1;
-	int W = info->winr.w, H = info->winr.h;
+	/*winr carries the right/bottom shadow bands; the grow box belongs to the
+	  frame rect, so measure from winr minus shadow or the whole box gets
+	  dragged out into the shadow by shadow px*/
+	int shadow = ((info->style & XWIN_STYLE_NO_FRAME) != 0 ||
+			info->state == XWIN_STATE_MAX) ? 0 : (int)xwm.theme.shadow;
+	int W = info->winr.w - shadow;
+	int H = info->winr.h - shadow;
+	if(r->x + r->w/2 < W/2)
+		return;
 
 	/*black border: left column runs from the top row down to the client's
 	  bottom edge row, top row stops before the frame's inner white column*/
