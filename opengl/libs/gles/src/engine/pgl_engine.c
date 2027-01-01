@@ -780,6 +780,27 @@ void gles_engine_read_pixels(GEint x, GEint y, GEint w, GEint h,
     dst = (unsigned char *)pixels;
     stride = ((size_t)w * (size_t)bpp + (size_t)g_ctx.pack_alignment - 1u) /
              (size_t)g_ctx.pack_alignment * (size_t)g_ctx.pack_alignment;
+    /* Full-frame RGBA8 readback: the fb is NOCACHE shm, so the generic
+     * per-pixel loop below pays one uncached load plus four byte stores per
+     * pixel (~20ms at 1280x667).  Copy whole words instead: the fb word is
+     * 0xAARRGGBB and the GL_RGBA byte order is R,G,B,A, i.e. the same word
+     * with R and B exchanged.  One uncached load + one cached store per
+     * pixel instead of five uncached-touching byte ops. */
+    if (x == 0 && y == 0 && w == g_w && h == g_h &&
+        format == GLES2_GL_RGBA && type == GLES2_GL_UNSIGNED_BYTE &&
+        stride == (size_t)w * 4u) {
+        size_t row, col;
+        for (row = 0; row < (size_t)h; ++row) {
+            const u32 *src = fb + (size_t)(h - 1 - row) * (size_t)w;
+            u32 *out = (u32 *)(dst + row * stride);
+            for (col = 0; col < (size_t)w; ++col) {
+                u32 p = src[col];
+                out[col] = (p & 0xFF00FF00u) | ((p & 0x00FF0000u) >> 16) |
+                           ((p & 0x000000FFu) << 16);
+            }
+        }
+        return;
+    }
     for (row = 0; row < h; ++row) {
         int64_t sy = (int64_t)g_h - 1 - ((int64_t)y + row);
         for (col = 0; col < w; ++col) {
@@ -3339,14 +3360,25 @@ static int gpu_colora_reserve(int nverts)
 static int gpu_read_attrib(const glVertex_Attrib *v, GLsizei vi, float *out, int ncomp)
 {
     const glBuffer *b;
+    const uint8_t *base;
     GLsizeiptr off;
     if (v->type != GL_FLOAT || v->size < ncomp) return 0;
     if (v->buf >= (GLuint)g_ctx.buffers.size) return 0;
     b = &g_ctx.buffers.a[v->buf];
-    if (!b->data) return 0;
-    off = v->offset + (GLsizeiptr)v->stride * (GLsizeiptr)vi;
-    if (off < 0 || off + (GLsizeiptr)ncomp * 4 > (GLsizeiptr)b->size) return 0;
-    memcpy(out, b->data + off, (size_t)ncomp * sizeof(float));
+    if (b->data) {
+        base = (const uint8_t *)b->data;
+        off = v->offset + (GLsizeiptr)v->stride * (GLsizeiptr)vi;
+        if (off < 0 || off + (GLsizeiptr)ncomp * 4 > (GLsizeiptr)b->size) return 0;
+    } else if (!v->buf && v->offset) {
+        /* Client-side array (no VBO): buf 0's data is NULL and offset holds the
+         * raw client pointer, exactly as portablegl's get_v_attrib reads it.
+         * The CPU interpreter draws these, so the GPU staging must too. */
+        base = (const uint8_t *)(uintptr_t)v->offset;
+        off = (GLsizeiptr)v->stride * (GLsizeiptr)vi;
+    } else {
+        return 0;
+    }
+    memcpy(out, base + off, (size_t)ncomp * sizeof(float));
     return 1;
 }
 
@@ -3358,24 +3390,33 @@ static int gpu_read_attrib_color(const glVertex_Attrib *v, GLsizei vi,
                                  float *out, int ncomp)
 {
     const glBuffer *b;
+    const uint8_t *base;
     GLsizeiptr off;
     int k, esz;
     if (v->size < ncomp) return 0;
     if (v->buf >= (GLuint)g_ctx.buffers.size) return 0;
     b = &g_ctx.buffers.a[v->buf];
-    if (!b->data) return 0;
     if (v->type == GL_FLOAT)
         esz = 4;
     else if (v->type == GL_UNSIGNED_BYTE && v->normalized)
         esz = 1;
     else
         return 0;
-    off = v->offset + (GLsizeiptr)v->stride * (GLsizeiptr)vi;
-    if (off < 0 || off + (GLsizeiptr)ncomp * esz > (GLsizeiptr)b->size) return 0;
-    if (esz == 4) {
-        memcpy(out, b->data + off, (size_t)ncomp * sizeof(float));
+    if (b->data) {
+        base = (const uint8_t *)b->data;
+        off = v->offset + (GLsizeiptr)v->stride * (GLsizeiptr)vi;
+        if (off < 0 || off + (GLsizeiptr)ncomp * esz > (GLsizeiptr)b->size) return 0;
+    } else if (!v->buf && v->offset) {
+        /* Client-side array: offset is the raw pointer (see gpu_read_attrib). */
+        base = (const uint8_t *)(uintptr_t)v->offset;
+        off = (GLsizeiptr)v->stride * (GLsizeiptr)vi;
     } else {
-        const uint8_t *p = (const uint8_t *)b->data + off;
+        return 0;
+    }
+    if (esz == 4) {
+        memcpy(out, base + off, (size_t)ncomp * sizeof(float));
+    } else {
+        const uint8_t *p = base + off;
         for (k = 0; k < ncomp; ++k) out[k] = (float)p[k] / 255.0f;
     }
     return 1;
@@ -3468,22 +3509,24 @@ static int gpu_tessellate_colora(gpu_stage *st, GLenum mode, GLint first,
 }
 
 /* Append one INDEXED triangle to the stride-10 colour-tex staging: attr0 =
- * position (vec2 -> xyz with z=0, matching the imgui VS's vec4(aPosition,0,1)),
- * attr1 = uv (vec2), attr2 = colour (rgba, normalised).  Layout matches
- * geom_xform_texcol_cs_glsl binding 1: [0..2]=pos [3..4]=uv [5..8]=rgba [9]=pad. */
+ * position (vec3 passed through; a 2-component imgui attribute gets z=0,
+ * matching its vec4(aPosition,0,1)), attr1 = uv (vec2), attr2 = colour (rgba,
+ * normalised).  Layout matches geom_xform_texcol_cs_glsl binding 1:
+ * [0..2]=pos [3..4]=uv [5..8]=rgba [9]=pad. */
 static int gpu_stage_tri_tcol(gpu_stage *st, const glVertex_Attrib *a0,
                               const glVertex_Attrib *a1, const glVertex_Attrib *a2,
                               GLsizei i0, GLsizei i1, GLsizei i2)
 {
     GLsizei idx[3];
-    float p[2], q[2], cc[4], *dst;
-    int k;
+    float p[3], q[2], cc[4], *dst;
+    int k, npos = (a0->size >= 3) ? 3 : 2;
     if (st->n + 3 > st->cap) return 0;
     idx[0] = i0; idx[1] = i1; idx[2] = i2;
     for (k = 0; k < 3; ++k) {
         dst = st->v + (size_t)(st->n + k) * GPU_TEXCOL_STRIDE;
-        if (!gpu_read_attrib(a0, idx[k], p, 2)) return 0;
-        dst[0] = p[0]; dst[1] = p[1]; dst[2] = 0.0f;
+        if (!gpu_read_attrib(a0, idx[k], p, npos)) return 0;
+        dst[0] = p[0]; dst[1] = p[1];
+        dst[2] = (npos == 3) ? p[2] : 0.0f;
         if (!gpu_read_attrib(a1, idx[k], q, 2)) return 0;
         dst[3] = q[0]; dst[4] = q[1];
         if (!gpu_read_attrib_color(a2, idx[k], cc, 4)) return 0;
@@ -4101,7 +4144,12 @@ static int gpu_try_draw_arrays(GLenum mode, GLint first, GLsizei count)
     if (!va[0].enabled || va[0].type != GL_FLOAT || va[0].size < 3) return 0;
     if (!va[1].enabled || va[1].type != GL_FLOAT) return 0;
     if (va[1].size < (e->textured ? 2 : 3)) return 0;
-    cola = e->color && !e->textured && blend == PGL_G3D_BLEND_ALPHA &&
+    /* ADDITIVE with a 4-component colour attribute also rides the stride-7
+     * path: the kernel's add mode is dst + src*a, so dropping the per-vertex
+     * alpha (stride-6 staging forces a=1) would turn soft radial glows into
+     * hard opaque discs. */
+    cola = e->color && !e->textured &&
+           (blend == PGL_G3D_BLEND_ALPHA || blend == PGL_G3D_BLEND_ADD) &&
            va[1].size >= 4;
 
     if (e->inst_lit) {

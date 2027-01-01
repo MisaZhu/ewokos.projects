@@ -465,6 +465,15 @@ pgl_g3d_prog pgl_g3d_program_compile(const char* vert_glsl, const char* frag_gls
 			v_tpw = 0;
 			raster_src = geom_raster_tile_cs_glsl;
 		}
+		/* qcom 8gen3: the compiler backend replaces the generic gouraud
+		 * kernel with a pixel-owned fullscreen binned kernel, which pays a
+		 * full-screen dispatch and a per-pixel triangle loop on every draw
+		 * (~2.3ms/draw measured).  The cooperative one-workgroup-per-triangle
+		 * tile kernel (not specialization-matched) avoids both. */
+		if (gpu_ver == 690u && !v_tex) {
+			v_tpw = 0;
+			raster_src = geom_raster_tile_cs_glsl;
+		}
 		/* gfx1151 imgui texcol: a 32x32-pixel tile rasteriser (8x8 threads)
 		 * replaces the one-workgroup-per-triangle kernel, so large UI quads
 		 * parallelise across tiles instead of stalling two workgroups on one
