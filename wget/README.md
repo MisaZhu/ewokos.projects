@@ -8,7 +8,7 @@ OpenSSL anywhere.  Compression uses the SDK zlib; DNS/sockets use libsocket.
 | Directory | Content |
 |---|---|
 | `upstream` | Upstream wget source tree (tag `v1.24.5`, zero local diff; GitHub mirror — savannah was unreachable) |
-| `port/ewokos` | Curated one-off cross-configure output: `config.h`, `lib/` (gnulib module snapshot incl. the generated wrapper headers and the `fpurge`/`freading`/`fseeko` EwokOS `FILE` branches), `build_info.c` / `css_.c` (generated sources), `preinclude.h` (C-locale multibyte/`wctomb`/`wcscat`/`tcgetpgrp`/`setresuid` shims), `wctype.c` (`wctype`/`iswctype` absent from libc), `wolfssl-file.[ch]` (file-loading APIs missing from the `NO_FILESYSTEM` wolfSSL), `include/` (`utime.h`, `netinet/in.h` `s_addr` shadows), `data/` (system `wgetrc` + CA bundle), `env.sh` / `config.site` / `pkgconfig/` (regeneration environment) |
+| `port/ewokos` | Curated one-off cross-configure output: `config.h`, `lib/` (gnulib module snapshot incl. the generated wrapper headers and the `fpurge`/`freading`/`fseeko` EwokOS `FILE` branches), `build_info.c` / `css_.c` (generated sources), `preinclude.h` (C-locale multibyte/`wctomb`/`wcscat`/`tcgetpgrp`/`setresuid` shims), `wctype.c` (`wctype`/`iswctype` absent from libc), `peek.c` (`MSG_PEEK` emulation, see below), `wolfssl-file.[ch]` (file-loading APIs missing from the `NO_FILESYSTEM` wolfSSL), `include/` (`utime.h`, `netinet/in.h` `s_addr` shadows), `data/` (system `wgetrc` + CA bundle), `env.sh` / `config.site` / `pkgconfig/` (regeneration environment) |
 
 ## Build
 
@@ -28,6 +28,13 @@ SDK archives on demand, and links:
 `--allow-multiple-definition` is required: configure judged libc's
 `strncasecmp` missing, so gnulib carries its own copy (same resolution the
 one-off cross link used).
+
+`--wrap=recv --wrap=read --wrap=close` route through `port/ewokos/peek.c`:
+libsocket/netd do not implement `MSG_PEEK` (recv drops the flags and always
+consumes), while wget's `fd_read_hunk` peeks before draining each header
+line.  The shim parks peeked bytes in a per-fd pushback buffer that
+subsequent `read`/`recv` drain first; without it the HTTP status line is
+swallowed ("Malformed status line") and TLS handshakes desync.
 
 Products:
 

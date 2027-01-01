@@ -88,7 +88,8 @@ SRC_BASE = \
 LIB_OBJS = $(addprefix $(ARCH)/lib/,$(addsuffix .o,$(LIB_BASE) $(LIB_SUBDIR_BASE)))
 SRC_OBJS = $(addprefix $(ARCH)/src/,$(addsuffix .o,$(SRC_BASE)))
 PORT_OBJS = $(ARCH)/port/build_info.o $(ARCH)/port/css_.o \
-	$(ARCH)/port/wolfssl-file.o $(ARCH)/port/wctype.o $(GEN)/version.o
+	$(ARCH)/port/wolfssl-file.o $(ARCH)/port/wctype.o \
+	$(ARCH)/port/peek.o $(GEN)/version.o
 OBJS = $(LIB_OBJS) $(SRC_OBJS) $(PORT_OBJS)
 
 # -std=gnu23: the gnulib snapshot assumes C23 (bool/true/false keywords, no
@@ -123,7 +124,8 @@ $(BUILD_DIR)/lib/libwolfssl.a $(BUILD_DIR)/lib/libsocket.a:
 
 $(TASK): $(OBJS) $(BUILD_DIR)/lib/libwolfssl.a $(BUILD_DIR)/lib/libsocket.a \
 		$(BUILD_DIR)/lib/libz.a $(BUILD_DIR)/lib/libewoksys.a
-	$(LD) -Ttext=100 --allow-multiple-definition $(OBJS) -o $(TASK) \
+	$(LD) -Ttext=100 --allow-multiple-definition \
+	    --wrap=recv --wrap=read --wrap=close $(OBJS) -o $(TASK) \
 		$(LDFLAGS) -lwolfssl -lsocket -lz $(EWOK_LIBC)
 
 $(ARCH)/lib/%.o: $(PORT)/lib/%.c
