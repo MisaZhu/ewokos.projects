@@ -39,6 +39,7 @@ DIRS = sdl2 \
 	SGLang \
 	ewuikit \
 	clitools \
+	sokol \
 	nshdesk \
 	towerbuilder \
 	ewvm
@@ -163,12 +164,21 @@ kudacc:
 	@$(MAKE) -C kudacc
 
 
+# sokol (git submodule of purefactory/sokol) provides the standalone C11 3D
+# scene/offscreen rendering library (libsokol.a + <sokol/*.h>, AArch64 NEON SW
+# rasterizer, BVH/LOD/skinning/pass APIs, and /bin/sokolbench) usable by any
+# native EwokOS C app as well as nshdesk.  Links only system SDK archives so it
+# carries no prerequisites of its own; optional `make -C sokol gfx-vulkan`
+# builds a separate libsokol_gfx_vk.a against sibling vulkan/include.
+#
 # nshdesk (git submodule of purefactory/ewokos-desktop, with nested third_party/nsh)
 # provides a pure-EwokOS AArch64 native desktop stack (deskd compositor, audiod,
-# xdeskd, /bin/nsh TSX runtime, libdesk.a/libdui.a, and apps).  It links only
-# system SDK archives staged before projs runs, so it carries no ordering edge
-# against other projects.  It skips gracefully if the submodule is uninitialized,
-# on non-aarch64 targets, or on hosts without Rust >= 1.97 + aarch64-unknown-linux-musl.
+# xdeskd, /bin/nsh TSX runtime, libdesk.a/libdui.a, and apps).  Order nshdesk
+# after sokol so it consumes the staged $(SDK_DIR)/lib/libsokol.a and headers
+# directly without duplicating builds.  It skips gracefully if the submodule is
+# uninitialized, on non-aarch64 targets, or on hosts without Rust >= 1.97 +
+# aarch64-unknown-linux-musl.
+nshdesk: sokol
 
 # Paths of all git submodules registered in projects/.gitmodules (both the
 # DIRS entries that are submodules themselves, e.g. nshdesk, and nested ones

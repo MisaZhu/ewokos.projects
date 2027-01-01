@@ -19,3 +19,6 @@
 [submodule "wget/upstream"]
 	path = wget/upstream
 	url = https://github.com/mirror/wget.git
+[submodule "sokol"]
+	path = sokol
+	url = https://github.com/purefactory/sokol.git

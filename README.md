@@ -40,6 +40,14 @@ Highlights:
   command into `rootfs/bin`, with a 153-test host suite (`make test`) and
   AArch64 cross-build. See [`clitools/README.md`](clitools/README.md) and
   [wiki 35](../docs/wiki/35-clitools.md) ([中文](../docs/wiki/35-clitools.zh.md)).
+- **sokol** (`sokol/`, git submodule of `purefactory/sokol`) — standalone C11
+  3D rendering library (`libsokol.a` + `<sokol/*.h>`, AArch64 NEON SW
+  rasterizer with PBR/shadows/BVH/LOD/skinning, host Vulkan/Metal/WebGPU GPU
+  backends, and `rootfs/bin/sokolbench`) usable directly by native EwokOS C
+  apps, `nsh`, and `nshdesk`. Stages into `$(SDK_DIR)/lib/libsokol.a`,
+  `$(SDK_DIR)/include/sokol/`, and `$(SDK_DIR)/rootfs/bin/sokolbench` with no
+  desktop dependency; optional `make -C sokol gfx-vulkan` builds
+  `libsokol_gfx_vk.a` for low-level `sg_*` Vulkan apps.
 - **nshdesk** (`nshdesk/`, git submodule of `purefactory/ewokos-desktop`) —
   AArch64 native desktop stack (`deskd` compositor, `audiod` mixer, `xdeskd`
   `/dev/x` bridge, `/bin/nsh` multi-app TSX runtime, `libdesk.a`/`libdui.a`,
