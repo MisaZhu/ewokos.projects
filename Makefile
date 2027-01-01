@@ -166,10 +166,15 @@ kudacc:
 
 # sokol (git submodule of purefactory/sokol) provides the standalone C11 3D
 # scene/offscreen rendering library (libsokol.a + <sokol/*.h>, AArch64 NEON SW
-# rasterizer, BVH/LOD/skinning/pass APIs, and /bin/sokolbench) usable by any
-# native EwokOS C app as well as nshdesk.  Links only system SDK archives so it
-# carries no prerequisites of its own; optional `make -C sokol gfx-vulkan`
-# builds a separate libsokol_gfx_vk.a against sibling vulkan/include.
+# rasterizer, automatic EwokOS PGL_G3D hardware GLES2 GPU backend on GPU boards,
+# BVH/LOD/skinning/pass APIs, /bin/sokolbench, and native libx /apps/sokol3d-demo)
+# usable by any native EwokOS C app as well as nshdesk.  The CPU-only build does
+# not need opengl, but order sokol after opengl (same idiom as opencl/vulkan) so
+# parallel machine builds on PGL_G3D=yes GPU targets always find libEGL/libGLESv2
+# staged before sokol compiles its hardware GPU backend.  Optional
+# `make -C sokol gfx-vulkan` builds a separate libsokol_gfx_vk.a against sibling
+# vulkan/include.
+sokol: opengl
 #
 # nshdesk (git submodule of purefactory/ewokos-desktop, with nested third_party/nsh)
 # provides a pure-EwokOS AArch64 native desktop stack (deskd compositor, audiod,
