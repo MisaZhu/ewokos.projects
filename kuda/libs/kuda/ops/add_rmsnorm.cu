@@ -120,17 +120,17 @@ __global__ void __launch_bounds__(256) add_rmsnorm(const float *a, const float *
     float inv = rsqrtf(tot / (float)cols + eps);
     for (uint32_t j = li * 8u; j < n; j += 2048u) {
         if (j + 8u <= n) {
-            y[j] = gamma[j] * (a[j] + b[j]) * inv;
-            y[j + 1u] = gamma[j + 1u] * (a[j + 1u] + b[j + 1u]) * inv;
-            y[j + 2u] = gamma[j + 2u] * (a[j + 2u] + b[j + 2u]) * inv;
-            y[j + 3u] = gamma[j + 3u] * (a[j + 3u] + b[j + 3u]) * inv;
-            y[j + 4u] = gamma[j + 4u] * (a[j + 4u] + b[j + 4u]) * inv;
-            y[j + 5u] = gamma[j + 5u] * (a[j + 5u] + b[j + 5u]) * inv;
-            y[j + 6u] = gamma[j + 6u] * (a[j + 6u] + b[j + 6u]) * inv;
-            y[j + 7u] = gamma[j + 7u] * (a[j + 7u] + b[j + 7u]) * inv;
+            y[j] = gamma[j] * s[j] * inv;
+            y[j + 1u] = gamma[j + 1u] * s[j + 1u] * inv;
+            y[j + 2u] = gamma[j + 2u] * s[j + 2u] * inv;
+            y[j + 3u] = gamma[j + 3u] * s[j + 3u] * inv;
+            y[j + 4u] = gamma[j + 4u] * s[j + 4u] * inv;
+            y[j + 5u] = gamma[j + 5u] * s[j + 5u] * inv;
+            y[j + 6u] = gamma[j + 6u] * s[j + 6u] * inv;
+            y[j + 7u] = gamma[j + 7u] * s[j + 7u] * inv;
         } else {
             for (uint32_t i = j; i < n; i++)
-                y[i] = gamma[i] * (a[i] + b[i]) * inv;
+                y[i] = gamma[i] * s[i] * inv;
         }
     }
 }
@@ -182,17 +182,17 @@ __global__ void __launch_bounds__(256) add_rmsnorm_rows(const float *a, const fl
     for (uint32_t j = li * 8u; j < n; j += 2048u) {
         if (j + 8u <= n) {
             uint32_t q = o + j;
-            y[q] = gamma[j] * (a[q] + b[q]) * inv;
-            y[q + 1u] = gamma[j + 1u] * (a[q + 1u] + b[q + 1u]) * inv;
-            y[q + 2u] = gamma[j + 2u] * (a[q + 2u] + b[q + 2u]) * inv;
-            y[q + 3u] = gamma[j + 3u] * (a[q + 3u] + b[q + 3u]) * inv;
-            y[q + 4u] = gamma[j + 4u] * (a[q + 4u] + b[q + 4u]) * inv;
-            y[q + 5u] = gamma[j + 5u] * (a[q + 5u] + b[q + 5u]) * inv;
-            y[q + 6u] = gamma[j + 6u] * (a[q + 6u] + b[q + 6u]) * inv;
-            y[q + 7u] = gamma[j + 7u] * (a[q + 7u] + b[q + 7u]) * inv;
+            y[q] = gamma[j] * s[q] * inv;
+            y[q + 1u] = gamma[j + 1u] * s[q + 1u] * inv;
+            y[q + 2u] = gamma[j + 2u] * s[q + 2u] * inv;
+            y[q + 3u] = gamma[j + 3u] * s[q + 3u] * inv;
+            y[q + 4u] = gamma[j + 4u] * s[q + 4u] * inv;
+            y[q + 5u] = gamma[j + 5u] * s[q + 5u] * inv;
+            y[q + 6u] = gamma[j + 6u] * s[q + 6u] * inv;
+            y[q + 7u] = gamma[j + 7u] * s[q + 7u] * inv;
         } else {
             for (uint32_t i = j; i < n; i++)
-                y[o + i] = gamma[i] * (a[o + i] + b[o + i]) * inv;
+                y[o + i] = gamma[i] * s[o + i] * inv;
         }
     }
 }

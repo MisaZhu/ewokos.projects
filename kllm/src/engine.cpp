@@ -20,6 +20,22 @@
 namespace kllm {
 static double g_lt_ms[32]; static uint64_t g_lt_cnt[32];
 
+// Per-layer residual checksum diagnostic (KLLM_LAYER_DIAG): localizes where the
+// v3 GPU path diverges from the host reference by dumping an FNV-1a of the wide
+// residual after each layer in both paths.
+static void layer_diag(int layer, Backend& be, const float* res, size_t n) {
+  static const bool on = std::getenv("KLLM_LAYER_DIAG") != nullptr;
+  if (!on) return;
+  be.musa_v3_sync();
+  be.synchronize();
+  be.invalidate_host_range(const_cast<float*>(res), n * sizeof(float));
+  uint64_t h = 1469598103934665603ull;
+  const uint8_t* b = reinterpret_cast<const uint8_t*>(res);
+  for (size_t i = 0; i < n * 4; ++i) { h ^= b[i]; h *= 1099511628211ull; }
+  std::fprintf(stderr, "LAYERDIAG l=%d chk=%016llx f0=%.6f f1=%.6f\n", layer,
+               (unsigned long long)h, res[0], res[1]);
+}
+
 namespace {
 
 // Granularity of the pool's page-locking. Each of the 40 layer arenas can
@@ -234,6 +250,15 @@ void pack_routed_q5_expert(const uint8_t* raw, uint8_t* dst) {
   pack_routed_q5_matrix(raw, dst, 512, 2048);
   pack_routed_q5_matrix(raw + kMatRaw, dst + kMatPacked, 512, 2048);
   pack_routed_q6_matrix(raw + 2ull * kMatRaw, dst + 2ull * kMatPacked, 2048, 512);
+}
+// MTP blk.40: routed experts are Q5_K gate/up AND Q5_K down (the trunk routed_q5
+// layers carry Q6_K down). gu=14 + dn=17 (moe_type=3) consume this layout.
+void pack_routed_q5q5_expert(const uint8_t* raw, uint8_t* dst) {
+  constexpr uint64_t kMatRaw = 720896ull;
+  constexpr uint64_t kMatPacked = 753664ull;
+  pack_routed_q5_matrix(raw, dst, 512, 2048);
+  pack_routed_q5_matrix(raw + kMatRaw, dst + kMatPacked, 512, 2048);
+  pack_routed_q5_matrix(raw + 2ull * kMatRaw, dst + 2ull * kMatPacked, 2048, 512);
 }
 void pack_routed_iq4_expert(const uint8_t* raw, uint8_t* dst) {
   constexpr uint64_t kUpRaw = 557056ull;
@@ -1512,6 +1537,7 @@ void Engine::decode(Backend& be, uint32_t token, float* logits, const float* emb
     if (be.musa_v3_ready() && !opt_.trace && !opt_.route_sink && il == 0u) {
       bool head_done = false;
       uint32_t v3_tok = 0u;
+      const bool ldiag = std::getenv("KLLM_LAYER_DIAG") != nullptr;
       auto prof_v3 = [&]() {
         if (!opt_.profile) return;
         be.musa_v3_sync();
@@ -1535,6 +1561,7 @@ void Engine::decode(Backend& be, uint32_t token, float* logits, const float* emb
         if (cl.dn) {
           uint32_t end_l = cur_l + 1u;
           while (end_l < n_layer_ && layers_[end_l].dn && !layers_[end_l].ple) ++end_l;
+          if (ldiag) end_l = cur_l + 1u;
           const bool do_head = (end_l == n_layer_) && head_enabled_;
           if (!be.musa_v3_run_range(cur_l, end_l, static_cast<float*>(res_dev), false, do_head,
                                     do_head ? static_cast<float*>(v3_logits_->data()) : nullptr,
@@ -1542,6 +1569,7 @@ void Engine::decode(Backend& be, uint32_t token, float* logits, const float* emb
             throw std::runtime_error("kllm musa_v3: dn range failed");
           if (do_head) head_done = true;
           prof_v3();
+          if (ldiag) layer_diag((int)cur_l, be, static_cast<const float*>(res_dev), hc * n_embd);
           lap(prof_v3_dn_range_seconds_);
           lap(dn_seconds_);
           cur_l = end_l;
@@ -1592,6 +1620,7 @@ void Engine::decode(Backend& be, uint32_t token, float* logits, const float* emb
           }
           uint32_t end_l = cur_l + 1u;
           while (end_l < n_layer_ && layers_[end_l].dn && !layers_[end_l].ple) ++end_l;
+          if (ldiag) end_l = cur_l + 1u;
           const bool do_head = (end_l == n_layer_) && head_enabled_;
           if (!be.musa_v3_run_range(cur_l, end_l, static_cast<float*>(res_dev), true, do_head,
                                     do_head ? static_cast<float*>(v3_logits_->data()) : nullptr,
@@ -1599,6 +1628,7 @@ void Engine::decode(Backend& be, uint32_t token, float* logits, const float* emb
             throw std::runtime_error("kllm musa_v3: attn+moe range failed");
           if (do_head) head_done = true;
           prof_v3();
+          if (ldiag) layer_diag((int)cur_l, be, static_cast<const float*>(res_dev), hc * n_embd);
           lap(prof_v3_attn_moe_seconds_);
           lap(moe_seconds_);
           cur_l = end_l;
@@ -1784,6 +1814,16 @@ void Engine::decode(Backend& be, uint32_t token, float* logits, const float* emb
     } else {
       be.hc_combine(static_cast<float*>(res_dev), blk_dev, inj_attn, hc, n_embd, 1, hc);
     }
+    if (std::getenv("KLLM_LAYER_DIAG")) {
+      be.synchronize();
+      be.invalidate_host_range(res_dev, hc_bytes);
+      uint64_t h = 1469598103934665603ull;
+      const uint8_t* b = reinterpret_cast<const uint8_t*>(res_dev);
+      for (size_t i = 0; i < hc_bytes; ++i) { h ^= b[i]; h *= 1099511628211ull; }
+      std::fprintf(stderr, "HOSTSUB l=%u dn chk=%016llx f0=%.6f f1=%.6f\n", il,
+                   (unsigned long long)h, static_cast<const float*>(res_dev)[0],
+                   static_cast<const float*>(res_dev)[1]);
+    }
     be.set_sync_tag("S3 combine1");
     emit_dev(il, "attn_mix", cur_dev, n_embd);
     emit_dev(il, "attn_inject", inj_attn, hc);
@@ -1805,6 +1845,15 @@ void Engine::decode(Backend& be, uint32_t token, float* logits, const float* emb
     prof(prof_mix_seconds_, prof_mix_gpu_seconds_);
     emit_dev(il, "ffn_mix", ffn_dev, n_embd);
     emit_dev(il, "ffn_inject", inj_ffn, hc);
+    if (std::getenv("KLLM_LAYER_DIAG") && il < 2u) {
+      be.synchronize();
+      be.invalidate_host_range(const_cast<float*>(ffn_dev), n_embd * sizeof(float));
+      uint64_t h = 1469598103934665603ull;
+      const uint8_t* b = reinterpret_cast<const uint8_t*>(ffn_dev);
+      for (size_t i = 0; i < n_embd * 4u; ++i) { h ^= b[i]; h *= 1099511628211ull; }
+      std::fprintf(stderr, "HOSTXMIX l=%u chk=%016llx f0=%.6f f1=%.6f\n", il,
+                   (unsigned long long)h, ffn_dev[0], ffn_dev[1]);
+    }
 
     const float* moe_dev = nullptr;
     if (dev_route) {
@@ -1828,6 +1877,11 @@ void Engine::decode(Backend& be, uint32_t token, float* logits, const float* emb
                                            l.moe->n_expert_used());
     for (uint32_t i = 0; i < sel.n; ++i) route_ids_[i] = static_cast<float>(sel.ids[i]);
     emit(il, "ffn_route_ids", route_ids_.data(), sel.n);
+    if (std::getenv("KLLM_LAYER_DIAG") && il < 2u) {
+      std::fprintf(stderr, "HOSTROUTE l=%u ids=", il);
+      for (uint32_t i = 0; i < sel.n; ++i) std::fprintf(stderr, "%u:%.4f ", sel.ids[i], sel.weights[i]);
+      std::fprintf(stderr, "\n");
+    }
     if (opt_.route_sink) opt_.route_sink(il, sel.ids, sel.n);
     lap2(mix_seconds_, route_seconds_);
     prof(prof_router_seconds_, prof_router_gpu_seconds_);
@@ -1913,6 +1967,7 @@ void Engine::decode(Backend& be, uint32_t token, float* logits, const float* emb
     emit_dev(il, "ffn_combine", res_dev, static_cast<size_t>(hc) * n_embd);
     lap(moe_seconds_);
     prof(prof_moe_seconds_, prof_moe_gpu_seconds_);
+    layer_diag((int)il, be, static_cast<const float*>(res_dev), hc * n_embd);
     if (graph_eligible) graph_ready_[il] = capture_serial == be.graph_capture_serial();
     if (tail_graph_eligible) graph_ready_[il] = tail_capture_serial == be.graph_capture_serial();
   }
@@ -1970,10 +2025,170 @@ uint32_t Engine::decode_argmax(Backend& be, uint32_t token, const float* embeddi
   return best;
 }
 
+void Engine::decode_batch_v3(Backend& be, const uint32_t* tokens, uint32_t n_tokens,
+                             float* logits, float* hidden_out) {
+  const auto t0 = std::chrono::steady_clock::now();
+  const uint32_t hc = hc_cfg_.hc;
+  const uint32_t n_embd = hc_cfg_.n_embd;
+  const uint64_t hc_bytes = static_cast<uint64_t>(hc) * n_embd * sizeof(float);
+  const uint64_t emb_bytes = static_cast<uint64_t>(n_embd) * sizeof(float);
+  const uint32_t kcap = 4u;
+  if (!res_batch_ || res_batch_be_ != &be || res_batch_cap_ < kcap) {
+    res_batch_ = be.alloc(kcap * hc_bytes);
+    res_batch_be_ = &be;
+    res_batch_cap_ = kcap;
+  }
+  uint8_t* res = static_cast<uint8_t*>(res_batch_->data());
+  for (uint32_t t = 0; t < n_tokens; ++t) {
+    emb_->lookup(tokens[t], embd_.data());
+    for (uint32_t c = 0; c < hc; ++c)
+      std::memcpy(res_hc_.data() + static_cast<size_t>(c) * n_embd, embd_.data(), emb_bytes);
+    be.copy_to_device_async(res + t * hc_bytes, res_hc_.data(), hc_bytes);
+  }
+  const uint32_t nv = n_vocab();
+  if (logits != nullptr) {
+    const uint32_t need = kcap * nv;
+    if (!v3b_logits_ || v3b_logits_be_ != &be || v3b_logits_cap_ < need) {
+      v3b_logits_ = be.alloc(static_cast<uint64_t>(need) * sizeof(float));
+      v3b_logits_be_ = &be;
+      v3b_logits_cap_ = need;
+    }
+  }
+  if (!be.musa_v3_batch_begin())
+    throw std::runtime_error("kllm musa_v3: batch begin failed");
+  batch_be_ = &be;
+  batch_pending_ = true;
+  batch_base_pos_ = pos_;
+  batch_base_nkv_.assign(n_layer_, 0u);
+  for (uint32_t il = 0; il < n_layer_; ++il) batch_base_nkv_[il] = attn_state_[il].n_kv;
+  batch_ple_conv_.clear();
+  batch_ple_hist_.clear();
+  const bool bprof = std::getenv("KLLM_V3B_PROF") != nullptr;
+  const auto tp0 = std::chrono::steady_clock::now();
+  double t_dn = 0.0, t_attn = 0.0, t_moe = 0.0;
+  auto pms = [](std::chrono::steady_clock::time_point a) {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now() - a).count() * 1000.0;
+  };
+  static const bool bsub = std::getenv("KLLM_V3B_SUB") != nullptr;
+  auto bsub_print = [&](Backend& be2, const uint8_t* rp, uint32_t il, const char* tag) {
+    if (!bsub) return;
+    be2.musa_v3_sync();
+    be2.invalidate_host_range(rp, hc_bytes);
+    __sync_synchronize();
+    uint64_t hh = 1469598103934665603ull;
+    for (size_t q = 0; q < static_cast<size_t>(hc_bytes); ++q) {
+      hh ^= rp[q];
+      hh *= 1099511628211ull;
+    }
+    const float* rf = reinterpret_cast<const float*>(rp);
+    std::fprintf(stderr, "V3BSUB l=%u %s chk=%016llx f0=%.6f f1=%.6f\n", il, tag,
+                 (unsigned long long)hh, rf[0], rf[1]);
+  };
+  for (uint32_t il = 0; il < n_layer_; ++il) {
+    const Layer& l = layers_[il];
+    if (l.ple) {
+      for (uint32_t t = 0; t < n_tokens; ++t) {
+        float* res_t = reinterpret_cast<float*>(res + t * hc_bytes);
+        ple_context(ple_cfg_, ple_hist_.data(), ctx_.data());
+        ple_rows(ple_cfg_, ctx_.data(), rows_.data());
+        be.musa_v3_sync();
+        be.invalidate_host_range(res_t, hc_bytes);
+        std::memcpy(res_hc_.data(), res_t, hc_bytes);
+        l.ple->forward(be, *cache_, *prefetch_, rows_.data(), res_hc_.data(), ple_state_);
+        be.copy_to_device_async(res_t, res_hc_.data(), hc_bytes);
+        if (batch_ple_conv_.size() < n_tokens) {
+          batch_ple_conv_.resize(n_tokens);
+          batch_ple_hist_.resize(n_tokens);
+        }
+        batch_ple_conv_[t] = ple_state_.conv;
+        batch_ple_hist_[t] = ple_hist_;
+      }
+    }
+    if (l.dn) {
+      const auto ta = std::chrono::steady_clock::now();
+      if (!be.musa_v3_batch_dn(il, reinterpret_cast<float*>(res), n_tokens))
+        throw std::runtime_error("kllm musa_v3: batch dn failed");
+      t_dn += pms(ta);
+      if (bsub) bsub_print(be, res, il, "dn");
+    } else {
+      const auto ta = std::chrono::steady_clock::now();
+      bool abatch = false;
+      if (l.attn && (&be != nullptr)) {
+        abatch = l.attn->forward_v3_batch(be, reinterpret_cast<float*>(res),
+                                          attn_state_[il], pos_, n_tokens,
+                                          static_cast<uint64_t>(hc) * n_embd);
+      }
+      if (!abatch) {
+        for (uint32_t t = 0; t < n_tokens; ++t) {
+          if (!l.attn->forward_v3(be, reinterpret_cast<float*>(res + t * hc_bytes),
+                                  attn_state_[il], pos_ + t))
+            throw std::runtime_error("kllm musa_v3: batch attn failed");
+        }
+      }
+      t_attn += pms(ta);
+    }
+    {
+      const auto ta = std::chrono::steady_clock::now();
+      if (!be.musa_v3_batch_moe(il, reinterpret_cast<float*>(res), n_tokens))
+        throw std::runtime_error("kllm musa_v3: batch moe failed");
+      t_moe += pms(ta);
+    }
+    if (bsub) bsub_print(be, res, il, "moe");
+  }
+  const double t_layers = pms(tp0);
+  float* lb = v3b_logits_ != nullptr ? static_cast<float*>(v3b_logits_->data()) : nullptr;
+  const auto th0 = std::chrono::steady_clock::now();
+  if (logits != nullptr) {
+    if (!be.musa_v3_batch_head(reinterpret_cast<float*>(res), n_tokens, lb))
+      throw std::runtime_error("kllm musa_v3: batch head failed");
+  }
+  if (!be.musa_v3_batch_end(n_tokens))
+    throw std::runtime_error("kllm musa_v3: batch end failed");
+  const double t_head = pms(th0);
+  if (bprof)
+    std::fprintf(stderr, "V3BPROF K=%u layers=%.1f dn=%.1f attn=%.1f moe=%.1f head+end=%.1f\n",
+                 n_tokens, t_layers, t_dn, t_attn, t_moe, t_head);
+  if (hidden_out != nullptr) {
+    be.invalidate_host_range(res, static_cast<size_t>(n_tokens) * hc_bytes);
+    __sync_synchronize();
+    std::memcpy(hidden_out, res, static_cast<size_t>(n_tokens) * hc_bytes);
+  }
+  if (logits != nullptr && lb != nullptr) {
+    be.invalidate_host_range(lb, static_cast<size_t>(n_tokens) * nv * sizeof(float));
+    __sync_synchronize();
+    std::memcpy(logits, lb, static_cast<size_t>(n_tokens) * nv * sizeof(float));
+  }
+  seconds_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+}
+
+void Engine::commit_batch_verify(uint32_t accepted) {
+  if (!batch_pending_ || batch_be_ == nullptr)
+    throw std::runtime_error("kllm musa_v3: commit without pending batch");
+  Backend& be = *batch_be_;
+  if (!be.musa_v3_batch_commit(accepted))
+    throw std::runtime_error("kllm musa_v3: batch commit failed");
+  for (uint32_t il = 0; il < n_layer_; ++il)
+    attn_state_[il].n_kv = batch_base_nkv_[il] + accepted + 1u;
+  pos_ = batch_base_pos_ + accepted + 1u;
+  if (!batch_ple_conv_.empty() && accepted < batch_ple_conv_.size()) {
+    ple_state_.conv = batch_ple_conv_[accepted];
+    ple_hist_ = batch_ple_hist_[accepted];
+  }
+  if (pool_) {
+    for (uint32_t t = 0; t <= accepted; ++t) pool_->advance_token();
+  }
+  residual_on_device_ = false;
+  batch_pending_ = false;
+}
+
 void Engine::decode_batch(Backend& be, const uint32_t* tokens, uint32_t n_tokens,
-                          float* logits) {
+                          float* logits, bool per_token, float* hidden_out) {
   if (n_tokens == 0) return;
   if (n_tokens > 64) throw std::runtime_error("decode_batch takes at most 64 tokens");
+  if (be.musa_v3_ready() && n_tokens <= 4u && per_token) {
+    decode_batch_v3(be, tokens, n_tokens, logits, hidden_out);
+    return;
+  }
   clear_layer_graphs();
 
   const uint32_t hc = hc_cfg_.hc;
@@ -2136,7 +2351,7 @@ void Engine::decode_batch(Backend& be, const uint32_t* tokens, uint32_t n_tokens
     // that: the window stays whole through the last layer's attention (the KV
     // cache needs every position) and then narrows to a single column for the
     // FFN mixer, the MoE and the head.
-    const bool tail_only = il + 1 == n_layer_;
+    const bool tail_only = (il + 1 == n_layer_) && !per_token;
     const uint32_t ffn_tokens = tail_only ? 1 : n_tokens;
     const uint32_t ffn_first = tail_only ? n_tokens - 1 : 0;
     uint8_t* res_ffn = tail_only ? res + static_cast<size_t>(ffn_first) * hc_bytes : res;
@@ -2373,14 +2588,189 @@ void Engine::decode_batch(Backend& be, const uint32_t* tokens, uint32_t n_tokens
   be.copy_to_host(res_hc_.data(), res + (n_tokens - 1) * hc_bytes, hc_bytes);
   residual_on_device_ = false;
   if (head_enabled_ && logits) {
-    head_->forward(be, *cache_, reinterpret_cast<const float*>(res + (n_tokens - 1) * hc_bytes),
-                   logits);
+    if (per_token) {
+      head_->forward_batch(be, *cache_, reinterpret_cast<const float*>(res), n_tokens, logits);
+    } else {
+      head_->forward(be, *cache_, reinterpret_cast<const float*>(res + (n_tokens - 1) * hc_bytes),
+                     logits);
+    }
+  }
+  if (per_token && hidden_out) {
+    be.copy_to_host(hidden_out, res, static_cast<size_t>(n_tokens) * hc_bytes);
   }
   seconds_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 }
 
+void Engine::save_verify_state(VerifySnapshot& s) const {
+  s.dn_conv.resize(n_layer_);
+  s.dn_ssm.resize(n_layer_);
+  s.attn_nkv.resize(n_layer_);
+  s.attn_first.resize(n_layer_);
+  Backend* be0 = res_be_;
+  if (be0 != nullptr) be0->musa_v3_normalize_dn_state();
+  for (uint32_t il = 0; il < n_layer_; ++il) {
+    if (layers_[il].dn) {
+      const DeltaNetState& st = dn_state_[il];
+      Backend* b = st.be != nullptr ? st.be : be0;
+      if (b != nullptr && st.conv_dev && st.ssm_dev) {
+        const uint64_t cb = static_cast<uint64_t>(st.conv_dev->size());
+        const uint64_t sb = static_cast<uint64_t>(st.ssm_dev->size());
+        b->invalidate_host_range(st.conv_dev->data(), cb);
+        b->invalidate_host_range(st.ssm_dev->data(), sb);
+        __sync_synchronize();
+        s.dn_conv[il].resize(cb / sizeof(float));
+        std::memcpy(s.dn_conv[il].data(), st.conv_dev->data(), cb);
+        s.dn_ssm[il].resize(sb / sizeof(float));
+        std::memcpy(s.dn_ssm[il].data(), st.ssm_dev->data(), sb);
+      } else {
+        s.dn_conv[il] = dn_state_[il].conv;
+        s.dn_ssm[il] = dn_state_[il].ssm;
+      }
+    }
+    s.attn_nkv[il] = attn_state_[il].n_kv;
+    s.attn_first[il] = attn_state_[il].first_pos;
+  }
+  s.pos = pos_;
+  s.ple_conv = ple_state_.conv;
+  s.ple_hist = ple_hist_;
+}
+
+void Engine::restore_verify_state(const VerifySnapshot& s) {
+  Backend* be0 = res_be_;
+  for (uint32_t il = 0; il < n_layer_; ++il) {
+    if (layers_[il].dn) {
+      dn_state_[il].conv = s.dn_conv[il];
+      dn_state_[il].ssm = s.dn_ssm[il];
+      Backend* b = dn_state_[il].be != nullptr ? dn_state_[il].be : be0;
+      if (b != nullptr && dn_state_[il].conv_dev && dn_state_[il].ssm_dev) {
+        b->copy_to_device(dn_state_[il].conv_dev->data(),
+                          dn_state_[il].conv.data(),
+                          dn_state_[il].conv.size() * sizeof(float));
+        b->copy_to_device(dn_state_[il].ssm_dev->data(),
+                          dn_state_[il].ssm.data(),
+                          dn_state_[il].ssm.size() * sizeof(float));
+      }
+    }
+    attn_state_[il].n_kv = s.attn_nkv[il];
+    attn_state_[il].first_pos = s.attn_first[il];
+  }
+  pos_ = s.pos;
+  ple_state_.conv = s.ple_conv;
+  ple_hist_ = s.ple_hist;
+  if (ple_state_.be && ple_state_.conv_dev) {
+    ple_state_.be->copy_to_device(ple_state_.conv_dev->data(), ple_state_.conv.data(),
+                                  ple_state_.conv.size() * sizeof(float));
+  }
+  bool parity_done = false;
+  for (uint32_t il = 0; il < n_layer_ && !parity_done; ++il) {
+    if (layers_[il].dn && dn_state_[il].be) {
+      dn_state_[il].be->musa_v3_reset_dn_parity();
+      parity_done = true;
+    }
+  }
+  if (!parity_done && be0 != nullptr) be0->musa_v3_reset_dn_parity();
+}
+
+void Engine::enable_mtp() {
+  if (mtp_) return;
+  if (!set_.find("blk." + std::to_string(n_layer_) + ".nextn.eh_proj.weight")) return;
+  mtp_ = std::make_unique<MtpBlock>(set_, index_, *store_, *cache_, *emb_, *head_, hc_cfg_,
+                                    attn_cfg_, n_layer_, opt_.n_ctx);
+}
+
+void Engine::setup_mtp_v3(Backend& be) {
+  if (std::getenv("KLLM_MTP_NO_V3")) return;
+  if (mtp_v3_done_ || !mtp_ || !be.musa_v3_ready()) return;
+  mtp_v3_done_ = true;
+  const uint32_t il = n_layer_;  // blk.40 appended after the trunk layers
+  AttnLayer& attn = mtp_->attn();
+  MoeLayer& moe = mtp_->moe();
+  Backend::MusaV3Layer d{};
+  d.eps = hc_cfg_.eps;
+  // blk.40 attention and HC mix down/up are Q5_K; the v3 kernels need packed Q8_0
+  // like the trunk (whose HC down/up are Q8_0). Reading Q5_K as Q8_0 yields NaN.
+  auto repack_attn = [&](const TensorInfo* t, std::unique_ptr<Buffer>& out) -> const void* {
+    if (!t || t->type != GGMLType::Q5_K) return nullptr;
+    std::vector<uint8_t> raw(t->nbytes);
+    store_->read(t->shard, t->file_offset, t->nbytes, raw.data());
+    out = be.repack_q5_to_q8(raw.data(), t->dims[1], t->dims[0]);
+    return out ? out->data() : nullptr;
+  };
+  d.attn_hc_norm = cache_->get(be, *mtp_->attn_mix().norm_tensor());
+  d.attn_hc_down = repack_attn(mtp_->attn_mix().down_tensor(), mtp_v3_attn_hc_down_);
+  d.attn_hc_up = repack_attn(mtp_->attn_mix().up_tensor(), mtp_v3_attn_hc_up_);
+  d.ffn_hc_norm = cache_->get(be, *mtp_->ffn_mix().norm_tensor());
+  d.ffn_hc_down = repack_attn(mtp_->ffn_mix().down_tensor(), mtp_v3_ffn_hc_down_);
+  d.ffn_hc_up = repack_attn(mtp_->ffn_mix().up_tensor(), mtp_v3_ffn_hc_up_);
+  d.attn_cols = hc_cfg_.n_embd;
+  d.attn_q_rows = 2u * attn_cfg_.q_dim();
+  d.attn_kv_rows = attn_cfg_.kv_dim();
+  d.attn_o_cols = attn_cfg_.q_dim();
+  d.attn_idx_k_rows = attn_cfg_.idx_dim;
+  d.attn_idx_q_rows = attn_cfg_.idx_dim * attn_cfg_.idx_n_head;
+  d.attn_q = repack_attn(attn.q_tensor(), mtp_v3_attn_q_);
+  d.attn_k = repack_attn(attn.k_tensor(), mtp_v3_attn_k_);
+  d.attn_v = repack_attn(attn.v_tensor(), mtp_v3_attn_v_);
+  d.attn_o = repack_attn(attn.o_tensor(), mtp_v3_attn_o_);
+  d.attn_idx_k = cache_->get(be, *attn.idx_k_tensor());  // BF16, same as trunk
+  d.attn_idx_q = cache_->get(be, *attn.idx_q_tensor());
+  moe.v3_device_ptrs(be, &d.router_w, &d.shexp_gate_inp, &d.sh_gate, &d.sh_up, &d.sh_down);
+  // blk.40 shared experts are Q5_K; the v3 shared kernels expect Q8_0.
+  const std::string p = "blk." + std::to_string(il) + ".";
+  auto repack_sh = [&](const std::string& name, std::unique_ptr<Buffer>& out) -> const void* {
+    const TensorInfo* t = set_.find(name);
+    if (!t || t->type != GGMLType::Q5_K) return nullptr;
+    std::vector<uint8_t> raw(t->nbytes);
+    store_->read(t->shard, t->file_offset, t->nbytes, raw.data());
+    out = be.repack_q5_to_q8(raw.data(), t->dims[1], t->dims[0]);
+    return out ? out->data() : nullptr;
+  };
+  if (const void* g = repack_sh(p + "ffn_gate_shexp.weight", mtp_v3_sh_gate_)) d.sh_gate = g;
+  if (const void* u = repack_sh(p + "ffn_up_shexp.weight", mtp_v3_sh_up_)) d.sh_up = u;
+  if (const void* dn = repack_sh(p + "ffn_down_shexp.weight", mtp_v3_sh_down_)) d.sh_down = dn;
+  // Routed experts: Q5_K gate/up/down (moe_type=3) packed into one contiguous
+  // registered arena. The v3 gu/dn kernels span the whole arena, so it must be a
+  // single registration (per-expert buffers get rejected rc=-3 once the kernel
+  // reads past the first slot). A ~552MiB dma_alloc only succeeds while the trunk
+  // pool leaves contiguous heap free, so the run uses a reduced --cache-mb.
+  constexpr uint64_t kPacked = 2260992ull;  // 3 * 753664
+  const uint32_t ne = moe.n_expert();
+  mtp_v3_experts_ = be.alloc(kPacked * ne);
+  if (!mtp_v3_experts_) {
+    std::fprintf(stderr, "kllm mtp_v3: expert arena alloc failed (%llu MiB)\n",
+                 (unsigned long long)(kPacked * ne >> 20));
+    return;
+  }
+  uint8_t* base = static_cast<uint8_t*>(mtp_v3_experts_->data());
+  mtp_v3_offsets_.assign(ne, 0);
+  std::vector<uint8_t> raw, packed(kPacked);
+  for (uint32_t e = 0; e < ne; ++e) {
+    const ExpertEntry& ee = index_.expert(il, e);
+    raw.resize(ee.total_bytes());
+    store_->read(ee, raw.data());
+    pack_routed_q5q5_expert(raw.data(), packed.data());
+    be.copy_to_device(base + static_cast<uint64_t>(e) * kPacked, packed.data(), kPacked);
+    mtp_v3_offsets_[e] = static_cast<uint32_t>(e * kPacked);
+  }
+  be.flush_host_range(base, kPacked * ne);
+  d.pool_base = base;
+  d.slot_offsets = mtp_v3_offsets_.data();
+  d.moe_type = 3u; d.up_off = 753664u; d.down_off = 1507328u;
+  std::fprintf(stderr, "kllm mtp_v3 ptrs: q=%p k=%p v=%p o=%p idxk=%p idxq=%p\n",
+               d.attn_q, d.attn_k, d.attn_v, d.attn_o, d.attn_idx_k, d.attn_idx_q);
+  std::fprintf(stderr, "kllm mtp_v3 ptrs: ahn=%p fhn=%p router=%p shg=%p shu=%p shd=%p pool=%p\n",
+               d.attn_hc_norm, d.ffn_hc_norm, d.router_w, d.sh_gate, d.sh_up, d.sh_down, d.pool_base);
+  if (!be.musa_v3_append_layer(d)) {
+    std::fprintf(stderr, "kllm mtp_v3: append blk.%u failed (attn dims/packing)\n", il);
+    return;
+  }
+  mtp_->set_v3_layer(il);
+  std::fprintf(stderr, "kllm mtp_v3: blk.%u on v3 CDM path (layer %u)\n", il, il);
+}
+
 const std::vector<float>& Engine::residual() const {
   if (residual_on_device_) {
+    res_be_->invalidate_host_range(res_dev_->data(), res_hc_.size() * sizeof(float));
     res_be_->copy_to_host(res_hc_.data(), res_dev_->data(), res_hc_.size() * sizeof(float));
     residual_on_device_ = false;
   }

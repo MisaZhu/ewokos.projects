@@ -1243,88 +1243,16 @@ const float* AttnLayer::forward(Backend& be, TensorCache& cache, const float* x,
   return static_cast<const float*>(s.attn->data());
 }
 
-bool AttnLayer::forward_v3(Backend& be, float* res_dev, AttnState& st, uint32_t pos) const {
+void AttnLayer::host_step_v3(Backend& be, AttnState& st, Scratch& s, uint32_t pos,
+                             std::vector<float>& kraw, std::vector<float>& qidx,
+                             std::vector<float>& qfull, std::vector<float>& kcur,
+                             std::vector<float>& vcur, std::vector<float>& ax_out) const {
   const uint32_t hd = cfg_.head_dim;
   const uint32_t nh = cfg_.n_head;
   const uint32_t nkv = cfg_.n_head_kv;
   const uint32_t idx_dim = cfg_.idx_dim;
   const uint32_t idx_h = cfg_.idx_n_head;
   const uint32_t kpool = kpool_;
-
-  if (be.has_attn_prep() || be.has_gqa_attention()) return false;
-  const uint64_t want_rows = st.paged() ? static_cast<uint64_t>(st.pool_blocks) * kpool * nkv
-                                      : static_cast<uint64_t>(st.capacity) * nkv;
-  if (st.k.rows() != want_rows || st.k.width() != hd ||
-      st.v.rows() != want_rows || st.v.width() != hd ||
-      st.idx_k.rows() != (idx_ring_off() ? st.capacity : 2 * kpool) ||
-      st.idx_k.width() != idx_dim ||
-      st.pooled.rows() != st.capacity / kpool + 1 || st.pooled.width() != idx_dim) {
-    throw std::runtime_error("attention state has the wrong size");
-  }
-  if (st.n_kv >= st.capacity) throw std::runtime_error("attention cache is full");
-  if (pos != st.first_pos + st.n_kv) {
-    throw std::runtime_error("attention positions must be contiguous");
-  }
-
-  Scratch& s = scratch_;
-  if (s.be != &be) {
-    s = Scratch{};
-    s.be = &be;
-  }
-  if (s.batch > 0) {
-    s.bx.reset(); s.bidx_q.reset(); s.bq.reset(); s.bqn.reset(); s.bgate.reset();
-    s.bidx_qn.reset(); s.bax.reset(); s.bout.reset(); s.bidx_k.reset();
-    s.bkrow.reset(); s.bvrow.reset();
-    s.batch = 0;
-  }
-  if (!s.q) {
-    s.idx_k = be.alloc(static_cast<uint64_t>(idx_dim) * sizeof(float));
-    s.idx_q = be.alloc(static_cast<uint64_t>(idx_dim) * idx_h * sizeof(float));
-    s.q = be.alloc(2ull * cfg_.q_dim() * sizeof(float));
-    s.k = be.alloc(static_cast<uint64_t>(cfg_.kv_dim()) * sizeof(float));
-    s.v = be.alloc(static_cast<uint64_t>(cfg_.kv_dim()) * sizeof(float));
-    s.attn = be.alloc(static_cast<uint64_t>(cfg_.q_dim()) * sizeof(float));
-    s.dx = be.alloc(static_cast<uint64_t>(cfg_.n_embd) * sizeof(float));
-    s.ax = be.alloc(static_cast<uint64_t>(cfg_.q_dim()) * sizeof(float));
-  }
-
-  const AttnTimes before = times_;
-  auto t = std::chrono::steady_clock::now();
-  auto since = [&t](double& into) {
-    const auto n = std::chrono::steady_clock::now();
-    into += std::chrono::duration<double>(n - t).count();
-    t = n;
-  };
-
-  if (!be.musa_v3_attn_project(layer_, res_dev, s.q->data(), s.k->data(), s.v->data(),
-                               s.idx_k->data(), s.idx_q->data()))
-    return false;
-  ++calls_;
-  be.musa_v3_sync();
-  since(times_.proj_seconds);
-
-  std::vector<float>& kraw = s.hkraw;
-  std::vector<float>& qidx = s.hqidx;
-  std::vector<float>& qfull = s.hqfull;
-  std::vector<float>& kcur = s.hkcur;
-  std::vector<float>& vcur = s.hvcur;
-  kraw.resize(idx_dim);
-  qidx.resize(static_cast<size_t>(idx_dim) * idx_h);
-  qfull.resize(2ull * cfg_.q_dim());
-  kcur.resize(cfg_.kv_dim());
-  vcur.resize(cfg_.kv_dim());
-  be.invalidate_host_range(s.idx_k->data(), kraw.size() * sizeof(float));
-  be.invalidate_host_range(s.idx_q->data(), qidx.size() * sizeof(float));
-  be.invalidate_host_range(s.q->data(), qfull.size() * sizeof(float));
-  be.invalidate_host_range(s.k->data(), kcur.size() * sizeof(float));
-  be.invalidate_host_range(s.v->data(), vcur.size() * sizeof(float));
-  be.copy_to_host_async(kraw.data(), s.idx_k->data(), kraw.size() * sizeof(float));
-  be.copy_to_host_async(qidx.data(), s.idx_q->data(), qidx.size() * sizeof(float));
-  be.copy_to_host_async(qfull.data(), s.q->data(), qfull.size() * sizeof(float));
-  be.copy_to_host_async(kcur.data(), s.k->data(), kcur.size() * sizeof(float));
-  be.copy_to_host_async(vcur.data(), s.v->data(), vcur.size() * sizeof(float));
-  since(times_.wait_seconds);
-
   // --- indexer key, cached raw: the pooling and the norm both happen later ---
   const uint32_t cell = st.n_kv;
   st.idx_k.store(idx_ring_off() ? cell : cell % (2 * kpool), kraw.data());
@@ -1413,7 +1341,6 @@ bool AttnLayer::forward_v3(Backend& be, float* res_dev, AttnState& st, uint32_t 
     st.v.store(store_cell * nkv + h, vcur.data() + static_cast<size_t>(h) * hd);
   }
   st.n_kv = n_cells;
-  since(times_.idx_seconds);
 
   const float kq_scale = cfg_.kq_scale();
   const uint32_t group = cfg_.group();
@@ -1480,9 +1407,95 @@ bool AttnLayer::forward_v3(Backend& be, float* res_dev, AttnState& st, uint32_t 
         attn[i] *= 1.0f / (1.0f + std::exp(-gate[i]));
     }
   }
-  since(times_.gqa_seconds);
 
-  if (!be.musa_v3_attn_out(layer_, res_dev, attn.data()))
+  ax_out.assign(attn.begin(), attn.end());
+}
+
+bool AttnLayer::forward_v3(Backend& be, float* res_dev, AttnState& st, uint32_t pos) const {
+  const uint32_t hd = cfg_.head_dim;
+  const uint32_t nh = cfg_.n_head;
+  const uint32_t nkv = cfg_.n_head_kv;
+  const uint32_t idx_dim = cfg_.idx_dim;
+  const uint32_t idx_h = cfg_.idx_n_head;
+  const uint32_t kpool = kpool_;
+
+  if (be.has_attn_prep() || be.has_gqa_attention()) return false;
+  const uint64_t want_rows = st.paged() ? static_cast<uint64_t>(st.pool_blocks) * kpool * nkv
+                                      : static_cast<uint64_t>(st.capacity) * nkv;
+  if (st.k.rows() != want_rows || st.k.width() != hd ||
+      st.v.rows() != want_rows || st.v.width() != hd ||
+      st.idx_k.rows() != (idx_ring_off() ? st.capacity : 2 * kpool) ||
+      st.idx_k.width() != idx_dim ||
+      st.pooled.rows() != st.capacity / kpool + 1 || st.pooled.width() != idx_dim) {
+    throw std::runtime_error("attention state has the wrong size");
+  }
+  if (st.n_kv >= st.capacity) throw std::runtime_error("attention cache is full");
+  if (pos != st.first_pos + st.n_kv) {
+    throw std::runtime_error("attention positions must be contiguous");
+  }
+
+  Scratch& s = scratch_;
+  if (s.be != &be) {
+    s = Scratch{};
+    s.be = &be;
+  }
+  if (s.batch > 0) {
+    s.bx.reset(); s.bidx_q.reset(); s.bq.reset(); s.bqn.reset(); s.bgate.reset();
+    s.bidx_qn.reset(); s.bax.reset(); s.bout.reset(); s.bidx_k.reset();
+    s.bkrow.reset(); s.bvrow.reset();
+    s.batch = 0;
+  }
+  if (!s.q) {
+    s.idx_k = be.alloc(static_cast<uint64_t>(idx_dim) * sizeof(float));
+    s.idx_q = be.alloc(static_cast<uint64_t>(idx_dim) * idx_h * sizeof(float));
+    s.q = be.alloc(2ull * cfg_.q_dim() * sizeof(float));
+    s.k = be.alloc(static_cast<uint64_t>(cfg_.kv_dim()) * sizeof(float));
+    s.v = be.alloc(static_cast<uint64_t>(cfg_.kv_dim()) * sizeof(float));
+    s.attn = be.alloc(static_cast<uint64_t>(cfg_.q_dim()) * sizeof(float));
+    s.dx = be.alloc(static_cast<uint64_t>(cfg_.n_embd) * sizeof(float));
+    s.ax = be.alloc(static_cast<uint64_t>(cfg_.q_dim()) * sizeof(float));
+  }
+
+  const AttnTimes before = times_;
+  auto t = std::chrono::steady_clock::now();
+  auto since = [&t](double& into) {
+    const auto n = std::chrono::steady_clock::now();
+    into += std::chrono::duration<double>(n - t).count();
+    t = n;
+  };
+
+  if (!be.musa_v3_attn_project(layer_, res_dev, s.q->data(), s.k->data(), s.v->data(),
+                               s.idx_k->data(), s.idx_q->data()))
+    return false;
+  ++calls_;
+  be.musa_v3_sync();
+  since(times_.proj_seconds);
+
+  std::vector<float>& kraw = s.hkraw;
+  std::vector<float>& qidx = s.hqidx;
+  std::vector<float>& qfull = s.hqfull;
+  std::vector<float>& kcur = s.hkcur;
+  std::vector<float>& vcur = s.hvcur;
+  kraw.resize(idx_dim);
+  qidx.resize(static_cast<size_t>(idx_dim) * idx_h);
+  qfull.resize(2ull * cfg_.q_dim());
+  kcur.resize(cfg_.kv_dim());
+  vcur.resize(cfg_.kv_dim());
+  be.invalidate_host_range(s.idx_k->data(), kraw.size() * sizeof(float));
+  be.invalidate_host_range(s.idx_q->data(), qidx.size() * sizeof(float));
+  be.invalidate_host_range(s.q->data(), qfull.size() * sizeof(float));
+  be.invalidate_host_range(s.k->data(), kcur.size() * sizeof(float));
+  be.invalidate_host_range(s.v->data(), vcur.size() * sizeof(float));
+  be.copy_to_host_async(kraw.data(), s.idx_k->data(), kraw.size() * sizeof(float));
+  be.copy_to_host_async(qidx.data(), s.idx_q->data(), qidx.size() * sizeof(float));
+  be.copy_to_host_async(qfull.data(), s.q->data(), qfull.size() * sizeof(float));
+  be.copy_to_host_async(kcur.data(), s.k->data(), kcur.size() * sizeof(float));
+  be.copy_to_host_async(vcur.data(), s.v->data(), vcur.size() * sizeof(float));
+  since(times_.wait_seconds);
+
+  std::vector<float> ax_local;
+  host_step_v3(be, st, s, pos, kraw, qidx, qfull, kcur, vcur, ax_local);
+  if (!be.musa_v3_attn_out(layer_, res_dev, ax_local.data()))
     throw std::runtime_error("kllm musa_v3: attn out failed");
   since(times_.wait_seconds);
   const AttnTimes after = times_;
@@ -1490,6 +1503,73 @@ bool AttnLayer::forward_v3(Backend& be, float* res_dev, AttnState& st, uint32_t 
                     after.wait_seconds - before.wait_seconds,
                     after.idx_seconds - before.idx_seconds,
                     after.gqa_seconds - before.gqa_seconds};
+  return true;
+}
+
+bool AttnLayer::forward_v3_batch(Backend& be, float* res_batch, AttnState& st,
+                                 uint32_t pos0, uint32_t k_tokens,
+                                 uint64_t res_stride_floats) const {
+  (void)res_stride_floats;
+  const uint32_t hd = cfg_.head_dim;
+  const uint32_t idx_dim = cfg_.idx_dim;
+  const uint32_t idx_h = cfg_.idx_n_head;
+  const uint32_t kpool = kpool_;
+  if (be.has_attn_prep() || be.has_gqa_attention()) return false;
+  const uint64_t want_rows = st.paged() ? static_cast<uint64_t>(st.pool_blocks) * kpool * cfg_.n_head_kv
+                                      : static_cast<uint64_t>(st.capacity) * cfg_.n_head_kv;
+  if (st.k.rows() != want_rows || st.k.width() != hd ||
+      st.v.rows() != want_rows || st.v.width() != hd ||
+      st.idx_k.rows() != (idx_ring_off() ? st.capacity : 2 * kpool) ||
+      st.idx_k.width() != idx_dim ||
+      st.pooled.rows() != st.capacity / kpool + 1 || st.pooled.width() != idx_dim)
+    return false;
+  if (k_tokens == 0 || k_tokens > 4u) return false;
+  if (st.n_kv + k_tokens > st.capacity) return false;
+  if (pos0 != st.first_pos + st.n_kv) return false;
+  Scratch& s = scratch_;
+  if (s.be != &be) { s = Scratch{}; s.be = &be; }
+  if (!s.bq4) {
+    s.bq4 = be.alloc(4ull * 2u * cfg_.q_dim() * sizeof(float));
+    s.bk4 = be.alloc(4ull * cfg_.kv_dim() * sizeof(float));
+    s.bv4 = be.alloc(4ull * cfg_.kv_dim() * sizeof(float));
+    s.bik4 = be.alloc(4ull * idx_dim * sizeof(float));
+    s.biq4 = be.alloc(4ull * static_cast<uint64_t>(idx_dim) * idx_h * sizeof(float));
+  }
+  if (!be.musa_v3_attn_project_batch(layer_, res_batch, k_tokens, s.bq4->data(),
+                                     s.bk4->data(), s.bv4->data(), s.bik4->data(),
+                                     s.biq4->data()))
+    return false;
+  ++calls_;
+  be.musa_v3_sync();
+  std::vector<float> kraw, qidx, qfull, kcur, vcur;
+  kraw.resize(idx_dim);
+  qidx.resize(static_cast<size_t>(idx_dim) * idx_h);
+  qfull.resize(2ull * cfg_.q_dim());
+  kcur.resize(cfg_.kv_dim());
+  vcur.resize(cfg_.kv_dim());
+  std::vector<std::vector<float>> axes(k_tokens);
+  for (uint32_t t = 0; t < k_tokens; ++t) {
+    float* qd = static_cast<float*>(s.bq4->data()) + static_cast<size_t>(t) * 2u * cfg_.q_dim();
+    float* kd = static_cast<float*>(s.bk4->data()) + static_cast<size_t>(t) * cfg_.kv_dim();
+    float* vd = static_cast<float*>(s.bv4->data()) + static_cast<size_t>(t) * cfg_.kv_dim();
+    float* ikd = static_cast<float*>(s.bik4->data()) + static_cast<size_t>(t) * idx_dim;
+    float* iqd = static_cast<float*>(s.biq4->data()) + static_cast<size_t>(t) * idx_dim * idx_h;
+    be.invalidate_host_range(ikd, kraw.size() * sizeof(float));
+    be.invalidate_host_range(iqd, qidx.size() * sizeof(float));
+    be.invalidate_host_range(qd, qfull.size() * sizeof(float));
+    be.invalidate_host_range(kd, kcur.size() * sizeof(float));
+    be.invalidate_host_range(vd, vcur.size() * sizeof(float));
+    be.copy_to_host_async(kraw.data(), ikd, kraw.size() * sizeof(float));
+    be.copy_to_host_async(qidx.data(), iqd, qidx.size() * sizeof(float));
+    be.copy_to_host_async(qfull.data(), qd, qfull.size() * sizeof(float));
+    be.copy_to_host_async(kcur.data(), kd, kcur.size() * sizeof(float));
+    be.copy_to_host_async(vcur.data(), vd, vcur.size() * sizeof(float));
+    host_step_v3(be, st, s, pos0 + t, kraw, qidx, qfull, kcur, vcur, axes[t]);
+  }
+  std::vector<const float*> axp(k_tokens);
+  for (uint32_t t = 0; t < k_tokens; ++t) axp[t] = axes[t].data();
+  if (!be.musa_v3_attn_out_batch(layer_, res_batch, axp.data(), k_tokens))
+    throw std::runtime_error("kllm musa_v3: batch attn out failed");
   return true;
 }
 

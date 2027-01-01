@@ -19,6 +19,7 @@
 #include <ewoksys/syscall.h>
 #include <ewoksys/vdevice.h>
 extern "C" {
+#include <pthread.h>
 #include <bsp/bsp_gpu.h>
 #include <ewoksys/mmio.h>
 }
@@ -153,10 +154,18 @@ static inline void musa_lp_w64(uint32_t off, uint64_t v) {
 // mailbox write is repeated so SCP reliably samples the request.
 static volatile uint32_t* g_musa_dvfs = nullptr;
 static volatile uint32_t* g_musa_mhu = nullptr;
-static volatile uint32_t g_musa_boost_util = 100u;
+static volatile uint32_t g_musa_boost_util = 93u;
+static bool g_musa_lock_fields = false;
+static uint32_t g_musa_boost_freq = 1500u;
+static uint32_t g_musa_util_mode = 0u;
+static uint32_t g_musa_boost_tick = 0u;
+static bool g_musa_zero_scratch = false;
+static bool g_musa_boost_enable = true;
+static uint32_t g_musa_vpu_mhz = 0u;
 static bool scmi_call(uint8_t proto, uint8_t msg_id, const uint32_t* tx,
                       uint32_t tx_words, uint32_t* rx, uint32_t rx_words,
-                      uint32_t* out_status, uint32_t* out_len) {
+                      uint32_t* out_status, uint32_t* out_len,
+                      uint32_t poll = 2000000u) {
   if (g_musa_dvfs == nullptr || g_musa_mhu == nullptr) return false;
   volatile uint32_t* sh = g_musa_dvfs;
   volatile uint32_t* mh = g_musa_mhu;
@@ -177,7 +186,7 @@ static bool scmi_call(uint8_t proto, uint8_t msg_id, const uint32_t* tx,
   mh[0x124u / 4u] = 1u;
   __sync_synchronize();
   bool done = false;
-  for (uint32_t i = 0; i < 2000000u; ++i) {
+  for (uint32_t i = 0; i < poll; ++i) {
     uint32_t hdr = sh[6];
     uint32_t st = sh[1];
     if (((hdr >> 18) & 0x3ffu) == seq && (st & 3u)) { done = true; break; }
@@ -196,17 +205,25 @@ static bool scmi_call(uint8_t proto, uint8_t msg_id, const uint32_t* tx,
   __sync_synchronize();
   return done;
 }
+// GPU PLL clock domain over SCMI (protocol 0x14). 7.45GHz is the top rate the
+// SCP itself uses in the fast state; the rate grid is 5591111Hz, so the old
+// 7.5GHz request was off-grid. Holding this domain high is what removes the
+// 60/84.6GB/s limit cycle on bare metal.
+#define MUSA_GPU_CLK_ID 4u
+#define MUSA_GPU_CLK_MAX_HZ 7450000000ull
+static bool musa_scmi_clk_set(uint32_t id, uint64_t hz, uint32_t poll);
+static uint32_t g_musa_clk_hold_id = 0xffffffffu;
+static uint64_t g_musa_clk_hold_hz = 0;
+
 static void musa_scmi_clock_boost(void) {
   if (g_musa_dvfs == nullptr || g_musa_mhu == nullptr) return;
   uint32_t rx[8] = {0,0,0,0,0,0,0,0};
-  uint32_t st = 0, len = 0, id = 4u;
-  if (!scmi_call(0x14u, 0x6u, &id, 1u, rx, 8u, &st, &len) || st != 0u) return;
-  uint64_t rate = (uint64_t)rx[0] | ((uint64_t)rx[1] << 32);
-  uint64_t target = 7500000000ull;
-  if (rate > target) target = rate;
-  uint32_t tx[4] = {0u, id, (uint32_t)(target & 0xffffffffull),
-                    (uint32_t)(target >> 32)};
-  scmi_call(0x14u, 0x5u, tx, 4u, rx, 8u, &st, &len);
+  uint32_t st = 0, len = 0, id = MUSA_GPU_CLK_ID;
+  scmi_call(0x14u, 0x6u, &id, 1u, rx, 8u, &st, &len);
+  if (musa_scmi_clk_set(MUSA_GPU_CLK_ID, MUSA_GPU_CLK_MAX_HZ, 200000u)) {
+    g_musa_clk_hold_id = MUSA_GPU_CLK_ID;
+    g_musa_clk_hold_hz = MUSA_GPU_CLK_MAX_HZ;
+  }
   uint32_t d3 = 3u;
   if (scmi_call(0x13u, 0x6u, &d3, 1u, rx, 8u, &st, &len) && st == 0u) {
     uint32_t lvmax = rx[0];
@@ -239,6 +256,173 @@ static bool musa_scmi_gpu_perf_max(void) {
                  (int)gok, before, (int)sok, after, st);
   return sok;
 }
+// Ubuntu keeps the DDR/NOC/PERI power domains permanently on (see
+// pm_genpd_summary: DDR on, GPU off when idle), while bare metal never votes
+// for any domain, leaving the SCP free to cycle the DDR state. Enumerate and
+// switch the SCP power domains over the same MHU/SCMI transport.
+static uint8_t g_musa_pd_proto = 0u;
+static uint32_t g_musa_pd_hold = 0xffffffffu;
+
+static bool musa_scmi_pd_count(uint32_t* n) {
+  uint32_t rx[4] = {0, 0, 0, 0};
+  uint32_t st = 0, len = 0;
+  for (uint8_t p = 0x10u; p <= 0x11u; ++p) {
+    if (!scmi_call(p, 0x0u, nullptr, 0u, rx, 4u, &st, &len)) continue;
+    if (st == 0u && rx[0] > 0u && rx[0] < 128u) {
+      g_musa_pd_proto = p;
+      *n = rx[0];
+      return true;
+    }
+  }
+  return false;
+}
+
+static bool musa_scmi_pd_attr(uint32_t id, uint32_t* name, uint32_t* st_out) {
+  uint32_t rx[4] = {0, 0, 0, 0};
+  uint32_t st = 0, len = 0, tx = id;
+  if (g_musa_pd_proto == 0u) return false;
+  if (!scmi_call(g_musa_pd_proto, 0x1u, &tx, 1u, rx, 4u, &st, &len)) return false;
+  if (st_out) *st_out = st;
+  if (name) *name = rx[0];
+  return st == 0u;
+}
+
+static bool musa_scmi_pd_set(uint32_t id, uint32_t state) {
+  uint32_t rx[4] = {0, 0, 0, 0};
+  uint32_t st = 0, len = 0;
+  uint32_t tx[2] = {id, state};
+  if (g_musa_pd_proto == 0u) return false;
+  if (!scmi_call(g_musa_pd_proto, 0x4u, tx, 2u, rx, 4u, &st, &len)) return false;
+  return st == 0u;
+}
+
+static void musa_scmi_pd_list(void) {
+  uint32_t n = 0;
+  if (!musa_scmi_pd_count(&n)) {
+    std::fprintf(stderr, "PD count_fail\n");
+    return;
+  }
+  std::fprintf(stderr, "PD proto=%x count=%u\n", g_musa_pd_proto, n);
+  for (uint32_t i = 0; i < n && i < 48u; ++i) {
+    uint32_t nm = 0, st = 0;
+    if (!musa_scmi_pd_attr(i, &nm, &st)) continue;
+    char b[5] = {(char)(nm & 0xffu), (char)((nm >> 8) & 0xffu),
+                 (char)((nm >> 16) & 0xffu), (char)((nm >> 24) & 0xffu), 0};
+    for (int k = 0; k < 4; ++k)
+      if ((unsigned char)b[k] < 32 || (unsigned char)b[k] > 126) b[k] = '.';
+    std::fprintf(stderr, "PD %u name=%s raw=%08x\n", i, b, nm);
+  }
+}
+
+static void musa_scmi_pd_init(void) {
+  if (const char* v = std::getenv("KLLM_MUSA_PDLIST")) {
+    if (v[0] != '0') musa_scmi_pd_list();
+  }
+  const char* v = std::getenv("KLLM_MUSA_PD");
+  if (v == nullptr) return;
+  if (g_musa_pd_proto == 0u) {
+    uint32_t n = 0;
+    musa_scmi_pd_count(&n);
+  }
+  uint32_t id = (uint32_t)std::strtoul(v, nullptr, 10);
+  bool by_name = (id == 0u && v[0] != '0');
+  if (by_name) {
+    // SCMI domain names are up to four ASCII bytes packed little-endian.
+    uint32_t want = 0;
+    for (int k = 0; k < 4 && v[k] != '\0'; ++k)
+      want |= (uint32_t)(unsigned char)v[k] << (8 * k);
+    bool found = false;
+    for (uint32_t i = 0; i < 64u && !found; ++i) {
+      uint32_t nm = 0, st = 0;
+      if (!musa_scmi_pd_attr(i, &nm, &st)) continue;
+      if (nm == want) {
+        id = i;
+        found = true;
+      }
+    }
+    if (!found) {
+      std::fprintf(stderr, "PD name=%s not_found\n", v);
+      return;
+    }
+  }
+  const bool ok = g_musa_pd_proto != 0u && musa_scmi_pd_set(id, 1u);
+  std::fprintf(stderr, "PD set id=%u on=%d proto=%x\n", id, (int)ok,
+               g_musa_pd_proto);
+  if (ok) g_musa_pd_hold = id;
+}
+
+// The SCP also exposes the CRG clock tree over SCMI (protocol 0x14): earlier
+// enumeration listed DDR, NOC, GPU, VID, NPU, PIX0..7, CPU_CLUS* as clock
+// domains, with DDR reading 801250000 == ~6410MT/s. The DDR clock is the actual
+// bandwidth determinant, so allow dumping the tree and pinning one clock.
+static bool musa_scmi_clk_get(uint32_t id, uint64_t* rate, uint32_t* st_out,
+                              uint32_t poll) {
+  uint32_t rx[4] = {0, 0, 0, 0};
+  uint32_t st = 0, len = 0, tx = id;
+  if (!scmi_call(0x14u, 0x6u, &tx, 1u, rx, 4u, &st, &len, poll)) return false;
+  if (st_out) *st_out = st;
+  if (rate) *rate = (uint64_t)rx[0] | ((uint64_t)rx[1] << 32);
+  return st == 0u;
+}
+
+static bool musa_scmi_clk_set(uint32_t id, uint64_t hz, uint32_t poll) {
+  uint32_t rx[4] = {0, 0, 0, 0};
+  uint32_t st = 0, len = 0;
+  uint32_t tx[4] = {0u, id, (uint32_t)(hz & 0xffffffffull),
+                   (uint32_t)(hz >> 32)};
+  if (!scmi_call(0x14u, 0x5u, tx, 4u, rx, 4u, &st, &len, poll)) return false;
+  return st == 0u;
+}
+
+static void musa_scmi_clk_init(void) {
+  if (const char* v = std::getenv("KLLM_MUSA_CLKDUMP")) {
+    if (v[0] != '0') {
+      for (uint32_t id = 0u; id <= 24u; ++id) {
+        uint64_t hz = 0;
+        uint32_t st = 0xffu;
+        if (musa_scmi_clk_get(id, &hz, &st, 20000u))
+          std::fprintf(stderr, "CLK id=%u rate=%llu\n", id,
+                       (unsigned long long)hz);
+        else
+          std::fprintf(stderr, "CLK id=%u st=%u\n", id, st);
+      }
+    }
+  }
+  if (const char* v = std::getenv("KLLM_MUSA_CLKPROBE")) {
+    // Probe the clock protocol's message surface for one domain so the rate
+    // table (supported GPU rates) can be found instead of guessed.
+    const uint32_t id = (uint32_t)std::strtoul(v, nullptr, 10);
+    for (uint8_t msg = 0u; msg <= 10u; ++msg) {
+      uint32_t rx[6] = {0, 0, 0, 0, 0, 0};
+      uint32_t st = 0xffu, len = 0, tx = id;
+      const bool ok =
+          scmi_call(0x14u, msg, &tx, 1u, rx, 6u, &st, &len, 20000u);
+      std::fprintf(stderr,
+                   "CLKP id=%u msg=%u ok=%d st=%u len=%u rx=%u,%u,%u,%u\n", id,
+                   msg, (int)ok, st, len, rx[0], rx[1], rx[2], rx[3]);
+    }
+  }
+  if (const char* v = std::getenv("KLLM_MUSA_CLKSET")) {
+    const uint32_t id = (uint32_t)std::strtoul(v, nullptr, 10);
+    const char* colon = std::strchr(v, ':');
+    if (colon != nullptr) {
+      const uint64_t hz = (uint64_t)std::strtoull(colon + 1, nullptr, 10);
+      if (hz != 0) {
+        const bool ok = musa_scmi_clk_set(id, hz, 200000u);
+        uint64_t now = 0;
+        uint32_t st = 0;
+        musa_scmi_clk_get(id, &now, &st, 200000u);
+        std::fprintf(stderr, "CLKSET id=%u want=%llu ok=%d read=%llu st=%u\n", id,
+                     (unsigned long long)hz, (int)ok, (unsigned long long)now, st);
+        if (ok) {
+          g_musa_clk_hold_id = id;
+          g_musa_clk_hold_hz = hz;
+        }
+      }
+    }
+  }
+}
+
 static void musa_clock_boost_init(void) {
   ewokos_addr_t dv = syscall3(SYS_MEM_MAP, 0x6e000000ULL, 0x280fc000ULL, 0x4000u);
   if (dv == 0x6e000000ULL)
@@ -252,25 +436,113 @@ static void musa_clock_boost_init(void) {
     const uint32_t pd_tx[3] = {0u, 0x1au, 0u};
     (void)scmi_call(0x11u, 0x4u, pd_tx, 3u, rx, 8u, &st, &len);
   }
+  if (const char* v = std::getenv("KLLM_MUSA_LOCK")) {
+    g_musa_lock_fields = v[0] == '1';
+  }
+  if (const char* v = std::getenv("KLLM_MUSA_FREQ")) {
+    const unsigned long f = std::strtoul(v, nullptr, 10);
+    if (f >= 730u && f <= 1500u) g_musa_boost_freq = (uint32_t)f;
+  }
+  if (const char* v = std::getenv("KLLM_MUSA_UTIL_MODE")) {
+    g_musa_util_mode = (uint32_t)std::strtoul(v, nullptr, 10);
+  }
+  if (const char* v = std::getenv("KLLM_MUSA_UTIL")) {
+    const unsigned long u = std::strtoul(v, nullptr, 10);
+    if (u <= 100u) g_musa_boost_util = (uint32_t)u;
+  }
+  if (const char* v = std::getenv("KLLM_MUSA_ZERO")) {
+    g_musa_zero_scratch = v[0] == '1';
+  }
+  if (const char* v = std::getenv("KLLM_MUSA_BOOST")) {
+    g_musa_boost_enable = v[0] != '0';
+  }
+  if (const char* v = std::getenv("KLLM_MUSA_VPU")) {
+    const unsigned long m = std::strtoul(v, nullptr, 10);
+    if (m >= 3600u && m <= 7200u) g_musa_vpu_mhz = (uint32_t)m;
+  }
   musa_scmi_clock_boost();
   if (g_musa_dvfs != nullptr) {
-    g_musa_dvfs[0x2b4u / 4u] = 100u;
-    __sync_synchronize();
-    g_musa_dvfs[0x248u / 4u] = 1500u;
-    __sync_synchronize();
+    std::fprintf(stderr,
+                 "musa dvfs: on=%d freq=%u util=%u util_mode=%u lock=%d zero=%d vpu=%u\n",
+                 (int)g_musa_boost_enable, g_musa_boost_freq,
+                 (unsigned)g_musa_boost_util, g_musa_util_mode,
+                 (int)g_musa_lock_fields, (int)g_musa_zero_scratch,
+                 g_musa_vpu_mhz);
+    if (g_musa_boost_enable) {
+      g_musa_dvfs[0x2b4u / 4u] = g_musa_boost_util;
+      __sync_synchronize();
+      g_musa_dvfs[0x248u / 4u] = g_musa_boost_freq;
+      __sync_synchronize();
+      if (g_musa_vpu_mhz != 0u) {
+        g_musa_dvfs[0x278u / 4u] = g_musa_vpu_mhz;
+        __sync_synchronize();
+      }
+    }
   }
 }
+static const uint32_t g_musa_lock_vals[][2] = {
+  {0x210u, 2650u},
+  {0x228u, 2650u},
+  {0x240u, 2650u},
+  {0x24cu, 1499u},
+  {0x254u, 1499u},
+  {0x258u, 1499u},
+  {0x270u, 1500u},
+  {0x288u, 7200u},
+};
 static inline void musa_gpu_boost(void) {
-  if (g_musa_dvfs != nullptr) {
-    g_musa_dvfs[0x2b4u / 4u] = g_musa_boost_util;
-    __sync_synchronize();
-    g_musa_dvfs[0x248u / 4u] = 1500u;
+  if (g_musa_dvfs == nullptr || !g_musa_boost_enable) return;
+  // Ubuntu writes only the two driver-owned mailbox fields: the frequency
+  // request at dvfs-addr and the live utilisation at report_util.
+  uint32_t util = g_musa_boost_util;
+  if (g_musa_util_mode != 0u) {
+    // Ubuntu's devfreq hands SCP a fresh utilisation each tick (89..96 while
+    // a read stream runs); a constant value looks like a stalled host.
+    util = 89u + (g_musa_boost_tick++ & 7u);
+  }
+  g_musa_dvfs[0x2b4u / 4u] = util;
+  g_musa_dvfs[0x248u / 4u] = g_musa_boost_freq;
+  // The SCP keeps stepping the GPU PLL down on its own; re-assert the pinned
+  // rate often enough that the low state never gets a chance to settle in.
+  if (g_musa_clk_hold_id != 0xffffffffu) {
+    static uint32_t clk_tick = 0u;
+    if ((++clk_tick & 31u) == 0u)
+      musa_scmi_clk_set(g_musa_clk_hold_id, g_musa_clk_hold_hz, 20000u);
+  }
+  if (g_musa_vpu_mhz != 0u) {
+    // mtvpu_clk writes the VPU domain the same way: freq at +0x278, its
+    // utilisation at +0x2bc.  The SCP steps the whole SoC down while that
+    // domain looks idle.
+    g_musa_dvfs[0x278u / 4u] = g_musa_vpu_mhz;
+    g_musa_dvfs[0x2bcu / 4u] = util;
+  }
+  if (g_musa_zero_scratch) {
+    // Ubuntu keeps these two SCP power fields at 0; a bare boot leaves junk
+    // that the power/DVFS loop can consume.
+    g_musa_dvfs[0x2bcu / 4u] = 0u;
+    g_musa_dvfs[0x2c0u / 4u] = 0u;
+  }
+  __sync_synchronize();
+  if (g_musa_lock_fields) {
+    // Extra experiment only: overwrite the SCP-owned clock view as well.
+    for (size_t i = 0; i < sizeof(g_musa_lock_vals) / sizeof(g_musa_lock_vals[0]); ++i) {
+      g_musa_dvfs[g_musa_lock_vals[i][0] / 4u] = g_musa_lock_vals[i][1];
+    }
     __sync_synchronize();
   }
 }
+// Pure user-space spinner: keeps a core out of the kernel's SYS_IDLE_WFI
+// clock-gated idle so the SoC's system-idle path cannot step the memory clock
+// down while the GPU stream is running.
+static void* musa_spin_thread(void* arg) {
+  volatile uint32_t x = (uint32_t)(uintptr_t)arg;
+  for (;;) {
+    for (int i = 0; i < 4096; ++i) ++x;
+  }
+}
+
 static inline int musa_bundle_submit(uint64_t va, uint32_t sz, uint32_t q,
-                                     uint32_t to) {
-  musa_gpu_boost();
+                                     uint32_t to) {  musa_gpu_boost();
   musa_gpu_boost();
   return bsp_gpu_bundle_submit(va, sz, q, to);
 }
@@ -755,6 +1027,132 @@ static bool musa_unpack_weight_row(GGMLType type, const void* packed, uint32_t r
 
 static int g_musa_fan_prev = 30;
 static bool g_musa_fan_boosted = false;
+
+static uint8_t* g_musa_fw_init_va = nullptr;
+static uint64_t g_musa_util_token = 0x155500000000ull;
+
+static inline uint32_t musa_util_rd32(const void* p) {
+  const uint8_t* b = static_cast<const uint8_t*>(p);
+  return (uint32_t)b[0] | ((uint32_t)b[1] << 8) |
+         ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24);
+}
+
+static inline uint64_t musa_util_rd64(const void* p) {
+  const uint8_t* b = static_cast<const uint8_t*>(p);
+  uint64_t v = 0;
+  for (int i = 7; i >= 0; --i) v = (v << 8) | b[i];
+  return v;
+}
+
+static inline void musa_util_wr32(void* p, uint32_t v) {
+  uint8_t* b = static_cast<uint8_t*>(p);
+  for (int i = 0; i < 4; ++i) b[i] = (uint8_t)(v >> (8 * i));
+}
+
+static inline void musa_util_wr64(void* p, uint64_t v) {
+  uint8_t* b = static_cast<uint8_t*>(p);
+  for (int i = 0; i < 8; ++i) b[i] = (uint8_t)(v >> (8 * i));
+}
+
+#pragma pack(push, 1)
+struct UtilCcbItem {
+  uint32_t flags;
+  uint32_t attribute;
+  uint32_t submission_cmd;
+  uint32_t priority;
+  uint64_t ccb_item_token;
+  uint64_t host_private_data;
+  uint64_t frame_id;
+  uint64_t cb_id;
+  uint32_t process_id;
+  uint32_t pad;
+  uint8_t para[1336];
+  uint8_t fw_buffer[64];
+};
+
+struct UtilCcbResp {
+  uint32_t flags;
+  uint32_t resp_value;
+  uint64_t ccb_item_token;
+  uint64_t host_private_data;
+  uint64_t start_timestamp;
+  uint32_t run_time;
+  uint32_t pad;
+  uint64_t ext_info;
+};
+#pragma pack(pop)
+
+static_assert(sizeof(UtilCcbItem) == 0x5b0, "util CCB item layout");
+static_assert(sizeof(UtilCcbResp) == 0x30, "util CCB response layout");
+
+static int musa_set_gpu_util_config(uint32_t cfg, uint32_t timeout_ms) {
+  const bsp_gpu_diag_t* d = bsp_gpu_diag();
+  if (d == nullptr || d->init_pa == 0 || d->fw_meta_addr == 0) return -1;
+
+  constexpr uintptr_t init_va = 0x6f000000ull;
+  constexpr uint32_t init_size = 0x4c0000u;
+  constexpr uint32_t ccb_queue_off = 0x100ee0u;
+  constexpr uint32_t ccb_queue_stride = 0x4030u;
+  constexpr uint32_t ccb_item_pool_off = 0x23d000u;
+  constexpr uint32_t req_ctrl_off = 0x4000u;
+  constexpr uint32_t resp_ctrl_off = 0x4020u;
+  constexpr uint32_t resp_q_off = 0x1000u;
+
+  if (g_musa_fw_init_va == nullptr) {
+    ewokos_addr_t map = syscall3(SYS_MEM_MAP_NOCACHE, init_va, d->init_pa, init_size);
+    if (map != init_va) return -2;
+    g_musa_fw_init_va = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(map));
+  }
+
+  uint8_t* init = g_musa_fw_init_va;
+  uint8_t* q = init + ccb_queue_off;  // GP queue slot 0.
+  uint32_t wr = musa_util_rd32(q + req_ctrl_off);
+  uint32_t rd = musa_util_rd32(q + req_ctrl_off + 8u);
+  uint32_t next_wr = (wr + 1u) & 0xffu;
+  if (next_wr == rd) return -3;
+
+  uint8_t* item_mem = init + ccb_item_pool_off;
+  std::memset(item_mem, 0, sizeof(UtilCcbItem));
+  UtilCcbItem* item = reinterpret_cast<UtilCcbItem*>(item_mem);
+  item->submission_cmd = 15u;  // MTFW GP command: SET_GPU_UTIL.
+  item->priority = 0u;
+  const uint64_t token = ++g_musa_util_token;
+  item->ccb_item_token = token;
+  item->host_private_data = 0x6000000000000000ull | token;
+  item->process_id = static_cast<uint32_t>(getpid());
+  musa_util_wr32(item->para, cfg);
+  __sync_synchronize();
+
+  const uint64_t item_fw_va = (uint64_t)d->fw_meta_addr + ccb_item_pool_off;
+  musa_util_wr64(q + wr * 8u, item_fw_va);
+  __sync_synchronize();
+  musa_util_wr32(q + req_ctrl_off, next_wr);
+  __sync_synchronize();
+
+  bsp_gpu_reg_write(0xb00u, 0u);  // Doorbell, queue 0.
+  (void)bsp_gpu_reg_read(0xb00u);
+  __sync_synchronize();
+
+  const auto t0 = std::chrono::steady_clock::now();
+  for (;;) {
+    uint32_t rwr = musa_util_rd32(q + resp_ctrl_off);
+    uint32_t rrd = musa_util_rd32(q + resp_ctrl_off + 8u);
+    if (rwr != rrd) {
+      UtilCcbResp* resp = reinterpret_cast<UtilCcbResp*>(
+          q + resp_q_off + rrd * sizeof(UtilCcbResp));
+      bool ours = resp->host_private_data == item->host_private_data;
+      uint32_t value = resp->resp_value;
+      musa_util_wr32(q + resp_ctrl_off + 8u, (rrd + 1u) & 0xffu);
+      __sync_synchronize();
+      if (ours) return value == 0u ? 0 : -4;
+    }
+    auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                          std::chrono::steady_clock::now() - t0)
+                          .count();
+    if (elapsed_ms > timeout_ms) return -5;
+    usleep(1000u);
+  }
+}
 static void musa_fan_restore() {
   if (!g_musa_fan_boosted) return;
   g_musa_fan_boosted = false;
@@ -881,6 +1279,13 @@ static bool musa_init(void) {
   }
   g_musa_next_va = tb_gpu + 4096ull;
   musa_fan_boost();
+  uint32_t util_cfg = 2u;
+  if (const char* v = std::getenv("KLLM_GPU_UTIL_CFG")) {
+    const unsigned long parsed = std::strtoul(v, nullptr, 10);
+    if (parsed <= 2u) util_cfg = static_cast<uint32_t>(parsed);
+  }
+  const int util_rc = musa_set_gpu_util_config(util_cfg, 2000u);
+  std::fprintf(stderr, "musa gpu util cfg=%u rc=%d\n", util_cfg, util_rc);
   g_musa_ready = true;
   return true;
 }
@@ -3116,7 +3521,7 @@ static void deltanet_conv_worker(void* vp, int tid, int nthreads) {
 
 #if defined(__ewokos__) && defined(KLLM_MUSA)
 struct MusaV3DnDesc {
-  uint64_t qkvz, ba, conv_w, conv_st, conv_next, dt_bias, ssm_a, ssm_norm, ssm_st;
+  uint64_t qkvz, ba, conv_w, conv_st, conv_next, dt_bias, ssm_a, ssm_norm, ssm_st, ssm_out;
   float eps;
   uint32_t pad;
 };
@@ -3141,6 +3546,7 @@ static bool g_v3_ready = false;
 static uint8_t* g_v3_ws_cpu = nullptr;
 static uint64_t g_v3_ws_gpu = 0;
 static uint8_t* g_v3_desc_cpu = nullptr;
+static uint8_t* g_v3_offsets_cpu = nullptr;
 static uint64_t g_v3_amax_gpu = 0;
 static constexpr uint32_t V3_XN = 0x00000u;
 static constexpr uint32_t V3_XQA = 0x08000u;
@@ -3159,6 +3565,9 @@ static constexpr uint32_t V3_BA = 0x24000u;
 static constexpr uint32_t V3_SHGU = 0x25000u;
 static constexpr uint32_t V3_SHXQ = 0x26000u;
 static constexpr uint32_t V3_RDXQ = 0x26800u;
+// Deterministic MoE down: idx17/18 write 9 per-expert partials (8 routed + shared)
+// here, then idx23 reduce sums them in fixed order into res. 9*2048 floats.
+static constexpr uint32_t V3_EBUF = 0x40000u;
 static constexpr uint32_t V3_MAX_CMDS = 64u;
 static_assert(V3_MAX_CMDS * 40u + 4u <= 0x1000u);
 static uint8_t* g_v3_cdm = nullptr;
@@ -3169,10 +3578,59 @@ static uint8_t g_v3_slot_idx[64];
 static uint64_t g_v3_router_epoch = 0;
 static uint64_t g_v3_pending_swap = 0ull;
 
+// ---- K-token batched verify workspace (musa v3) --------------------------
+static constexpr uint32_t V3B_K = 4u;
+static constexpr uint32_t V3BX = 304u;
+static constexpr uint32_t V3B_XN     = 0x00000u;  // V3B_K * 8192 f
+static constexpr uint32_t V3B_PLO    = 0x20000u;  // V3B_K * 3072 f
+static constexpr uint32_t V3B_XMIX   = 0x2C000u;  // V3B_K * 2048 f
+static constexpr uint32_t V3B_INJ    = 0x34000u;  // V3B_K * 16 f
+static constexpr uint32_t V3B_SHDOT  = 0x34100u;  // V3B_K * 4 f
+static constexpr uint32_t V3B_XQA    = 0x34200u;  // V3B_K * 16 * V3BX
+static constexpr uint32_t V3B_XQB    = 0x38E00u;  // V3B_K * 8 * V3BX
+static constexpr uint32_t V3B_RLOG   = 0x3B400u;  // V3B_K * 256 f
+static constexpr uint32_t V3B_GTAB   = 0x3C400u;  // V3B_K * 16 u32
+static constexpr uint32_t V3B_DTAB   = 0x3C500u;  // V3B_K * 8 u32
+static constexpr uint32_t V3B_WTS    = 0x3C600u;  // V3B_K * 8 f
+static constexpr uint32_t V3B_SHGU_G = 0x3C700u;  // V3B_K * 512 f
+static constexpr uint32_t V3B_SHGU_U = 0x3E700u;  // V3B_K * 512 f
+static constexpr uint32_t V3B_GU     = 0x40700u;  // V3B_K * 12288 f
+static constexpr uint32_t V3B_BA     = 0x70700u;  // V3B_K * 64 f
+static constexpr uint32_t V3B_EBUF   = 0x70B00u;  // 18432 f
+static constexpr uint32_t V3B_SHXQ   = 0x82B00u;  // 2 * V3BX
+static constexpr uint32_t V3B_RDXQ   = 0x82D80u;  // 16 * V3BX
+static constexpr uint32_t V3B_SIZE   = 0x90000u;
+static MusaV3DnDesc g_v3_dn_base[64];
+static void* g_v3_dn_conv_host[64];    // canonical conv A host ptr
+static void* g_v3_dn_convB_host[64];   // canonical conv B scratch host ptr
+static void* g_v3_dn_ssm_host[64];     // canonical ssm host ptr
+static uint32_t g_v3_dn_conv_bytes[64];
+static uint32_t g_v3_dn_ssm_bytes[64];
+// Zero-copy rollback state: per dn layer the "current" conv/ssm buffers (GPU VA
+// + host ptr) live either in the canonical buffers or in one of the per-token
+// batch slots. g_v3_dn_par_ is the single-token conv ping-pong parity.
+static uint64_t g_v3_dn_conv_cur[64], g_v3_dn_conv_alt[64], g_v3_dn_ssm_cur[64];
+static void* g_v3_dn_conv_cur_h[64];
+static void* g_v3_dn_conv_alt_h[64];
+static void* g_v3_dn_ssm_cur_h[64];
+static uint32_t g_v3_dn_par[64];
+static uint64_t g_v3_dn_slot_conv[64][4], g_v3_dn_slot_ssm[64][4];
+static void* g_v3_dn_slot_conv_h[64][4];
+static void* g_v3_dn_slot_ssm_h[64][4];
+static bool g_v3b_slots_ok = false;
+static uint8_t* g_v3b_ws_cpu = nullptr;
+static uint64_t g_v3b_ws_gpu = 0;
+static uint8_t* g_v3b_desc_cpu = nullptr;
+static uint64_t g_v3b_desc_gpu = 0;
+static uint8_t* g_v3b_amax_cpu = nullptr;
+static uint64_t g_v3b_amax_gpu = 0;
+
 static uint64_t v3_pointer(const void* p) {
   uint64_t gpu = 0;
-  if (p == nullptr || !musa_lookup(p, 1, &gpu))
+  if (p == nullptr || !musa_lookup(p, 1, &gpu)) {
+    std::fprintf(stderr, "kllm musa_v3: unmapped buffer p=%p\n", p);
     throw std::runtime_error("kllm musa_v3: unmapped buffer");
+  }
   return gpu;
 }
 static inline void v3_put32(uint8_t* p, uint32_t x) { std::memcpy(p, &x, 4); }
@@ -3188,6 +3646,7 @@ static void v3_apply_pending_swaps() {
     sd->conv_st = sd->conv_next;
     sd->conv_next = tmp;
     musa_cache_op_range(sd, sizeof(*sd), SYS_CACHE_OP_CLEAN);
+    g_v3_dn_par[il] ^= 1u;
   }
   g_v3_pending_swap = 0ull;
 }
@@ -3219,8 +3678,14 @@ static bool v3_flush() {
   v3_put32(hdr + 0x210u, bytes);
   __sync_synchronize();
   int r = bsp_gpu_bundle_submit(0x4100610000ULL, 0x1550u, 3u, 5000u);
-  if (r != 0)
-    std::fprintf(stderr, "musa_v3_submit_fail rc=%d kernels=%u\n", r, g_v3_cmds);
+  if (r != 0) {
+    const bsp_gpu_diag_t* dg = bsp_gpu_diag();
+    std::fprintf(stderr, "musa_v3_submit_fail rc=%d resp=%u kernels=%u idx:", r,
+                 dg != nullptr ? dg->resp_value : 0u, g_v3_cmds);
+    for (uint32_t i = 0; i < g_v3_cmds; ++i)
+      std::fprintf(stderr, " %u", (unsigned)g_v3_slot_idx[i]);
+    std::fprintf(stderr, "\n");
+  }
   g_v3_cmds = 0;
   g_musa_cur_kernel = 0xffu;
   if (r == 0) v3_apply_pending_swaps();
@@ -3231,7 +3696,7 @@ static bool v3_emit(uint32_t idx, uint32_t grid, uint32_t block,
                     uint64_t w0, uint64_t y0, uint64_t w1, uint64_t y1,
                     uint64_t w2, uint64_t y2, uint64_t xq,
                     uint64_t rc01 = 0, uint64_t rc2c = 0, uint64_t sop = 0) {
-  if (idx >= 23u || grid == 0 || grid > 65535u || (block != 256u && block != 512u))
+  if (idx >= 24u || grid == 0 || grid > 65535u || (block != 256u && block != 512u))
     return false;
   if (g_v3_cmds == V3_MAX_CMDS && !v3_flush()) return false;
   const uint32_t slot = g_v3_cmds;
@@ -3241,7 +3706,7 @@ static bool v3_emit(uint32_t idx, uint32_t grid, uint32_t block,
   const uint64_t lp_va = g_v3_lp_gpu + slot * 0x600ULL;
   const uint64_t desc_va = 0x42e0c4e000ULL + slot * 0x80ULL;
   const uint64_t meta_va = 0xda0041a000ULL + slot * 0x80ULL;
-  const MusaKernelTpl& t = kMusaKernelTpl[idx];
+  const MusaKernelTpl& t = kMusaKernelV3Tpl[idx];
   const bool fresh = g_v3_slot_idx[slot] != (uint8_t)idx;
   if (fresh) {
     std::memcpy(lp, t.lp, sizeof(t.lp));
@@ -3257,14 +3722,15 @@ static bool v3_emit(uint32_t idx, uint32_t grid, uint32_t block,
     g_v3_slot_idx[slot] = (uint8_t)idx;
   }
   const uint64_t args[10] = {w0, y0, w1, y1, w2, y2, xq, rc01, rc2c, sop};
-  if (idx == 21u || idx == 11u) {
+  // slot 0 is the K-batched qkvz (v3 table), which shares idx21's lp layout.
+  if (idx == 21u || idx == 11u || idx == 0u) {
     std::memcpy(lp + 0x38u, &args[0], 8u);
     std::memcpy(lp + 0x48u, &args[1], 9u * 8u);
   } else {
     std::memcpy(lp + t.arg_base, args, sizeof(args));
   }
   if (t.arg_base >= 0x40u) v3_put32(lp + 0x38u, block);
-  if (t.has_grid || idx == 21u) v3_put32(lp + 0x44u, grid);
+  if (t.has_grid || idx == 21u || idx == 0u) v3_put32(lp + 0x44u, grid);
   v3_put32(desc + 0x2cu, grid - 1u);
   const uint16_t bx = (uint16_t)((block - 1u) << 4);
   std::memcpy(desc + 0x3eu, &bx, 2);
@@ -3295,27 +3761,278 @@ static bool v3_emit_dn(uint32_t il, uint64_t res) {
          v3_emit(9u, 32u, 512u, d.dn_desc, ws + V3_XQA, 0, 0, 0, 0, 0) &&
          v3_emit(10u, 32u, 256u, d.dn_ssm_out, res, ws + V3_INJ, 0, 0, 0, ws + V3_XQA);
 }
+// KLLM_V3_FIX_ROUTE: the captured router kernel (idx11) renormalizes the top-8
+// expert weights incorrectly (peaks on ~4 experts). Recompute the correct
+// renormalized-softmax weights on the host from the router logits and overwrite
+// V3_WTS in the router's selected (GTAB) order before the down kernel reads them.
+static void v3_fix_weights(uint32_t il) {
+  uint8_t* ws = g_v3_ws_cpu;
+  musa_cache_op_range(ws + V3_RLOG, 256u * sizeof(float), SYS_CACHE_OP_INVAL);
+  musa_cache_op_range(ws + V3_GTAB, 8u * sizeof(uint32_t), SYS_CACHE_OP_INVAL);
+  __sync_synchronize();
+  const float* rlog = reinterpret_cast<const float*>(ws + V3_RLOG);
+  const uint32_t* gtab = reinterpret_cast<const uint32_t*>(ws + V3_GTAB);
+  const uint32_t* rtab = reinterpret_cast<const uint32_t*>(g_v3_offsets_cpu + il * 1024u);
+  uint32_t eid[8];
+  for (int i = 0; i < 8; ++i) {
+    eid[i] = 0;
+    for (uint32_t e = 0; e < 256u; ++e)
+      if (rtab[e] == gtab[i]) { eid[i] = e; break; }
+  }
+  float mx = rlog[0];
+  for (uint32_t e = 1; e < 256u; ++e) if (rlog[e] > mx) mx = rlog[e];
+  float sm[256];
+  for (uint32_t e = 0; e < 256u; ++e) sm[e] = std::exp(rlog[e] - mx);
+  float kept = 0.0f;
+  for (int i = 0; i < 8; ++i) kept += sm[eid[i]];
+  if (kept < 6e-8f) kept = 6e-8f;
+  float* wts = reinterpret_cast<float*>(ws + V3_WTS);
+  for (int i = 0; i < 8; ++i) wts[i] = sm[eid[i]] / kept;
+  musa_cache_op_range(ws + V3_WTS, 8u * sizeof(float), SYS_CACHE_OP_CLEAN);
+  __sync_synchronize();
+}
+
 static bool v3_emit_moe(uint32_t il, uint64_t res) {
   const MusaV3GpuLayer& d = g_v3_layers[il];
   const uint64_t ws = g_v3_ws_gpu;
-  const uint32_t gu = d.moe_type == 0u ? 13u : d.moe_type == 1u ? 14u : 15u;
+  // moe_type: 0=Q4_K gu + Q5_K dn, 1=Q5_K gu + Q6_K dn, 2=IQ4 gu + Q5_K dn,
+  // 3=Q5_K gu + Q5_K dn (the MTP blk.40, whose routed experts are all Q5_K).
+  const uint32_t gu = d.moe_type == 0u ? 13u
+                      : (d.moe_type == 1u || d.moe_type == 3u) ? 14u : 15u;
   const uint32_t dn = d.moe_type == 1u ? 18u : 17u;
   const uint64_t rbase = g_v3_router_epoch + 1u;
   g_v3_router_epoch += 2u;
-  return v3_emit_hc(res, d.ffn_hc_norm, d.ffn_hc_down, d.ffn_hc_up, d.eps_bits, true) &&
-         v3_emit(11u, 16u, 512u, d.router, ws + V3_RLOG, d.sh_inp, ws + V3_XQB,
-                  d.offsets, ws + V3_SHDOT, ws + V3_XMIX,
-                  rbase, (uint64_t)d.up_off | ((uint64_t)d.down_off << 32)) &&
-         v3_emit(gu, 64u, 512u, d.pool, ws + V3_GU, ws + V3_GTAB, 0, 0, 0, ws + V3_XQB) &&
-         v3_emit(22u, 32u, 512u, d.sh_gate, ws + V3_SHGU, d.sh_up,
-                  ws + V3_SHGU + 2048u, 0, 0, ws + V3_XQA,
-                  512ULL | (512ULL << 32), 2048ULL << 32, 1ULL | (23ULL << 32)) &&
-         v3_emit(16u, 18u, 256u, ws + V3_SHGU, ws + V3_SHXQ,
-                  ws + V3_SHGU + 2048u, ws + V3_RDXQ, ws + V3_GU, 0, 0,
-                  d.moe_type == 1u ? 1u : 0u) &&
-         v3_emit(dn, 144u, 256u, d.pool, res, ws + V3_DTAB, ws + V3_INJ,
-                  ws + V3_WTS, d.sh_down, ws + V3_RDXQ,
-                  ws + V3_SHXQ, ws + V3_SHDOT, 0);
+  static const bool fix_route = std::getenv("KLLM_V3_FIX_ROUTE") != nullptr;
+  static const bool serial = std::getenv("KLLM_V3_SERIAL") != nullptr;
+  auto fl = [&]() { return !serial || v3_flush(); };
+  if (!v3_emit_hc(res, d.ffn_hc_norm, d.ffn_hc_down, d.ffn_hc_up, d.eps_bits, true))
+    return false;
+  if (!fl()) return false;
+  (void)rbase;
+  // Router logits only (epoch 0 early-returns before the racy cross-block
+  // top-8 exchange in idx11); selection + softmax run in the single-block
+  // topk kernel idx12 (no cross-block visibility needed).
+  if (!v3_emit(11u, 16u, 512u, d.router, ws + V3_RLOG, d.sh_inp, ws + V3_XQB,
+               d.offsets, ws + V3_SHDOT, ws + V3_XMIX, 0u, 0u))
+    return false;
+  if (!fl()) return false;
+  if (!v3_emit(12u, 1u, 256u, ws + V3_RLOG, ws + V3_GTAB, d.offsets, ws + V3_DTAB,
+               0u, ws + V3_WTS, 0u,
+               (uint64_t)d.up_off | ((uint64_t)d.down_off << 32)))
+    return false;
+  if (!fl()) return false;
+  if (fix_route) {
+    if (!v3_flush()) return false;
+    v3_fix_weights(il);
+  }
+  if (!v3_emit(gu, 64u, 512u, d.pool, ws + V3_GU, ws + V3_GTAB, 0, 0, 0, ws + V3_XQB))
+    return false;
+  if (!fl()) return false;
+  if (!v3_emit(22u, 8u, 512u, d.sh_gate, ws + V3_SHGU, d.sh_up,
+               ws + V3_SHGU + 2048u, 0, 0, ws + V3_XQA,
+               512ULL | (512ULL << 32), 2048ULL << 32, 1ULL | (23ULL << 32)))
+    return false;
+  if (!fl()) return false;
+  if (!v3_emit(16u, 18u, 256u, ws + V3_SHGU, ws + V3_SHXQ,
+               ws + V3_SHGU + 2048u, ws + V3_RDXQ, ws + V3_GU, 0, 0,
+               d.moe_type == 1u ? 1u : 0u))
+    return false;
+  if (!fl()) return false;
+  // moe_type=3 pairs gu idx14 with dn idx17, a combination the trunk never batches
+  // (type1=idx14+idx18, type0/2=idx13/15+idx17); the CDM rejects it rc=-3. Flush
+  // the gu/shared half so dn runs in its own batch.
+  if (d.moe_type == 3u && !v3_flush()) return false;
+  // Deterministic MoE down: idx17/18 (grid=144) write 9 per-expert partials to
+  // expert_buf with plain stores (no atomicAdd); idx23 reduce (grid=16) sums them in
+  // fixed order into res. Keeps the 144-block bandwidth parallelism while making the
+  // trunk bit-stable across runs (required for MTP acceptance).
+  if (!v3_emit(dn, 144u, 256u, d.pool, ws + V3_EBUF, ws + V3_DTAB, ws + V3_INJ,
+               ws + V3_WTS, d.sh_down, ws + V3_RDXQ,
+               ws + V3_SHXQ, ws + V3_SHDOT, 0))
+    return false;
+  return v3_emit(23u, 16u, 256u, ws + V3_EBUF, res, ws + V3_WTS, ws + V3_INJ,
+                 0, 0, 0, ws + V3_SHDOT, 0, 0);
+}
+
+// ---- K-token batched verify emit helpers (musa v3) ------------------------
+static inline uint64_t v3b_va(uint32_t off) { return g_v3b_ws_gpu + off; }
+static uint32_t v3_dn_parity(uint32_t il) { return g_v3_dn_par[il]; }
+static void v3_dn_set_parity(uint32_t il, uint32_t par) {
+  MusaV3DnDesc sd = g_v3_dn_base[il];
+  par &= 1u;
+  sd.conv_st = par ? g_v3_dn_conv_alt[il] : g_v3_dn_conv_cur[il];
+  sd.conv_next = par ? g_v3_dn_conv_cur[il] : g_v3_dn_conv_alt[il];
+  sd.ssm_st = g_v3_dn_ssm_cur[il];
+  sd.ssm_out = g_v3_dn_ssm_cur[il];
+  uint8_t* p = g_v3_desc_cpu + il * sizeof(MusaV3DnDesc);
+  std::memcpy(p, &sd, sizeof(sd));
+  musa_cache_op_range(p, sizeof(sd), SYS_CACHE_OP_CLEAN);
+  g_v3_dn_par[il] = par;
+}
+static bool g_v3b_serial = false;
+static bool v3b_em(uint32_t idx, uint32_t grid, uint32_t block,
+                   uint64_t w0, uint64_t y0, uint64_t w1 = 0, uint64_t y1 = 0,
+                   uint64_t w2 = 0, uint64_t y2 = 0, uint64_t xq = 0,
+                   uint64_t rc01 = 0, uint64_t rc2c = 0, uint64_t sop = 0) {
+  if (!v3_emit(idx, grid, block, w0, y0, w1, y1, w2, y2, xq, rc01, rc2c, sop)) return false;
+  if (g_v3b_serial && !v3_flush()) return false;
+  return true;
+}
+// K-batched HC (kb kernels in v3 slots 3/5). With the whole ext compiled
+// -ffp-contract=off these are bitwise equal to the single-token hc kernels; the
+// token count rides in sop so only k_tokens tokens are processed.
+static bool v3b_emit_hc(uint64_t res_va, uint64_t norm, uint64_t down, uint64_t up,
+                        uint32_t eps_bits, bool inject, uint32_t k_tokens) {
+  return v3b_em(3u, inject ? 24u : 16u, 512u, res_va, v3b_va(V3B_XN), norm,
+                v3b_va(V3B_PLO), down, 0, 0, eps_bits, 0, k_tokens) &&
+         v3b_em(5u, 16u, 512u, up, v3b_va(V3B_XMIX), v3b_va(V3B_PLO),
+                inject ? v3b_va(V3B_INJ) : 0ull, v3b_va(V3B_XN), v3b_va(V3B_XQA),
+                0, inject ? 1u : 0u, 0, k_tokens);
+}
+static bool v3b_emit_dn_layer(uint32_t il, uint64_t res_va, uint32_t k_tokens) {
+  const MusaV3GpuLayer& d = g_v3_layers[il];
+  if (!v3b_emit_hc(res_va, d.attn_hc_norm, d.attn_hc_down, d.attn_hc_up, d.eps_bits, true, k_tokens))
+    return false;
+  if (!v3b_em(0u, 194u, 256u, d.dn_qkvz, v3b_va(V3B_GU), d.dn_ba, v3b_va(V3B_BA),
+               0, 0, v3b_va(V3B_XQA), 12288ULL | (64ULL << 32), 2048ULL << 32, k_tokens))
+    return false;
+  if (!g_v3b_slots_ok) return false;
+  const uint64_t pre_conv = v3_dn_parity(il) ? g_v3_dn_conv_alt[il] : g_v3_dn_conv_cur[il];
+  const uint64_t pre_ssm = g_v3_dn_ssm_cur[il];
+  for (uint32_t t = 0; t < k_tokens; ++t) {
+    MusaV3DnDesc sd = g_v3_dn_base[il];
+    sd.conv_st = t == 0u ? pre_conv : g_v3_dn_slot_conv[il][t - 1u];
+    sd.conv_next = g_v3_dn_slot_conv[il][t];
+    sd.ssm_st = t == 0u ? pre_ssm : g_v3_dn_slot_ssm[il][t - 1u];
+    sd.ssm_out = g_v3_dn_slot_ssm[il][t];
+    sd.qkvz = v3b_va(V3B_GU) + (uint64_t)t * 12288ull * 4ull;
+    sd.ba = v3b_va(V3B_BA) + (uint64_t)t * 64ull * 4ull;
+    std::memcpy(g_v3b_desc_cpu + (il * V3B_K + t) * sizeof(MusaV3DnDesc), &sd, sizeof(sd));
+  }
+  musa_cache_op_range(g_v3b_desc_cpu + il * V3B_K * sizeof(MusaV3DnDesc),
+                      k_tokens * sizeof(MusaV3DnDesc), SYS_CACHE_OP_CLEAN);
+  __sync_synchronize();
+  for (uint32_t t = 0; t < k_tokens; ++t) {
+    const uint64_t desc_va = g_v3b_desc_gpu + (uint64_t)(il * V3B_K + t) * sizeof(MusaV3DnDesc);
+    if (!v3b_em(9u, 32u, 512u, desc_va, v3b_va(V3B_XQA) + (uint64_t)t * 16ull * V3BX,
+                 0, 0, 0, 0, 0))
+      return false;
+  }
+  if (!v3b_em(6u, 32u, 256u, d.dn_ssm_out, res_va, v3b_va(V3B_INJ), 0, 0, 0,
+               v3b_va(V3B_XQA), 0, 0, k_tokens))
+    return false;
+  return true;
+}
+static bool v3b_emit_moe_layer(uint32_t il, uint64_t res_va, uint32_t k_tokens) {
+  const MusaV3GpuLayer& d = g_v3_layers[il];
+  const uint32_t gu = d.moe_type == 0u ? 13u
+                      : (d.moe_type == 1u || d.moe_type == 3u) ? 14u : 15u;
+  const uint32_t dn = d.moe_type == 1u ? 18u : 17u;
+  if (!v3b_emit_hc(res_va, d.ffn_hc_norm, d.ffn_hc_down, d.ffn_hc_up, d.eps_bits, true, k_tokens))
+    return false;
+  for (uint32_t t = 0; t < k_tokens; ++t) {
+    if (!v3b_em(11u, 16u, 512u, d.router, v3b_va(V3B_RLOG) + (uint64_t)t * 256ull * 4ull,
+                 d.sh_inp, v3b_va(V3B_XQB) + (uint64_t)t * 8ull * V3BX, d.offsets,
+                 v3b_va(V3B_SHDOT) + (uint64_t)t * 4ull * 4ull,
+                 v3b_va(V3B_XMIX) + (uint64_t)t * 2048ull * 4ull, 0u, 0u))
+      return false;
+    if (!v3b_em(12u, 1u, 256u, v3b_va(V3B_RLOG) + (uint64_t)t * 256ull * 4ull,
+                 v3b_va(V3B_GTAB) + (uint64_t)t * 16ull * 4ull, d.offsets,
+                 v3b_va(V3B_DTAB) + (uint64_t)t * 8ull * 4ull, 0,
+                 v3b_va(V3B_WTS) + (uint64_t)t * 8ull * 4ull, 0u,
+                 (uint64_t)d.up_off | ((uint64_t)d.down_off << 32)))
+      return false;
+  }
+  if (!v3b_em(2u, 8u, 512u, d.sh_gate, v3b_va(V3B_SHGU_G), d.sh_up, v3b_va(V3B_SHGU_U),
+               0, 0, v3b_va(V3B_XQA), 0, 0, k_tokens))
+    return false;
+  for (uint32_t t = 0; t < k_tokens; ++t) {
+    if (!v3b_em(gu, 64u, 512u, d.pool, v3b_va(V3B_GU) + (uint64_t)t * 12288ull * 4ull,
+                 v3b_va(V3B_GTAB) + (uint64_t)t * 16ull * 4ull, 0, 0, 0,
+                 v3b_va(V3B_XQB) + (uint64_t)t * 8ull * V3BX))
+      return false;
+    if (!v3b_em(16u, 18u, 256u, v3b_va(V3B_SHGU_G) + (uint64_t)t * 512ull * 4ull,
+                 v3b_va(V3B_SHXQ), v3b_va(V3B_SHGU_U) + (uint64_t)t * 512ull * 4ull,
+                 v3b_va(V3B_RDXQ), v3b_va(V3B_GU) + (uint64_t)t * 12288ull * 4ull,
+                 0, 0, d.moe_type == 1u ? 1u : 0u))
+      return false;
+    if (!v3b_em(dn, 144u, 256u, d.pool, v3b_va(V3B_EBUF),
+                 v3b_va(V3B_DTAB) + (uint64_t)t * 8ull * 4ull,
+                 v3b_va(V3B_INJ) + (uint64_t)t * 16ull * 4ull,
+                 v3b_va(V3B_WTS) + (uint64_t)t * 8ull * 4ull, d.sh_down,
+                 v3b_va(V3B_RDXQ), v3b_va(V3B_SHXQ),
+                 v3b_va(V3B_SHDOT) + (uint64_t)t * 4ull * 4ull, 0))
+      return false;
+    if (!v3b_em(23u, 16u, 256u, v3b_va(V3B_EBUF), res_va + (uint64_t)t * 8192ull * 4ull,
+                 v3b_va(V3B_WTS) + (uint64_t)t * 8ull * 4ull,
+                 v3b_va(V3B_INJ) + (uint64_t)t * 16ull * 4ull, 0, 0, 0,
+                 v3b_va(V3B_SHDOT) + (uint64_t)t * 4ull * 4ull, 0, 0))
+      return false;
+  }
+  return true;
+}
+static bool v3b_emit_head(uint64_t res_va, uint32_t k_tokens, uint64_t logits_va) {
+  uint32_t eps; std::memcpy(&eps, &g_v3_head.eps, 4);
+  if (!v3b_emit_hc(res_va, g_v3_head_va[0], g_v3_head_va[1], g_v3_head_va[2], eps, false, k_tokens))
+    return false;
+  uint32_t hgrid = (g_v3_head.n_vocab + 127u) / 128u;
+  if (hgrid == 0u) hgrid = 1u;
+  if (hgrid > 256u) hgrid = 256u;
+  return v3b_em(1u, hgrid, 512u, g_v3_head_va[3], logits_va, g_v3b_amax_gpu,
+                 0, 0, 0, v3b_va(V3B_XQA),
+                 (uint64_t)g_v3_head.n_vocab | ((uint64_t)hgrid << 32), 0, (uint64_t)k_tokens);
+}
+
+// KLLM_LAYER_DIAG: flush + checksum the wide residual at a sub-layer boundary so
+// the v3 GPU path can be bisected against the host reference (dn vs moe).
+
+static uint64_t v3_hash_bytes(const uint8_t* p, size_t n) {
+  uint64_t h = 1469598103934665603ull;
+  for (size_t i = 0; i < n; ++i) { h ^= p[i]; h *= 1099511628211ull; }
+  return h;
+}
+static void v3_diag_res(int il, const char* tag, float* res, uint32_t n) {
+  if (!v3_flush()) return;
+  musa_cache_op_range(res, (size_t)n * sizeof(float), SYS_CACHE_OP_INVAL);
+  __sync_synchronize();
+  uint64_t h = 1469598103934665603ull;
+  const uint8_t* b = reinterpret_cast<const uint8_t*>(res);
+  for (uint32_t i = 0; i < n * 4; ++i) { h ^= b[i]; h *= 1099511628211ull; }
+  std::fprintf(stderr, "V3SUB l=%d %s chk=%016llx f0=%.6f f1=%.6f\n", il, tag,
+               (unsigned long long)h, res[0], res[1]);
+}
+// KLLM_LAYER_DIAG: dump the v3 router's top-8 expert selection + weights so it can
+// be compared against the host route_topk selection.
+static void v3_diag_route(int il) {
+  if (!v3_flush()) return;
+  uint8_t* ws = g_v3_ws_cpu;
+  musa_cache_op_range(ws + V3_RLOG, 256u * sizeof(float), SYS_CACHE_OP_INVAL);
+  musa_cache_op_range(ws + V3_WTS, 8u * sizeof(float), SYS_CACHE_OP_INVAL);
+  __sync_synchronize();
+  const float* rlog = reinterpret_cast<const float*>(ws + V3_RLOG);
+  const float* wts = reinterpret_cast<const float*>(ws + V3_WTS);
+  uint32_t idx[8] = {0};
+  float val[8];
+  for (int i = 0; i < 8; ++i) val[i] = -1e30f;
+  for (uint32_t e = 0; e < 256u; ++e) {
+    const float v = rlog[e];
+    if (v > val[7]) {
+      int p = 7;
+      while (p > 0 && v > val[p - 1]) { val[p] = val[p - 1]; idx[p] = idx[p - 1]; --p; }
+      val[p] = v; idx[p] = e;
+    }
+  }
+  std::fprintf(stderr, "V3ROUTE l=%d ids=", il);
+  for (int i = 0; i < 8; ++i) std::fprintf(stderr, "%u:%.4f ", idx[i], wts[i]);
+  std::fprintf(stderr, "\n");
+  musa_cache_op_range(ws + V3_XMIX, 2048u * sizeof(float), SYS_CACHE_OP_INVAL);
+  __sync_synchronize();
+  const float* xm = reinterpret_cast<const float*>(ws + V3_XMIX);
+  uint64_t hx = 1469598103934665603ull;
+  const uint8_t* bx = reinterpret_cast<const uint8_t*>(xm);
+  for (uint32_t i = 0; i < 2048u * 4u; ++i) { hx ^= bx[i]; hx *= 1099511628211ull; }
+  std::fprintf(stderr, "V3XMIX l=%d chk=%016llx f0=%.6f f1=%.6f\n", il,
+               (unsigned long long)hx, xm[0], xm[1]);
 }
 
 static void musa_gpu_warmup() {
@@ -3383,6 +4100,8 @@ class CpuBackend : public Backend {
 #if defined(__ewokos__) && defined(KLLM_MUSA)
   std::unique_ptr<Buffer> v3_work_, v3_desc_, v3_offsets_, v3_amax_;
   std::vector<std::unique_ptr<Buffer>> v3_conv_;
+  std::unique_ptr<Buffer> v3b_work_, v3b_desc_, v3b_amax_;
+  std::unique_ptr<Buffer> v3b_slots_;
 #endif
  public:
   ~CpuBackend() override {
@@ -3923,6 +4642,46 @@ class CpuBackend : public Backend {
     (void)data; (void)type; (void)rows; (void)cols; (void)logical_bytes;
 #endif
   }
+  std::unique_ptr<Buffer> repack_q5_to_q8(const void* src, uint64_t rows,
+                                          uint64_t cols) override {
+#if defined(__ewokos__) && defined(KLLM_MUSA)
+    if (!g_musa_mode || src == nullptr || rows == 0 || cols == 0 ||
+        (cols % 256u) != 0)
+      return nullptr;
+    const uint64_t n = rows * cols;
+    std::vector<float> f32(n);
+    dequantize(GGMLType::Q5_K, src, f32.data(), n);
+    // quantize_activation(Q8_0) emits the internal 36-byte block (F32 scale +
+    // 32 int8); GGUF Q8_0 weights are 34 bytes (F16 scale + 32 int8). Convert,
+    // otherwise prepare_weight reads garbage scales and the kernels yield NaN.
+    const uint64_t nb = n / 32u;
+    std::vector<uint8_t> tmp(nb * 36u);
+    quantize_activation(GGMLType::Q8_0, f32.data(), tmp.data(), n);
+    const uint64_t q8bytes = nb * 34u;
+    std::vector<uint8_t> q8(q8bytes);
+    for (uint64_t b = 0; b < nb; ++b) {
+      float d; std::memcpy(&d, tmp.data() + b * 36u, 4);
+      uint16_t h = fp32_to_fp16(d);
+      std::memcpy(q8.data() + b * 34u, &h, 2);
+      std::memcpy(q8.data() + b * 34u + 2u, tmp.data() + b * 36u + 4u, 32);
+    }
+    if (std::getenv("KLLM_MTP_DEBUG")) {
+      uint16_t sc; std::memcpy(&sc, q8.data(), 2);
+      std::fprintf(stderr, "REPACK rows=%llu cols=%llu f32=%.4f/%.4f/%.4f q8scale_raw=%u q8=%d/%d/%d\n",
+                   (unsigned long long)rows, (unsigned long long)cols,
+                   f32[0], f32[1], f32[2], (unsigned)sc, (int)(int8_t)q8[2], (int)(int8_t)q8[3], (int)(int8_t)q8[4]);
+    }
+    const size_t storage = weight_storage_bytes(GGMLType::Q8_0, rows, cols, q8bytes);
+    std::unique_ptr<Buffer> buf = alloc(storage);
+    if (!buf) return nullptr;
+    std::memcpy(buf->data(), q8.data(), q8bytes);
+    prepare_weight(buf->data(), GGMLType::Q8_0, rows, cols, q8bytes);
+    return buf;
+#else
+    (void)src; (void)rows; (void)cols;
+    return nullptr;
+#endif
+  }
   bool unpack_weight_row(GGMLType type, const void* packed, uint32_t row,
                          float* out, uint32_t k) const override {
 #if defined(__ewokos__) && defined(KLLM_M4_AGX)
@@ -4023,23 +4782,35 @@ class CpuBackend : public Backend {
     g_v3_ready = false;
     if (!g_musa_ready || count == 0 || count > 64u || head.n_vocab == 0) return false;
     if (!musa_wait_shared_pending()) return false;
-    v3_work_ = alloc(256u << 10);
-    v3_desc_ = alloc(count * sizeof(MusaV3DnDesc));
-    v3_offsets_ = alloc(count * 256u * sizeof(uint32_t));
+    v3_work_ = alloc(512u << 10);
+    v3_desc_ = alloc((count + 1u) * sizeof(MusaV3DnDesc));
+    v3_offsets_ = alloc((count + 1u) * 256u * sizeof(uint32_t));
     v3_amax_ = alloc(64);
     v3_conv_.clear();
-    v3_conv_.resize(count);
+    v3_conv_.resize(count + 1u);
     g_v3_ws_cpu = static_cast<uint8_t*>(v3_work_->data());
     g_v3_ws_gpu = v3_pointer(v3_work_->data());
+    v3b_work_ = alloc(V3B_SIZE);
+    v3b_desc_ = alloc(64u * V3B_K * sizeof(MusaV3DnDesc));
+    v3b_amax_ = alloc(64u);
+    g_v3b_ws_cpu = static_cast<uint8_t*>(v3b_work_->data());
+    g_v3b_ws_gpu = v3_pointer(v3b_work_->data());
+    g_v3b_desc_cpu = static_cast<uint8_t*>(v3b_desc_->data());
+    g_v3b_desc_gpu = v3_pointer(v3b_desc_->data());
+    g_v3b_amax_cpu = static_cast<uint8_t*>(v3b_amax_->data());
+    g_v3b_amax_gpu = v3_pointer(v3b_amax_->data());
+    std::memset(g_v3b_ws_cpu, 0, V3B_SIZE);
+    musa_cache_op_range(g_v3b_ws_cpu, V3B_SIZE, SYS_CACHE_OP_CLEAN);
     g_v3_desc_cpu = static_cast<uint8_t*>(v3_desc_->data());
+    g_v3_offsets_cpu = static_cast<uint8_t*>(v3_offsets_->data());
     g_v3_amax_gpu = v3_pointer(v3_amax_->data());
-    std::memset(g_v3_ws_cpu, 0, 256u << 10);
-    musa_cache_op_range(g_v3_ws_cpu, 256u << 10, SYS_CACHE_OP_CLEAN);
+    std::memset(g_v3_ws_cpu, 0, 512u << 10);
+    musa_cache_op_range(g_v3_ws_cpu, 512u << 10, SYS_CACHE_OP_CLEAN);
     g_v3_cdm = static_cast<uint8_t*>(bsp_gpu_bundle_bo(0x4100600000ULL));
     if (g_v3_cdm == nullptr) return false;
     v3_prepare_header();
-    for (uint32_t k = 0; k < 23u; ++k)
-      std::memcpy(g_musa_bo2 + 0x3700u + k * 0x40u, kMusaKernelTpl[k].bo2, 0x40u);
+    for (uint32_t k = 0; k < 24u; ++k)
+      std::memcpy(g_musa_bo2 + 0x3700u + k * 0x40u, kMusaKernelV3Tpl[k].bo2, 0x40u);
     for (uint32_t il = 0; il < count; ++il) {
       const MusaV3Layer& src = layers[il];
       MusaV3GpuLayer& d = g_v3_layers[il];
@@ -4111,11 +4882,57 @@ class CpuBackend : public Backend {
         sd.ssm_a = v3_pointer(src.dn_ssm_a);
         sd.ssm_norm = v3_pointer(src.dn_ssm_norm);
         sd.ssm_st = v3_pointer(src.dn_ssm_state);
+        sd.ssm_out = sd.ssm_st;
         sd.eps = src.eps;
         uint8_t* p = g_v3_desc_cpu + il * sizeof(sd);
         copy_to_device(p, &sd, sizeof(sd));
         d.dn_desc = v3_pointer(p);
+        std::memcpy(&g_v3_dn_base[il], &sd, sizeof(sd));
+        g_v3_dn_conv_host[il] = const_cast<void*>(src.dn_conv_state);
+        g_v3_dn_convB_host[il] = v3_conv_[il]->data();
+        g_v3_dn_ssm_host[il] = const_cast<void*>(src.dn_ssm_state);
+        g_v3_dn_conv_bytes[il] = (uint32_t)v3_conv_[il]->size();
+        {
+          MusaBuf* sb = musa_find_buf(src.dn_ssm_state);
+          g_v3_dn_ssm_bytes[il] = sb != nullptr ? sb->size : 0u;
+        }
+        g_v3_dn_conv_cur[il] = sd.conv_st;
+        g_v3_dn_conv_cur_h[il] = const_cast<void*>(src.dn_conv_state);
+        g_v3_dn_conv_alt[il] = sd.conv_next;
+        g_v3_dn_conv_alt_h[il] = v3_conv_[il]->data();
+        g_v3_dn_ssm_cur[il] = sd.ssm_st;
+        g_v3_dn_ssm_cur_h[il] = const_cast<void*>(src.dn_ssm_state);
+        g_v3_dn_par[il] = 0u;
       }
+    }
+    g_v3b_slots_ok = false;
+    {
+      uint64_t total = 0;
+      for (uint32_t il = 0; il < count; ++il) {
+        if (!g_v3_layers[il].is_dn) continue;
+        total += 4ull * ((uint64_t)g_v3_dn_conv_bytes[il] + (uint64_t)g_v3_dn_ssm_bytes[il]);
+      }
+      if (total > 0 && (v3b_slots_ = alloc(total))) {
+        uint8_t* hp = static_cast<uint8_t*>(v3b_slots_->data());
+        uint64_t off = 0;
+        for (uint32_t il = 0; il < count; ++il) {
+          if (!g_v3_layers[il].is_dn) continue;
+          for (uint32_t t = 0; t < 4u; ++t) {
+            g_v3_dn_slot_conv_h[il][t] = hp + off;
+            g_v3_dn_slot_conv[il][t] = v3_pointer(hp + off);
+            off += g_v3_dn_conv_bytes[il];
+          }
+          for (uint32_t t = 0; t < 4u; ++t) {
+            g_v3_dn_slot_ssm_h[il][t] = hp + off;
+            g_v3_dn_slot_ssm[il][t] = v3_pointer(hp + off);
+            off += g_v3_dn_ssm_bytes[il];
+          }
+        }
+        g_v3b_slots_ok = true;
+      }
+      std::fprintf(stderr, "kllm musa_v3: state slots %s (%llu MiB)\n",
+                   g_v3b_slots_ok ? "ok" : "FAILED",
+                   (unsigned long long)(total >> 20));
     }
     g_v3_head = head;
     g_v3_head_va[0] = v3_pointer(head.hc_norm);
@@ -4148,15 +4965,119 @@ class CpuBackend : public Backend {
     return false;
 #endif
   }
+  bool musa_v3_append_layer(const MusaV3Layer& src) override {
+#if defined(__ewokos__) && defined(KLLM_MUSA)
+    if (!g_v3_ready || g_v3_nlayer >= 64u) return false;
+    const uint32_t il = g_v3_nlayer;
+    MusaV3GpuLayer& d = g_v3_layers[il];
+    d = MusaV3GpuLayer{};
+    d.is_dn = src.is_dn;
+    std::memcpy(&d.eps_bits, &src.eps, 4);
+    if (!src.is_dn) {
+      d.attn_cols = src.attn_cols;
+      d.attn_q_rows = src.attn_q_rows;
+      d.attn_kv_rows = src.attn_kv_rows;
+      d.attn_o_cols = src.attn_o_cols;
+      d.attn_idx_k_rows = src.attn_idx_k_rows;
+      d.attn_idx_q_rows = src.attn_idx_q_rows;
+      auto packed_q8 = [](const void* p, uint32_t rows, uint32_t cols) {
+        MusaBuf* b = musa_find_buf(p);
+        return b != nullptr && b->packed && b->wtype == 3u &&
+               b->wrows == rows && b->wcols == cols;
+      };
+      bool aok = src.attn_q != nullptr && src.attn_k != nullptr &&
+                 src.attn_v != nullptr && src.attn_o != nullptr &&
+                 src.attn_idx_k != nullptr && src.attn_idx_q != nullptr &&
+                 src.attn_cols == 2048u && src.attn_q_rows == 8192u &&
+                 src.attn_kv_rows == 512u && src.attn_o_cols == 4096u &&
+                 src.attn_idx_k_rows == 128u && src.attn_idx_q_rows == 512u;
+      if (aok) {
+        aok = packed_q8(src.attn_q, 8192u, 2048u) &&
+              packed_q8(src.attn_k, 512u, 2048u) &&
+              packed_q8(src.attn_v, 512u, 2048u) &&
+              packed_q8(src.attn_o, 2048u, 4096u);
+      }
+      if (aok) {
+        d.attn_q = v3_pointer(src.attn_q);
+        d.attn_k = v3_pointer(src.attn_k);
+        d.attn_v = v3_pointer(src.attn_v);
+        d.attn_o = v3_pointer(src.attn_o);
+        d.attn_idx_k = v3_pointer(src.attn_idx_k);
+        d.attn_idx_q = v3_pointer(src.attn_idx_q);
+      }
+      d.attn_ok = aok;
+    }
+    d.attn_hc_norm = v3_pointer(src.attn_hc_norm);
+    d.attn_hc_down = v3_pointer(src.attn_hc_down);
+    d.attn_hc_up = v3_pointer(src.attn_hc_up);
+    d.ffn_hc_norm = v3_pointer(src.ffn_hc_norm);
+    d.ffn_hc_down = v3_pointer(src.ffn_hc_down);
+    d.ffn_hc_up = v3_pointer(src.ffn_hc_up);
+    d.router = v3_pointer(src.router_w);
+    d.sh_inp = v3_pointer(src.shexp_gate_inp);
+    d.sh_gate = v3_pointer(src.sh_gate);
+    d.sh_up = v3_pointer(src.sh_up);
+    d.sh_down = v3_pointer(src.sh_down);
+    d.pool = v3_pointer(src.pool_base);
+    d.up_off = src.up_off; d.down_off = src.down_off; d.moe_type = src.moe_type;
+    uint8_t* tab = static_cast<uint8_t*>(v3_offsets_->data()) + il * 1024u;
+    copy_to_device(tab, src.slot_offsets, 1024u);
+    d.offsets = v3_pointer(tab);
+    ++g_v3_nlayer;
+    return d.attn_ok;
+#else
+    (void)src;
+    return false;
+#endif
+  }
+  bool musa_v3_moe(uint32_t il, float* res) override {
+#if defined(__ewokos__) && defined(KLLM_MUSA)
+    if (!g_v3_ready || il >= g_v3_nlayer) return false;
+    if (g_v3_cmds != 0 && !v3_flush()) return false;
+    if (std::getenv("KLLM_MTP_DEBUG")) {
+      musa_cache_op_range(res, 8u * sizeof(float), SYS_CACHE_OP_INVAL);
+      __sync_synchronize();
+      std::fprintf(stderr, "MOEIN il=%u res0=%.4f res1=%.4f res2=%.4f res3=%.4f\n",
+                   il, res[0], res[1], res[2], res[3]);
+    }
+    if (!v3_emit_moe(il, v3_pointer(res))) return false;
+    if (g_v3_layers[il].is_dn) g_v3_pending_swap |= (1ull << il);
+    bool ok = v3_flush();
+    if (ok && std::getenv("KLLM_MTP_DEBUG")) {
+      uint8_t* ws = g_v3_ws_cpu;
+      musa_cache_op_range(ws + V3_RLOG, 256u * sizeof(float), SYS_CACHE_OP_INVAL);
+      musa_cache_op_range(ws + V3_WTS, 8u * sizeof(float), SYS_CACHE_OP_INVAL);
+      musa_cache_op_range(ws + V3_GU, 2048u * sizeof(float), SYS_CACHE_OP_INVAL);
+      musa_cache_op_range(ws + V3_SHGU, 2048u * sizeof(float), SYS_CACHE_OP_INVAL);
+      __sync_synchronize();
+      const float* wts = reinterpret_cast<const float*>(ws + V3_WTS);
+      const float* gu = reinterpret_cast<const float*>(ws + V3_GU);
+      const float* sh = reinterpret_cast<const float*>(ws + V3_SHGU);
+      const float* rl = reinterpret_cast<const float*>(ws + V3_RLOG);
+      std::fprintf(stderr, "MOEDBG il=%u wts=%.3f/%.3f gu0=%.3f gu1=%.3f sh0=%.3f rl0=%.3f rlmax=%.3f\n",
+                   il, wts[0], wts[1], gu[0], gu[1], sh[0], rl[0], rl[1]);
+    }
+    return ok;
+#else
+    (void)il; (void)res;
+    return false;
+#endif
+  }
   bool musa_v3_run_range(uint32_t begin, uint32_t end, float* res,
                          bool start_at_moe, bool run_head, float* logits,
                          uint32_t* argmax) override {
 #if defined(__ewokos__) && defined(KLLM_MUSA)
     if (!g_v3_ready || begin >= end || end > g_v3_nlayer) return false;
     const uint64_t res_va = v3_pointer(res);
+    static const bool ldiag = std::getenv("KLLM_LAYER_DIAG") != nullptr;
     for (uint32_t il = begin; il < end; ++il) {
-      if (!(il == begin && start_at_moe) && !v3_emit_dn(il, res_va)) return false;
+      if (!(il == begin && start_at_moe)) {
+        if (!v3_emit_dn(il, res_va)) return false;
+        if (ldiag) v3_diag_res((int)il, "dn", res, 8192u);
+      }
       if (!v3_emit_moe(il, res_va)) return false;
+      if (ldiag) v3_diag_res((int)il, "moe", res, 8192u);
+      if (ldiag && il < 2u) v3_diag_route((int)il);
     }
     if (run_head) {
       uint32_t eps; std::memcpy(&eps, &g_v3_head.eps, 4);
@@ -4202,6 +5123,135 @@ class CpuBackend : public Backend {
 #else
     (void)begin; (void)end; (void)res; (void)start_at_moe; (void)run_head; (void)logits; (void)argmax;
     return false;
+#endif
+  }
+  bool musa_v3_batch_begin() override {
+#if defined(__ewokos__) && defined(KLLM_MUSA)
+    if (!g_v3_ready || g_v3b_ws_cpu == nullptr || !g_v3b_slots_ok) return false;
+    g_v3b_serial = std::getenv("KLLM_V3B_SERIAL") != nullptr;
+    if (!v3_flush()) return false;
+    return true;
+#else
+    return false;
+#endif
+  }
+  bool musa_v3_batch_dn(uint32_t layer, float* res_batch, uint32_t k_tokens) override {
+#if defined(__ewokos__) && defined(KLLM_MUSA)
+    if (!g_v3_ready || layer >= g_v3_nlayer || !g_v3_layers[layer].is_dn ||
+        k_tokens == 0 || k_tokens > V3B_K)
+      return false;
+    const bool ok = v3b_emit_dn_layer(layer, v3_pointer(res_batch), k_tokens);
+    return ok;
+#else
+    (void)layer; (void)res_batch; (void)k_tokens;
+    return false;
+#endif
+  }
+  bool musa_v3_batch_moe(uint32_t layer, float* res_batch, uint32_t k_tokens) override {
+#if defined(__ewokos__) && defined(KLLM_MUSA)
+    if (!g_v3_ready || layer >= g_v3_nlayer || k_tokens == 0 || k_tokens > V3B_K)
+      return false;
+    const bool ok = v3b_emit_moe_layer(layer, v3_pointer(res_batch), k_tokens);
+    return ok;
+#else
+    (void)layer; (void)res_batch; (void)k_tokens;
+    return false;
+#endif
+  }
+  bool musa_v3_batch_head(float* res_batch, uint32_t k_tokens, float* logits_batch) override {
+#if defined(__ewokos__) && defined(KLLM_MUSA)
+    if (!g_v3_ready || k_tokens == 0 || k_tokens > V3B_K) return false;
+    std::memset(g_v3b_amax_cpu, 0, 64);
+    musa_cache_op_range(g_v3b_amax_cpu, 64, SYS_CACHE_OP_CLEAN);
+    __sync_synchronize();
+    return v3b_emit_head(v3_pointer(res_batch), k_tokens, v3_pointer(logits_batch));
+#else
+    (void)res_batch; (void)k_tokens; (void)logits_batch;
+    return false;
+#endif
+  }
+  bool musa_v3_batch_commit(uint32_t tok_index) override {
+#if defined(__ewokos__) && defined(KLLM_MUSA)
+    if (!g_v3_ready || !g_v3b_slots_ok || tok_index >= 4u) return false;
+    if (!v3_flush()) return false;
+    for (uint32_t il = 0; il < g_v3_nlayer; ++il) {
+      if (!g_v3_layers[il].is_dn) continue;
+      const uint64_t old_cur = g_v3_dn_conv_cur[il];
+      void* old_cur_h = g_v3_dn_conv_cur_h[il];
+      g_v3_dn_conv_cur[il] = g_v3_dn_slot_conv[il][tok_index];
+      g_v3_dn_conv_cur_h[il] = g_v3_dn_slot_conv_h[il][tok_index];
+      g_v3_dn_conv_alt[il] = old_cur;
+      g_v3_dn_conv_alt_h[il] = old_cur_h;
+      g_v3_dn_ssm_cur[il] = g_v3_dn_slot_ssm[il][tok_index];
+      g_v3_dn_ssm_cur_h[il] = g_v3_dn_slot_ssm_h[il][tok_index];
+      v3_dn_set_parity(il, 0u);
+    }
+    return true;
+#else
+    (void)tok_index;
+    return false;
+#endif
+  }
+  bool musa_v3_batch_end(uint32_t k_tokens) override {
+#if defined(__ewokos__) && defined(KLLM_MUSA)
+    (void)k_tokens;
+    if (!g_v3_ready) return false;
+    return v3_flush();
+#else
+    (void)k_tokens;
+    return false;
+#endif
+  }
+  void musa_v3_normalize_dn_state() override {
+#if defined(__ewokos__) && defined(KLLM_MUSA)
+    if (!g_v3_ready) return;
+    if (!v3_flush()) return;
+    for (uint32_t il = 0; il < g_v3_nlayer; ++il) {
+      if (!g_v3_layers[il].is_dn) continue;
+      uint8_t* ca = static_cast<uint8_t*>(g_v3_dn_conv_host[il]);
+      void* active_h = v3_dn_parity(il) ? g_v3_dn_conv_alt_h[il] : g_v3_dn_conv_cur_h[il];
+      const uint32_t cb = g_v3_dn_conv_bytes[il];
+      if (active_h != nullptr && ca != nullptr && active_h != ca) {
+        musa_cache_op_range(active_h, cb, SYS_CACHE_OP_INVAL);
+        __sync_synchronize();
+        std::memcpy(ca, active_h, cb);
+        musa_cache_op_range(ca, cb, SYS_CACHE_OP_CLEAN);
+        __sync_synchronize();
+      }
+      uint8_t* sa = static_cast<uint8_t*>(g_v3_dn_ssm_host[il]);
+      const uint32_t sb = g_v3_dn_ssm_bytes[il];
+      if (g_v3_dn_ssm_cur_h[il] != nullptr && sa != nullptr && sb > 0u &&
+          g_v3_dn_ssm_cur_h[il] != sa) {
+        musa_cache_op_range(g_v3_dn_ssm_cur_h[il], sb, SYS_CACHE_OP_INVAL);
+        __sync_synchronize();
+        std::memcpy(sa, g_v3_dn_ssm_cur_h[il], sb);
+        musa_cache_op_range(sa, sb, SYS_CACHE_OP_CLEAN);
+        __sync_synchronize();
+      }
+      g_v3_dn_conv_cur[il] = g_v3_dn_base[il].conv_st;
+      g_v3_dn_conv_cur_h[il] = ca;
+      g_v3_dn_conv_alt[il] = g_v3_dn_base[il].conv_next;
+      g_v3_dn_conv_alt_h[il] = g_v3_dn_convB_host[il];
+      g_v3_dn_ssm_cur[il] = g_v3_dn_base[il].ssm_st;
+      g_v3_dn_ssm_cur_h[il] = sa;
+      v3_dn_set_parity(il, 0u);
+    }
+#endif
+  }
+  void musa_v3_reset_dn_parity() override {
+#if defined(__ewokos__) && defined(KLLM_MUSA)
+    if (!g_v3_ready) return;
+    if (!v3_flush()) return;
+    for (uint32_t il = 0; il < g_v3_nlayer; ++il) {
+      if (!g_v3_layers[il].is_dn) continue;
+      g_v3_dn_conv_cur[il] = g_v3_dn_base[il].conv_st;
+      g_v3_dn_conv_cur_h[il] = g_v3_dn_conv_host[il];
+      g_v3_dn_conv_alt[il] = g_v3_dn_base[il].conv_next;
+      g_v3_dn_conv_alt_h[il] = g_v3_dn_convB_host[il];
+      g_v3_dn_ssm_cur[il] = g_v3_dn_base[il].ssm_st;
+      g_v3_dn_ssm_cur_h[il] = g_v3_dn_ssm_host[il];
+      v3_dn_set_parity(il, 0u);
+    }
 #endif
   }
   bool musa_v3_attn_hc_mix(uint32_t layer, const float* res, float* xmix,
@@ -4271,23 +5321,110 @@ class CpuBackend : public Backend {
   }
   bool musa_v3_attn_out(uint32_t layer, float* res, const float* ax_host) override {
 #if defined(__ewokos__) && defined(KLLM_MUSA)
-    if (!g_v3_ready || layer >= g_v3_nlayer) return false;
+    if (!g_v3_ready || layer >= g_v3_nlayer) {
+      std::fprintf(stderr, "ATTNOUT fail ready=%d layer=%u n=%u\n", (int)g_v3_ready, layer, g_v3_nlayer);
+      return false;
+    }
     const MusaV3GpuLayer& d = g_v3_layers[layer];
-    if (d.is_dn || !d.attn_ok || res == nullptr || ax_host == nullptr) return false;
+    if (d.is_dn || !d.attn_ok || res == nullptr || ax_host == nullptr) {
+      std::fprintf(stderr, "ATTNOUT fail2 is_dn=%d attn_ok=%d res=%p ax=%p\n", (int)d.is_dn, (int)d.attn_ok, (const void*)res, (const void*)ax_host);
+      return false;
+    }
     const uint32_t nb = d.attn_o_cols / 256u;
-    if (nb != 16u) return false;
+    if (nb != 16u) {
+      std::fprintf(stderr, "ATTNOUT fail3 nb=%u\n", nb);
+      return false;
+    }
     uint8_t* xq = g_v3_ws_cpu + V3_XQA;
     musa_prep_xq8_range(ax_host, xq, 0u, nb);
     musa_cache_op_range(xq, (size_t)nb * 304u, SYS_CACHE_OP_CLEAN);
     uint64_t res_va = 0;
-    if (!musa_lookup(res, 1, &res_va)) return false;
+    if (!musa_lookup(res, 1, &res_va)) {
+      std::fprintf(stderr, "ATTNOUT fail4 lookup\n");
+      return false;
+    }
     const uint64_t ws = g_v3_ws_gpu;
     if (!v3_emit(10u, 32u, 256u, d.attn_o, res_va, ws + V3_INJ,
-                 0ull, 0ull, 0ull, ws + V3_XQA))
+                 0ull, 0ull, 0ull, ws + V3_XQA)) {
+      std::fprintf(stderr, "ATTNOUT fail5 emit\n");
       return false;
+    }
     return true;
 #else
     (void)layer; (void)res; (void)ax_host;
+    return false;
+#endif
+  }
+  bool musa_v3_attn_project_batch(uint32_t layer, const float* res_batch, uint32_t k_tokens,
+                                  void* q_batch, void* k_batch, void* v_batch,
+                                  void* idx_k_batch, void* idx_q_batch) override {
+#if defined(__ewokos__) && defined(KLLM_MUSA)
+    if (!g_v3_ready || layer >= g_v3_nlayer || k_tokens == 0 || k_tokens > 4u) return false;
+    const MusaV3GpuLayer& d = g_v3_layers[layer];
+    if (d.is_dn || !d.attn_ok || res_batch == nullptr || q_batch == nullptr ||
+        k_batch == nullptr || v_batch == nullptr || idx_k_batch == nullptr ||
+        idx_q_batch == nullptr)
+      return false;
+    const uint64_t res_va = v3_pointer(res_batch);
+    const uint64_t q_va = v3_pointer(q_batch);
+    const uint64_t k_va = v3_pointer(k_batch);
+    const uint64_t v_va = v3_pointer(v_batch);
+    const uint64_t ik_va = v3_pointer(idx_k_batch);
+    const uint64_t iq_va = v3_pointer(idx_q_batch);
+    if (!v3b_emit_hc(res_va, d.attn_hc_norm, d.attn_hc_down, d.attn_hc_up,
+                     d.eps_bits, true, k_tokens))
+      return false;
+    const uint32_t cols = d.attn_cols;
+    const uint32_t gq = (d.attn_q_rows + 127u) / 128u;
+    const uint32_t gkv = (d.attn_kv_rows + 127u) / 128u;
+    const uint32_t grid_qk = (gq + gkv) * 2u;
+    if (!v3b_em(0u, grid_qk, 256u, d.attn_q, q_va, d.attn_k, k_va, 0ull, 0ull,
+                v3b_va(V3B_XQA),
+                (uint64_t)d.attn_q_rows | ((uint64_t)d.attn_kv_rows << 32),
+                (uint64_t)cols << 32, (uint64_t)k_tokens))
+      return false;
+    if (!v3b_em(0u, gkv * 2u, 256u, d.attn_v, v_va, d.attn_v, v_va, 0ull, 0ull,
+                v3b_va(V3B_XQA), (uint64_t)d.attn_kv_rows, (uint64_t)cols << 32, (uint64_t)k_tokens))
+      return false;
+    const uint32_t idx_rows = d.attn_idx_k_rows + d.attn_idx_q_rows;
+    const uint32_t split = 1u;
+    uint32_t grid_idx = (idx_rows * split + 15u) / 16u;
+    if (grid_idx == 0u) grid_idx = 1u;
+    const uint64_t sop = 1ull | ((uint64_t)split << 8) | (24ull << 32);
+    for (uint32_t t = 0; t < k_tokens; ++t) {
+      if (!v3b_em(4u, grid_idx, 512u, d.attn_idx_k,
+                  ik_va + (uint64_t)t * d.attn_idx_k_rows * 4ull, d.attn_idx_q,
+                  iq_va + (uint64_t)t * d.attn_idx_q_rows * 4ull, 0ull, 0ull,
+                  v3b_va(V3B_XMIX) + (uint64_t)t * 2048ull * 4ull,
+                  (uint64_t)d.attn_idx_k_rows | ((uint64_t)d.attn_idx_q_rows << 32),
+                  (uint64_t)cols << 32, sop))
+        return false;
+    }
+    return true;
+#else
+    (void)layer; (void)res_batch; (void)k_tokens; (void)q_batch; (void)k_batch;
+    (void)v_batch; (void)idx_k_batch; (void)idx_q_batch;
+    return false;
+#endif
+  }
+  bool musa_v3_attn_out_batch(uint32_t layer, float* res_batch,
+                              const float* const* ax_hosts, uint32_t k_tokens) override {
+#if defined(__ewokos__) && defined(KLLM_MUSA)
+    if (!g_v3_ready || layer >= g_v3_nlayer || k_tokens == 0 || k_tokens > 4u) return false;
+    const MusaV3GpuLayer& d = g_v3_layers[layer];
+    if (d.is_dn || !d.attn_ok || res_batch == nullptr || ax_hosts == nullptr) return false;
+    if (d.attn_o_cols / 256u != 16u) return false;
+    for (uint32_t t = 0; t < k_tokens; ++t) {
+      if (ax_hosts[t] == nullptr) return false;
+      uint8_t* xq = g_v3b_ws_cpu + V3B_XQA + (uint64_t)t * 16ull * V3BX;
+      musa_prep_xq8_range(ax_hosts[t], xq, 0u, 16u);
+      musa_cache_op_range(xq, 16u * V3BX, SYS_CACHE_OP_CLEAN);
+    }
+    __sync_synchronize();
+    return v3b_em(6u, 32u, 256u, d.attn_o, v3_pointer(res_batch), v3b_va(V3B_INJ),
+                  0ull, 0ull, 0ull, v3b_va(V3B_XQA), 0ull, 0ull, (uint64_t)k_tokens);
+#else
+    (void)layer; (void)res_batch; (void)ax_hosts; (void)k_tokens;
     return false;
 #endif
   }
@@ -5736,6 +6873,7 @@ int musa_probe_driver(int argc, char** argv) {
   std::memset(ybuf.data(), 0, ybuf.size());
   musa_cache_op_range(ybuf.data(), ybuf.size(), SYS_CACHE_OP_CLEAN);
   const uint64_t wgpu = wb->gpu;
+  musa_fan_boost();
   musa_set_block(512u);
   auto run_stream = [&](uint32_t grid, int reps, double* ms_out) -> int {
     musa_set_grid(grid);
@@ -5806,41 +6944,200 @@ int musa_probe_driver(int argc, char** argv) {
     return 0;
   }
   if (std::strcmp(mode, "cycle") == 0) {
+    if (std::getenv("KLLM_MUSA_SCMI") != nullptr) {
+      const bool ok = musa_scmi_gpu_perf_max();
+      std::fprintf(stderr, "musa cycle scmi_perf_max=%d\n", (int)ok);
+    }
+    uint32_t pipe_depth = 1u;
+    if (const char* v = std::getenv("KLLM_MUSA_PIPE")) {
+      const unsigned long d = std::strtoul(v, nullptr, 10);
+      if (d >= 1u && d <= 64u) pipe_depth = (uint32_t)d;
+    }
+    std::fprintf(stderr, "CYCLE_PIPE %u\n", pipe_depth);
+    uint32_t spin_n = 0u;
+    if (const char* v = std::getenv("KLLM_SPIN")) {
+      unsigned long s = std::strtoul(v, nullptr, 10);
+      if (s > 8u) s = 8u;
+      spin_n = (uint32_t)s;
+    }
+    for (uint32_t i = 0; i < spin_n; ++i) {
+      pthread_t th;
+      if (pthread_create(&th, nullptr, musa_spin_thread,
+                         (void*)(uintptr_t)(i + 1u)) == 0)
+        pthread_detach(th);
+    }
+    std::fprintf(stderr, "CYCLE_SPIN %u\n", spin_n);
+    musa_scmi_pd_init();
+    musa_scmi_clk_init();
     auto measure_sec = [&](double* bw) -> int {
       const double w0 = now();
       uint32_t count = 0;
+      // Re-assert the held power domain each window in case the SCP drops it.
+      if (g_musa_pd_hold != 0xffffffffu) musa_scmi_pd_set(g_musa_pd_hold, 1u);
+      if (g_musa_clk_hold_id != 0xffffffffu)
+        musa_scmi_clk_set(g_musa_clk_hold_id, g_musa_clk_hold_hz, 200000u);
+      // Keep several submissions in flight so the GPU has no host-side gaps;
+      // used to tell an SCP idle step-down from a clock-domain limit cycle.
+      uint32_t depth = pipe_depth;
       while (now() - w0 < 1000.0) {
-        int r = run_stream(128u, 1, &ms);
+        if (depth <= 1u) {
+          // Validated blocking path: one submission, waited to completion.
+          int r = run_stream(128u, 1, &ms);
+          if (r != 0) return r;
+          ++count;
+          continue;
+        }
+        uint32_t tok = 0;
+        for (uint32_t i = 0; i < depth; ++i) {
+          int r = musa_bundle_submit_async(0x4100606000ULL, 0x1550u, 3u, 5000u,
+                                           &tok);
+          if (r != 0) return r;
+          ++count;
+        }
+        int r = bsp_gpu_bundle_wait(3u, tok, 5000u);
         if (r != 0) return r;
-        ++count;
       }
       const double w1 = now();
       const double dur = w1 - w0;
       *bw = dur > 0.0 ? (double)count * (double)probe_bytes / 1e9 /
                             (dur / 1000.0)
                       : 0.0;
+      // The hardware ceiling is ~85GB/s; anything far above it means the
+      // submissions were not actually waited for, so the sample is void.
+      if (*bw > 200.0) std::fprintf(stderr, "CYCLE_BW_SUSPECT %.1f\n", *bw);
       return 0;
+    };
+    struct RegStat {
+      uint32_t vals[12];
+      uint32_t distinct;
+      uint32_t min;
+      uint32_t max;
+      uint32_t low_n;
+      uint32_t high_n;
+      uint32_t trans_n;
+      uint64_t low_sum;
+      uint64_t high_sum;
+      uint64_t trans_sum;
+    };
+    constexpr uint32_t NREG = 512u;
+    constexpr uint32_t REG_STEP = 8u;
+    std::vector<RegStat> stats(NREG);
+    auto reg_offset = [](uint32_t i) -> uint32_t { return i * REG_STEP; };
+    auto bucket = [](double b) -> int {
+      return b < 65.0 ? 0 : (b >= 80.0 ? 1 : 2);
+    };
+    auto update_stat = [](RegStat* s, uint32_t v, int cls) {
+      bool seen = false;
+      for (uint32_t j = 0; j < s->distinct; ++j) {
+        if (s->vals[j] == v) { seen = true; break; }
+      }
+      if (!seen) {
+        if (s->distinct < 12u) {
+          s->vals[s->distinct++] = v;
+        } else if (s->distinct == 12u) {
+          s->vals[0] = 0xffffffffu;
+        }
+        if (s->distinct == 1u) {
+          s->min = v;
+          s->max = v;
+        } else if (s->distinct > 1u && s->vals[0] != 0xffffffffu) {
+          if (v < s->min) s->min = v;
+          if (v > s->max) s->max = v;
+        }
+      }
+      if (cls == 0) {
+        ++s->low_n;
+        s->low_sum += v;
+      } else if (cls == 1) {
+        ++s->high_n;
+        s->high_sum += v;
+      } else {
+        ++s->trans_n;
+        s->trans_sum += v;
+      }
+    };
+    auto sample_stats = [&](double bw) {
+      if (g_musa_dvfs == nullptr) return;
+      const int cls = bucket(bw);
+      __sync_synchronize();
+      for (uint32_t i = 0; i < NREG; ++i) {
+        update_stat(&stats[i], g_musa_dvfs[i * 2u], cls);
+      }
     };
     usleep(60000u * 1000u);
     std::vector<double> warm, test;
+    std::vector<uint32_t> warm_f, warm_u, test_f, test_u;
+    std::vector<uint64_t> test_ddr, test_noc, test_gpu;
+    // Clock ids enumerated over SCMI: 23 = DDR, 22 = NOC, 21 = DSP, 4 = GPU.
+    const bool clk_snap = std::getenv("KLLM_MUSA_CLKSAMPLE") != nullptr;
     warm.reserve(10);
     test.reserve(180);
+    warm_f.reserve(10);
+    warm_u.reserve(10);
+    test_f.reserve(180);
+    test_u.reserve(180);
+    test_ddr.reserve(180);
+    test_noc.reserve(180);
+    test_gpu.reserve(180);
     double bw = 0.0;
     for (int i = 0; i < 10; ++i) {
       int r = measure_sec(&bw);
       if (r != 0) { std::fprintf(stderr, "PROBE submit_fail=%d\n", r); return 0; }
+      uint32_t f = 0, u = 0;
+      if (g_musa_dvfs != nullptr) {
+        f = g_musa_dvfs[0x248u / 4u];
+        u = g_musa_dvfs[0x2b4u / 4u];
+      }
       warm.push_back(bw);
+      warm_f.push_back(f);
+      warm_u.push_back(u);
+      sample_stats(bw);
     }
     for (int i = 0; i < 180; ++i) {
       int r = measure_sec(&bw);
       if (r != 0) { std::fprintf(stderr, "PROBE submit_fail=%d\n", r); return 0; }
+      uint32_t f = 0, u = 0;
+      if (g_musa_dvfs != nullptr) {
+        f = g_musa_dvfs[0x248u / 4u];
+        u = g_musa_dvfs[0x2b4u / 4u];
+      }
       test.push_back(bw);
+      test_f.push_back(f);
+      test_u.push_back(u);
+      uint64_t ddr = 0, noc = 0, gpu = 0;
+      if (clk_snap) {
+        musa_scmi_clk_get(23u, &ddr, nullptr, 200000u);
+        musa_scmi_clk_get(22u, &noc, nullptr, 200000u);
+        musa_scmi_clk_get(4u, &gpu, nullptr, 200000u);
+      }
+      test_ddr.push_back(ddr);
+      test_noc.push_back(noc);
+      test_gpu.push_back(gpu);
+      sample_stats(bw);
     }
     std::fprintf(stderr, "CYCLE_COOL 60\n");
     for (size_t i = 0; i < warm.size(); ++i)
-      std::fprintf(stderr, "CYCLE_WARM %zu %.1f\n", i + 1, warm[i]);
+      std::fprintf(stderr, "CYCLE_WARM %zu %.1f f=%u u=%u\n", i + 1, warm[i],
+                   warm_f[i], warm_u[i]);
     for (size_t i = 0; i < test.size(); ++i)
-      std::fprintf(stderr, "CYCLE_TEST %zu %.1f\n", i + 1, test[i]);
+      std::fprintf(stderr,
+                   "CYCLE_TEST %zu %.1f f=%u u=%u ddr=%llu noc=%llu gpu=%llu\n",
+                   i + 1, test[i], test_f[i], test_u[i],
+                   (unsigned long long)test_ddr[i],
+                   (unsigned long long)test_noc[i],
+                   (unsigned long long)test_gpu[i]);
+    std::fprintf(stderr, "CYCLE_REG_SUMMARY\n");
+    for (uint32_t i = 0; i < NREG; ++i) {
+      const RegStat& s = stats[i];
+      if (s.distinct <= 1u || s.low_n == 0u || s.high_n == 0u) continue;
+      std::fprintf(stderr,
+                   "DVFSREG off=%x distinct=%u min=%u max=%u low_n=%u high_n=%u "
+                   "low_avg=%.1f high_avg=%.1f trans_avg=%.1f\n",
+                   reg_offset(i), s.distinct, s.min, s.max, s.low_n, s.high_n,
+                   s.low_n ? (double)s.low_sum / (double)s.low_n : 0.0,
+                   s.high_n ? (double)s.high_sum / (double)s.high_n : 0.0,
+                   s.trans_n ? (double)s.trans_sum / (double)s.trans_n : 0.0);
+    }
     std::fprintf(stderr, "PROBE_DONE\n");
     return 0;
   }

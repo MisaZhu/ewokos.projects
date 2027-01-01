@@ -408,12 +408,16 @@ float DenseEngine::read_scalar_f32(const TensorInfo& t) const {
   return v;
 }
 
-void DenseEngine::repack_upload_tiled(Backend& be, const TensorInfo& t, Buffer& out) {
+void DenseEngine::repack_upload_tiled(Backend& be, const TensorInfo& t, Buffer& out,
+                                      bool force16) {
   const uint64_t N = t.dims[1], K = t.dims[0];
   const uint64_t nb = K / 256;
   const uint64_t row_bytes = nb * (t.type == GGMLType::Q4_K ? 144 : 210);
   const uint64_t group_bytes = (t.type == GGMLType::Q4_K) ? 2304 : 3360;
-  const uint64_t tile = 4096;
+  uint64_t tile = (8ull << 20) / row_bytes;
+  tile = (tile / 16) * 16;
+  if (tile < 16) tile = 16;
+  if (tile > 4096) tile = 4096;
   std::vector<uint8_t> src, packed;
   for (uint64_t row = 0; row < N;) {
     const uint64_t nr = std::min<uint64_t>(tile, N - row);
@@ -423,12 +427,12 @@ void DenseEngine::repack_upload_tiled(Backend& be, const TensorInfo& t, Buffer& 
     const size_t packed_bytes = static_cast<size_t>(groups * nb * group_bytes);
     packed.resize(packed_bytes);
     if (t.type == GGMLType::Q4_K) {
-      if (pack16_ && be.kind() == DeviceKind::Kuda)
+      if ((pack16_ || force16) && be.kind() == DeviceKind::Kuda)
         repack_q4k16(packed.data(), src.data(), static_cast<int>(nr), static_cast<int>(K));
       else
         repack_q4k(packed.data(), src.data(), static_cast<int>(nr), static_cast<int>(K));
     } else {
-      if (pack16_ && be.kind() == DeviceKind::Kuda)
+      if ((pack16_ || force16) && be.kind() == DeviceKind::Kuda)
         repack_q6k16(packed.data(), src.data(), static_cast<int>(nr), static_cast<int>(K));
       else
         repack_q6k(packed.data(), src.data(), static_cast<int>(nr), static_cast<int>(K));
@@ -498,7 +502,9 @@ void DenseEngine::prepare(Backend& be) {
   persist_ok_ = false;
   fused_checked_ = false;
   fused_ok_ = false;
+  fused3_ok_ = false;
   packed_bufs_.clear();
+  b16_.clear();
   packed_bytes_ = 0;
   packed_count_ = 0;
   extra_bufs_.clear();
@@ -546,8 +552,9 @@ void DenseEngine::prepare(Backend& be) {
                       !cfg_.neox_rope && !cfg_.norm_plus_one &&
                       !cfg_.embd_scale && cfg_.sliding_window == 0 &&
                       cfg_.producer_layers == 0 && cfg_.ple_dim == 0 &&
-                      cfg_.head_dim == 64 && cfg_.n_rot == cfg_.head_dim &&
-                      cfg_.n_head <= 32 && cfg_.n_embd <= 2048 &&
+                      (cfg_.head_dim == 64 || cfg_.head_dim == 128) &&
+                      cfg_.n_rot == cfg_.head_dim &&
+                      cfg_.n_head <= 32 && cfg_.n_embd <= 3072 &&
                       (cfg_.n_embd % 256) == 0 &&
                       be.dense_norm_fusion() && be.dense_qkv_rope_fusion() &&
                       !std::getenv("KLLM_KV_FP32") &&
@@ -579,6 +586,9 @@ void DenseEngine::prepare(Backend& be) {
   kv_half_ = want_kv_half && be.set_kv_fp16(true);
   if (!kv_half_) be.set_kv_fp16(false);
   const size_t kv_elem_bytes = kv_half_ ? 2u : f4;
+  if (std::getenv("KLLM_DBG"))
+    std::fprintf(stderr, "dbg kv_half=%d elem=%zu want=%d\n", (int)kv_half_,
+                 kv_elem_bytes, (int)want_kv_half);
   dev_.kcache.clear();
   dev_.vcache.clear();
   dev_.kcache.reserve(cfg_.n_layer);
@@ -836,9 +846,14 @@ const void* DenseEngine::weight(Backend& be, const TensorInfo& t) {
   const size_t nb = static_cast<size_t>(K / 256);
   const size_t groups = static_cast<size_t>((N + 15) / 16);
   const size_t bytes = groups * nb * group_bytes;
+  const bool b16dbg = std::getenv("KLLM_DBG") != nullptr;
+  if (b16dbg) std::fprintf(stderr, "dbg pack %s bytes=%llu\n", t.name.c_str(),
+                           (unsigned long long)bytes);
   std::unique_ptr<Buffer> buf = be.alloc(bytes);
-  if (!store_->mapped() && bytes > (32ull << 20)) {
+  if (!buf) { std::fprintf(stderr, "dbg pack alloc failed %s\n", t.name.c_str()); return nullptr; }
+  if (!store_->mapped()) {
     repack_upload_tiled(be, t, *buf);
+    if (b16dbg) std::fprintf(stderr, "dbg tiled %s ok\n", t.name.c_str());
   } else {
     std::vector<uint8_t> tmp(bytes);
     if (store_->mapped()) {
@@ -870,6 +885,7 @@ const void* DenseEngine::weight(Backend& be, const TensorInfo& t) {
     }
     be.copy_host_visible(buf->data(), tmp.data(), bytes);
   }
+  if (b16dbg) std::fprintf(stderr, "dbg packed %s ok\n", t.name.c_str());
   const void* ptr = buf->data();
   packed_bytes_ += bytes;
   ++packed_count_;
@@ -940,6 +956,34 @@ void DenseEngine::preload(Backend& be) {
     if (head16_plan && tp == out_tensor_) continue;
     if (is_packed(be, *tp) || is_special(*tp)) weight(be, *tp);
   }
+  if (!pack16_ && std::getenv("KLLM_B16")) {
+    const bool gateonly = std::getenv("KLLM_B16_GATEONLY") != nullptr;
+    const bool pg = gateonly || std::getenv("KLLM_B16_GATEPACK") != nullptr;
+    for (const LayerWeights& lw : layers_) {
+      const TensorInfo* ts[7] = {
+          gateonly ? nullptr : lw.q, gateonly ? nullptr : lw.k,
+          gateonly ? nullptr : lw.v, gateonly ? nullptr : lw.o,
+          pg ? lw.gate : nullptr, pg ? lw.up : nullptr,
+          gateonly ? nullptr : lw.down};
+      for (const TensorInfo* tp : ts) {
+        if (!tp || tp->dims.size() != 2) continue;
+        const GGMLType ty = tp->type;
+        if (ty != GGMLType::Q4_K && ty != GGMLType::Q6_K) continue;
+        if (std::getenv("KLLM_B16_Q4ONLY") && ty != GGMLType::Q4_K) continue;
+        if (std::getenv("KLLM_B16_Q6ONLY") && ty != GGMLType::Q6_K) continue;
+        const uint64_t rows = tp->dims[1], cols = tp->dims[0];
+        if ((cols % 256u) != 0 || (rows % 16u) != 0) continue;
+        if (packed_bufs_.find(tp) != packed_bufs_.end()) continue;
+        std::unique_ptr<Buffer> buf = be.alloc(static_cast<size_t>(tp->nbytes));
+        if (!buf) continue;
+        repack_upload_tiled(be, *tp, *buf, true);
+        const void* p = buf->data();
+        packed_bufs_.emplace(tp, std::move(buf));
+        b16_[tp] = p;
+      }
+    }
+    be.synchronize();
+  }
   if (head16_plan && !dev_.out_packed) {
     const uint64_t N = out_tensor_->dims[1], K = out_tensor_->dims[0];
     const size_t nb = static_cast<size_t>(K / 256);
@@ -981,8 +1025,8 @@ void DenseEngine::preload(Backend& be) {
     persist_checked_ = true;
   }
   if (cfg_.arch == ModelArch::Llama && cfg_.n_ctx > 0 &&
-      cfg_.head_dim == 64 && cfg_.n_rot == cfg_.head_dim &&
-      be.has_prefill_batch()) {
+      (cfg_.head_dim == 64 || cfg_.head_dim == 128) &&
+      cfg_.n_rot == cfg_.head_dim && be.has_prefill_batch()) {
     const uint32_t cap = cfg_.n_ctx < 512u ? cfg_.n_ctx : 512u;
     ensure_prefill_buffers(be, cap);
     const uint32_t maxcols = cfg_.n_ff > cfg_.n_embd ? cfg_.n_ff : cfg_.n_embd;
@@ -1083,6 +1127,8 @@ void DenseEngine::forward_token(Backend& be, uint32_t token, const int* dev_row,
     forward_token_gemma(be, token);
     return;
   }
+  if (std::getenv("KLLM_STRICT_DECODE")) be.set_strict_order(true);
+  else be.set_strict_order(false);
   prepare(be);
   if (!persist_checked_) {
     prepare_persist(be);
@@ -1241,7 +1287,7 @@ void DenseEngine::forward_token(Backend& be, uint32_t token, const int* dev_row,
            (!is_packed(be, *t) || pack16_) && !is_special(*t);
   };
   bool fused_norm = be.dense_norm_fusion() && !cfg_.has_qk_norm &&
-                    n_embd <= 2048 && (n_embd % 256) == 0 &&
+                    n_embd <= 3072 && (n_embd % 256) == 0 &&
                     !std::getenv("KLLM_PACK16_GEN");
   if (fused_norm) {
     for (const LayerWeights& lw : layers_) {
@@ -1274,6 +1320,28 @@ void DenseEngine::forward_token(Backend& be, uint32_t token, const int* dev_row,
           fused_ok_ = false;
         }
         if (!fused_ok_) break;
+      }
+    }
+    fused3_ok_ = std::getenv("KLLM_FUSED3") && be.llama_fused_supported() &&
+                 be.kv_fp16_enabled() &&
+                 cfg_.arch == ModelArch::Llama && !cfg_.has_qk_norm &&
+                 !cfg_.neox_rope && !cfg_.norm_plus_one && !cfg_.embd_scale &&
+                 cfg_.sliding_window == 0 && cfg_.producer_layers == 0 &&
+                 cfg_.ple_dim == 0 && n_embd == 3072 && cfg_.n_layer == 28 &&
+                 cfg_.n_head == 24 && cfg_.n_head_kv == 8 && hd == 128 &&
+                 cfg_.n_ff == 8192 && cfg_.n_rot == 128 &&
+                 layers_.size() == 28;
+    if (fused3_ok_) {
+      for (const LayerWeights& lw : layers_) {
+        const TensorInfo* qk[5] = {lw.q, lw.k, lw.o, lw.gate, lw.up};
+        for (const TensorInfo* t : qk)
+          if (!q4_ok(t)) { fused3_ok_ = false; break; }
+        if (!q4q6_ok(lw.v) || !q4q6_ok(lw.down) ||
+            !lw.attn_norm || lw.attn_norm->type != GGMLType::F32 ||
+            !lw.ffn_norm || lw.ffn_norm->type != GGMLType::F32) {
+          fused3_ok_ = false;
+        }
+        if (!fused3_ok_) break;
       }
     }
   }
@@ -1339,7 +1407,9 @@ void DenseEngine::forward_token(Backend& be, uint32_t token, const int* dev_row,
     }
     const bool nv4_down_res = nv4_fuse && nv4_next_ok;
 
-    if (fused_ok_ && !env_fused_og &&
+    bool did_fused_qa = false;
+    if ((fused_ok_ || fused3_ok_) && !env_fused_og &&
+        !std::getenv("KLLM_F3_BACKONLY") &&
         !env_skip_qkv &&
         !env_skip_attn && !env_skip_o) {
       const void* wq = weight(be, *lw.q);
@@ -1353,18 +1423,22 @@ void DenseEngine::forward_token(Backend& be, uint32_t token, const int* dev_row,
                                   x, attn_gamma, attn, pos_, cfg_.n_head,
                                   cfg_.n_head_kv, hd, n_embd, cfg_.eps,
                                   cfg_.rope_base, ff)) {
-        const bool down_q6 = lw.down->type == GGMLType::Q6_K;
-        if (be.llama_fused_back(weight(be, *lw.o), n_embd, attn, x,
-                                static_cast<const float*>(weight(be, *lw.ffn_norm)),
-                                weight(be, *lw.gate), weight(be, *lw.up),
-                                cfg_.n_ff, h, weight(be, *lw.down), n_embd,
-                                down_q6, n_embd, cfg_.n_ff, cfg_.eps)) {
-          continue;
+        if (std::getenv("KLLM_F3_QKVONLY")) {
+          did_fused_qa = true;
+        } else {
+          const bool down_q6 = lw.down->type == GGMLType::Q6_K;
+          if (be.llama_fused_back(weight(be, *lw.o), n_embd, attn, x,
+                                  static_cast<const float*>(weight(be, *lw.ffn_norm)),
+                                  weight(be, *lw.gate), weight(be, *lw.up),
+                                  cfg_.n_ff, h, weight(be, *lw.down), n_embd,
+                                  down_q6, n_embd, cfg_.n_ff, cfg_.eps)) {
+            continue;
+          }
         }
       }
     }
 
-    if (!env_skip_qkv) {
+    if (!env_skip_qkv && !did_fused_qa) {
     bool did_rope_fused = false;
     {
       bool did_norm_qkv = false;
@@ -1441,12 +1515,25 @@ void DenseEngine::forward_token(Backend& be, uint32_t token, const int* dev_row,
           }
           did_rope_fused = did_norm_qkv;
         } else {
-          for (int qr = 0; qr < env_repeat_qkv; ++qr) {
-            did_norm_qkv = be.matvec_qkv_norm_rope(
-                GGMLType::Q4_K, wq, q, q_dim, wk, k_row, kv_dim,
-                wv, v_row, n2arg,
-                x, attn_gamma, xn, n_embd, cfg_.eps, pos_, cfg_.rope_base, ff, hd);
-            if (!did_norm_qkv) break;
+          const auto qit = b16_.find(lw.q);
+          const auto kit = b16_.find(lw.k);
+          const auto vit = b16_.find(lw.v);
+          if (qit != b16_.end() && kit != b16_.end() && vit != b16_.end() &&
+              std::getenv("KLLM_B16") && !std::getenv("KLLM_NO_B16_QKV") &&
+              env_repeat_qkv == 1 &&
+              be.matvec_qkv_norm_rope_b16(
+                  GGMLType::Q4_K, qit->second, q, q_dim, kit->second, k_row,
+                  kv_dim, vit->second, v_row, n2arg, x, attn_gamma, xn,
+                  n_embd, cfg_.eps, pos_, cfg_.rope_base, ff, hd)) {
+            did_norm_qkv = true;
+          } else {
+            for (int qr = 0; qr < env_repeat_qkv; ++qr) {
+              did_norm_qkv = be.matvec_qkv_norm_rope(
+                  GGMLType::Q4_K, wq, q, q_dim, wk, k_row, kv_dim,
+                  wv, v_row, n2arg,
+                  x, attn_gamma, xn, n_embd, cfg_.eps, pos_, cfg_.rope_base, ff, hd);
+              if (!did_norm_qkv) break;
+            }
           }
           did_rope_fused = did_norm_qkv;
         }
@@ -1528,8 +1615,19 @@ void DenseEngine::forward_token(Backend& be, uint32_t token, const int* dev_row,
       }
     }
     }
-    if (!env_skip_attn)
+    if (!env_skip_attn && !did_fused_qa)
       be.gqa_decode(q, kc, vc, pos_ + 1, cfg_.n_head, cfg_.n_head_kv, hd, scale, attn);
+    if (std::getenv("KLLM_F3_BACKONLY") && fused3_ok_ &&
+        !env_skip_o && !env_skip_gate && !env_skip_down) {
+      const bool down_q6 = lw.down->type == GGMLType::Q6_K;
+      if (be.llama_fused_back(weight(be, *lw.o), n_embd, attn, x,
+                              static_cast<const float*>(weight(be, *lw.ffn_norm)),
+                              weight(be, *lw.gate), weight(be, *lw.up),
+                              cfg_.n_ff, h, weight(be, *lw.down), n_embd,
+                              down_q6, n_embd, cfg_.n_ff, cfg_.eps)) {
+        continue;
+      }
+    }
     bool did_fused_back = false;
     if (env_fused_back && !env_skip_qkv &&
         !env_skip_attn && !env_skip_o &&
@@ -1561,9 +1659,19 @@ void DenseEngine::forward_token(Backend& be, uint32_t token, const int* dev_row,
       bool did_res_o = false, did_gate_norm = false;
       if (fused_norm) {
         const void* wo = weight(be, *lw.o);
-        did_res_o = env_skip_o
-                        ? true
-                        : be.matvec_add_residual(GGMLType::Q4_K, wo, attn, x, n_embd, q_dim);
+        const auto oit = b16_.find(lw.o);
+        if (env_skip_o) {
+          did_res_o = true;
+        } else if (oit != b16_.end() && std::getenv("KLLM_B16") &&
+                   !std::getenv("KLLM_NO_B16_RES") &&
+                   !std::getenv("KLLM_NO_B16_O") &&
+                   be.matvec_add_residual_b16(GGMLType::Q4_K, oit->second,
+                                               attn, x, n_embd, q_dim)) {
+          did_res_o = true;
+        } else {
+          did_res_o = be.matvec_add_residual(GGMLType::Q4_K, wo, attn, x,
+                                             n_embd, q_dim);
+        }
         if (did_res_o) {
           const void* wg = weight(be, *lw.gate);
           const void* wu = weight(be, *lw.up);
@@ -1597,6 +1705,17 @@ void DenseEngine::forward_token(Backend& be, uint32_t token, const int* dev_row,
           } else if (norm_split) {
             be.rms_norm_grouped(x, ffn_gamma, xn, 1, n_embd, cfg_.eps, 1);
             did_gate_norm = be.gate_silu_from_xn(wg, wu, h, cfg_.n_ff, xn, n_embd);
+          }
+          if (!did_gate_norm) {
+            const auto git = b16_.find(lw.gate);
+            const auto uit = b16_.find(lw.up);
+            if (git != b16_.end() && uit != b16_.end() &&
+                std::getenv("KLLM_B16") &&
+                !std::getenv("KLLM_NO_B16_GATE") && env_repeat_gate == 1) {
+              did_gate_norm = be.matvec_gate_silu_norm_b16(
+                  GGMLType::Q4_K, git->second, uit->second, h, cfg_.n_ff, x,
+                  ffn_gamma, n_embd, cfg_.eps);
+            }
           }
           if (!did_gate_norm) {
             for (int gr = 0; gr < env_repeat_gate; ++gr) {
@@ -1664,9 +1783,19 @@ void DenseEngine::forward_token(Backend& be, uint32_t token, const int* dev_row,
       bool did_res_down = false;
       if (fused_norm) {
         const void* wd = weight(be, *lw.down);
-        did_res_down = env_skip_down
-                           ? true
-                           : be.matvec_add_residual(lw.down->type, wd, h, x, n_embd, cfg_.n_ff);
+        const auto dit = b16_.find(lw.down);
+        if (env_skip_down) {
+          did_res_down = true;
+        } else if (dit != b16_.end() && std::getenv("KLLM_B16") &&
+                   !std::getenv("KLLM_NO_B16_RES") &&
+                   !std::getenv("KLLM_NO_B16_DOWN") &&
+                   be.matvec_add_residual_b16(lw.down->type, dit->second, h, x,
+                                               n_embd, cfg_.n_ff)) {
+          did_res_down = true;
+        } else {
+          did_res_down = be.matvec_add_residual(lw.down->type, wd, h, x,
+                                                n_embd, cfg_.n_ff);
+        }
       }
       if (!did_res_down && nv4_down_res && !env_skip_down) {
         did_res_down = be.matvec_add_residual(GGMLType::NVFP4,
@@ -1887,15 +2016,19 @@ void DenseEngine::forward_token_gemma(Backend& be, uint32_t token) {
 }
 
 bool DenseEngine::prefill_run(Backend& be, const uint32_t* tokens, uint32_t n_tokens) {
-  if (!tokens || n_tokens == 0) return false;
+  if (std::getenv("KLLM_PF_OFF")) return false;
+  if (!tokens || n_tokens == 0) { if (std::getenv("KLLM_PFDBG")) std::fprintf(stderr, "pf_fail L%d\n", __LINE__ + 2); return false; }
   if (cfg_.arch != ModelArch::Llama || cfg_.has_qk_norm || cfg_.neox_rope ||
       cfg_.norm_plus_one || cfg_.embd_scale || cfg_.sliding_window != 0 ||
       cfg_.producer_layers != 0 || cfg_.ple_dim != 0)
-    return false;
-  if (cfg_.head_dim != 64 || cfg_.n_rot != cfg_.head_dim) return false;
-  if ((cfg_.n_embd % 256u) != 0 || (cfg_.n_ff % 256u) != 0) return false;
+    { if (std::getenv("KLLM_PFDBG")) std::fprintf(stderr, "pf_fail L%d\n", __LINE__ + 2); return false; }
+  if ((cfg_.head_dim != 64 && cfg_.head_dim != 128) ||
+      cfg_.n_rot != cfg_.head_dim)
+    { if (std::getenv("KLLM_PFDBG")) std::fprintf(stderr, "pf_fail L%d\n", __LINE__ + 2); return false; }
+  if (cfg_.head_dim == 128 && std::getenv("KLLM_PF_H128_OFF")) { if (std::getenv("KLLM_PFDBG")) std::fprintf(stderr, "pf_fail L%d\n", __LINE__ + 2); return false; }
+  if ((cfg_.n_embd % 256u) != 0 || (cfg_.n_ff % 256u) != 0) { if (std::getenv("KLLM_PFDBG")) std::fprintf(stderr, "pf_fail L%d\n", __LINE__ + 2); return false; }
   const uint32_t T = n_tokens;
-  if (T > 4u * 65535u) return false;
+  if (T > 4u * 65535u) { if (std::getenv("KLLM_PFDBG")) std::fprintf(stderr, "pf_fail L%d\n", __LINE__ + 2); return false; }
   const bool pprof = std::getenv("KLLM_PREFILL_PROF") != nullptr;
   double ptimes[12] = {0};
   auto pnow = []() {
@@ -1914,33 +2047,44 @@ bool DenseEngine::prefill_run(Backend& be, const uint32_t* tokens, uint32_t n_to
   prepare(be);
   if (!be.has_prefill_batch() || !cfg_.tied_output || !emb_tensor_ ||
       emb_tensor_->dims.size() != 2 || is_special(*emb_tensor_))
-    return false;
+    { if (std::getenv("KLLM_PFDBG")) std::fprintf(stderr, "pf_fail L%d\n", __LINE__ + 2); return false; }
   const GGMLType emb_type = emb_tensor_->type;
   if (emb_type != GGMLType::Q6_K &&
       !(emb_type == GGMLType::NVFP4 && be.supports_embed_type(GGMLType::NVFP4)))
-    return false;
-  if (pos_ + T > cfg_.n_ctx) return false;
+    { if (std::getenv("KLLM_PFDBG")) std::fprintf(stderr, "pf_fail L%d\n", __LINE__ + 2); return false; }
+  if (pos_ + T > cfg_.n_ctx) { if (std::getenv("KLLM_PFDBG")) std::fprintf(stderr, "pf_fail L%d\n", __LINE__ + 2); return false; }
   for (const LayerWeights& lw : layers_) {
     if (!lw.q || !lw.k || !lw.v || !lw.o || !lw.gate || !lw.up || !lw.down ||
         !lw.attn_norm || !lw.ffn_norm || lw.attn_norm->type != GGMLType::F32 ||
         lw.ffn_norm->type != GGMLType::F32 || lw.attn_post_norm || lw.ffn_post_norm ||
         lw.ple_gate || lw.ple_proj || lw.ple_post_norm || lw.layer_scale)
-      return false;
+      { if (std::getenv("KLLM_PFDBG")) std::fprintf(stderr, "pf_fail L%d\n", __LINE__ + 2); return false; }
     auto qt = [&](const TensorInfo* t) {
-      if (!t || is_special(*t)) return false;
-      if (is_packed(be, *t) && !be.prefill_packed_weights()) return false;
+      if (!t || is_special(*t)) { if (std::getenv("KLLM_PFDBG")) std::fprintf(stderr, "pf_fail L%d\n", __LINE__ + 2); return false; }
+      if (is_packed(be, *t) && !be.prefill_packed_weights()) { if (std::getenv("KLLM_PFDBG")) std::fprintf(stderr, "pf_fail L%d\n", __LINE__ + 2); return false; }
       return t->type == GGMLType::Q4_K || t->type == GGMLType::Q6_K ||
              t->type == GGMLType::NVFP4;
     };
     if (!qt(lw.q) || !qt(lw.k) || !qt(lw.v) || !qt(lw.o) || !qt(lw.gate) ||
         !qt(lw.up) || !qt(lw.down))
-      return false;
+      { if (std::getenv("KLLM_PFDBG")) std::fprintf(stderr, "pf_fail L%d\n", __LINE__ + 2); return false; }
   }
   const uint32_t E = cfg_.n_embd;
   const uint32_t H = cfg_.n_head, KV = cfg_.n_head_kv, HD = cfg_.head_dim;
   const uint32_t q_dim = H * HD, kv_dim = KV * HD, FF = cfg_.n_ff;
   const size_t f4 = sizeof(float);
-  if (!ensure_prefill_buffers(be, T)) return false;
+  if (!ensure_prefill_buffers(be, T)) { if (std::getenv("KLLM_PFDBG")) std::fprintf(stderr, "pf_fail L%d\n", __LINE__ + 2); return false; }
+  struct PrefillStrictGuard {
+    Backend& be;
+    bool on;
+    PrefillStrictGuard(Backend& b, bool en) : be(b), on(en) {
+      if (on) be.set_strict_order(true);
+    }
+    ~PrefillStrictGuard() {
+      if (on) be.set_strict_order(false);
+    }
+  } strict_guard(be, std::getenv("KLLM_PF_STRICT") != nullptr &&
+                     !std::getenv("KLLM_PF_FAST"));
   Buffer* xb = pf_xb_.get();
   Buffer* normb = pf_normb_.get();
   Buffer* projb = pf_projb_.get();
@@ -1975,7 +2119,7 @@ bool DenseEngine::prefill_run(Backend& be, const uint32_t* tokens, uint32_t n_to
     float* xbh = static_cast<float*>(xb->data());
     for (uint32_t t = 0; t < T; ++t) {
       if (!be.unpack_weight_row(emb_type, wemb, tokens[t], xbh + t * E, E))
-        return false;
+        { if (std::getenv("KLLM_PFDBG")) std::fprintf(stderr, "pf_fail L%d\n", __LINE__ + 2); return false; }
     }
   }
   const float* ff = dev_.ff ? static_cast<const float*>(dev_.ff->data()) : nullptr;
@@ -2008,7 +2152,7 @@ bool DenseEngine::prefill_run(Backend& be, const uint32_t* tokens, uint32_t n_to
                          ktb->data(), kv_dim, E, T) ||
         !be.prefill_gemm(lw.v->type, weight(be, *lw.v), normb->data(),
                          vtb->data(), kv_dim, E, T)))
-      return false;
+      { if (std::getenv("KLLM_PFDBG")) std::fprintf(stderr, "pf_fail L%d\n", __LINE__ + 2); return false; }
     plap(2);
     if (!be.prefill_attention_rope_quant(
             static_cast<const float*>(qb->data()),
@@ -2020,16 +2164,16 @@ bool DenseEngine::prefill_run(Backend& be, const uint32_t* tokens, uint32_t n_to
                               static_cast<const float*>(ktb->data()),
                               static_cast<const float*>(vtb->data()), kc, vc, ropecs,
                               T, pos_, H, KV, HD, cfg_.rope_base, ff, kv_half_))
-        return false;
+        { if (std::getenv("KLLM_PFDBG")) std::fprintf(stderr, "pf_fail L%d\n", __LINE__ + 2); return false; }
       if (!be.prefill_attention(static_cast<const float*>(qb->data()), kc, vc,
                                 static_cast<float*>(attnb->data()), T, H, KV, HD,
                                 pos_, scale, kv_half_))
-        return false;
+        { if (std::getenv("KLLM_PFDBG")) std::fprintf(stderr, "pf_fail L%d\n", __LINE__ + 2); return false; }
     }
     plap(3);
     if (!be.prefill_gemm(lw.o->type, weight(be, *lw.o), attnb->data(),
                          projb->data(), E, q_dim, T))
-      return false;
+      { if (std::getenv("KLLM_PFDBG")) std::fprintf(stderr, "pf_fail L%d\n", __LINE__ + 2); return false; }
     plap(4);
     if (!be.prefill_add_rms_norm_pack_wh(
             static_cast<float*>(xb->data()),
@@ -2042,11 +2186,16 @@ bool DenseEngine::prefill_run(Backend& be, const uint32_t* tokens, uint32_t n_to
     plap(5);
     bool gu_pair = false;
     bool gu_silu = false;
-    if (lw.gate->type == GGMLType::Q4_K && lw.up->type == GGMLType::Q4_K)
-      gu_pair = be.prefill_gate_up_pair(
+    if (lw.gate->type == GGMLType::Q4_K && lw.up->type == GGMLType::Q4_K) {
+      gu_silu = be.prefill_gate_up_pair_silu(
           GGMLType::Q4_K, weight(be, *lw.gate), weight(be, *lw.up),
-          normb->data(), gateb->data(), upb->data(), FF, E, T);
-    if (!gu_pair) {
+          normb->data(), hb->data(), FF, E, T);
+      if (!gu_silu)
+        gu_pair = be.prefill_gate_up_pair(
+            GGMLType::Q4_K, weight(be, *lw.gate), weight(be, *lw.up),
+            normb->data(), gateb->data(), upb->data(), FF, E, T);
+    }
+    if (!gu_pair && !gu_silu) {
       if ((lw.gate->type == GGMLType::Q4_K && lw.up->type == GGMLType::Q4_K) ||
           (lw.gate->type == GGMLType::NVFP4 &&
            lw.up->type == GGMLType::NVFP4))
@@ -2058,7 +2207,7 @@ bool DenseEngine::prefill_run(Backend& be, const uint32_t* tokens, uint32_t n_to
                              normb->data(), gateb->data(), FF, E, T) ||
             !be.prefill_gemm(lw.up->type, weight(be, *lw.up), normb->data(),
                              upb->data(), FF, E, T))
-          return false;
+          { if (std::getenv("KLLM_PFDBG")) std::fprintf(stderr, "pf_fail L%d\n", __LINE__ + 2); return false; }
       }
     }
     plap(6);
@@ -2075,7 +2224,7 @@ bool DenseEngine::prefill_run(Backend& be, const uint32_t* tokens, uint32_t n_to
     }
     if (!be.prefill_gemm(lw.down->type, weight(be, *lw.down), hb->data(), projb->data(),
                          E, FF, T))
-      return false;
+      { if (std::getenv("KLLM_PFDBG")) std::fprintf(stderr, "pf_fail L%d\n", __LINE__ + 2); return false; }
     plap(lw.down->type == GGMLType::Q6_K ? 10 : 8);
     if (il + 1u < cfg_.n_layer) {
       const float* ga = static_cast<const float*>(weight(be, *layers_[il + 1u].attn_norm));
@@ -2105,7 +2254,7 @@ bool DenseEngine::prefill_run(Backend& be, const uint32_t* tokens, uint32_t n_to
   }
   const uint8_t* last = static_cast<const uint8_t*>(xb->data()) +
                         static_cast<size_t>(T - 1) * E * f4;
-  if (!be.copy_device_f32(dev_.x->data(), last, E)) return false;
+  if (!be.copy_device_f32(dev_.x->data(), last, E)) { if (std::getenv("KLLM_PFDBG")) std::fprintf(stderr, "pf_fail L%d\n", __LINE__ + 2); return false; }
   be.synchronize();
   pos_ += T;
   return true;
@@ -2115,6 +2264,23 @@ bool DenseEngine::prefill_argmax(Backend& be, const uint32_t* tokens, uint32_t n
                                  uint32_t* next_out) {
   if (!next_out) return false;
   if (!prefill_run(be, tokens, n_tokens)) return false;
+  if (!std::getenv("KLLM_HEAD16_OFF") && !std::getenv("KLLM_REPEAT_HEAD") &&
+      cfg_.arch != ModelArch::Gemma4 && dev_.out_packed &&
+      out_norm_tensor_ && emb_tensor_ && emb_tensor_->type == GGMLType::Q6_K) {
+    const float* out_gamma = static_cast<const float*>(weight(be, *out_norm_tensor_));
+    const void* head_w = dev_.out_packed->data();
+    int* dtok = static_cast<int*>(dev_.logits->data());
+    if (be.head_argmax_next(head_w, dev_.x->data(), out_gamma, cfg_.eps,
+                            cfg_.n_vocab, cfg_.n_embd, head_w,
+                            static_cast<float*>(dev_.x->data()), dtok,
+                            cfg_.n_embd)) {
+      uint32_t res = 0;
+      be.copy_to_host_async(&res, dtok, sizeof(res));
+      be.synchronize();
+      *next_out = res;
+      return true;
+    }
+  }
   output_logits(be);
   *next_out = be.argmax_device(static_cast<const float*>(dev_.logits->data()), cfg_.n_vocab);
   return true;
@@ -2177,6 +2343,22 @@ void DenseEngine::decode(Backend& be, uint32_t token, float* logits) {
 uint32_t DenseEngine::decode_argmax(Backend& be, uint32_t token) {
   forward_token(be, token);
   if (!std::getenv("KLLM_NO_HEAD")) {
+    if (!std::getenv("KLLM_HEAD16_OFF") && !std::getenv("KLLM_REPEAT_HEAD") &&
+        cfg_.arch != ModelArch::Gemma4 && dev_.out_packed &&
+        out_norm_tensor_ && emb_tensor_ && emb_tensor_->type == GGMLType::Q6_K) {
+      const float* out_gamma = static_cast<const float*>(weight(be, *out_norm_tensor_));
+      const void* head_w = dev_.out_packed->data();
+      int* dtok = static_cast<int*>(dev_.logits->data());
+      if (be.head_argmax_next(head_w, dev_.x->data(), out_gamma, cfg_.eps,
+                              cfg_.n_vocab, cfg_.n_embd, head_w,
+                              static_cast<float*>(dev_.x->data()), dtok,
+                              cfg_.n_embd)) {
+        uint32_t res = 0;
+        be.copy_to_host_async(&res, dtok, sizeof(res));
+        be.synchronize();
+        return res;
+      }
+    }
     int hreps = 1;
     if (const char* hr = std::getenv("KLLM_REPEAT_HEAD"))
       hreps = std::max(1, std::atoi(hr));
@@ -2184,6 +2366,135 @@ uint32_t DenseEngine::decode_argmax(Backend& be, uint32_t token) {
   }
   uint32_t res = be.argmax_device(static_cast<const float*>(dev_.logits->data()), cfg_.n_vocab);
   return res;
+}
+
+bool DenseEngine::decode_argmax_lookup(Backend& be, uint32_t token,
+                                        uint32_t count, uint32_t* out,
+                                        const uint32_t* hist_in,
+                                        uint32_t hist_len) {
+  if (count == 0) return true;
+  if (!out || !hist_in || hist_len == 0) return false;
+  if (std::getenv("KLLM_NO_LOOKUP")) return false;
+  if (cfg_.arch != ModelArch::Llama || cfg_.has_qk_norm || cfg_.neox_rope ||
+      cfg_.norm_plus_one || cfg_.embd_scale || cfg_.sliding_window != 0 ||
+      cfg_.producer_layers != 0 || cfg_.ple_dim != 0)
+    return false;
+  if (cfg_.n_embd != 3072u || cfg_.n_ff != 8192u || cfg_.n_head != 24u ||
+      cfg_.n_head_kv != 8u || cfg_.head_dim != 128u ||
+      cfg_.n_layer != 28u || cfg_.n_vocab != 128256u ||
+      !cfg_.tied_output || !dev_.out_packed || !out_norm_tensor_ ||
+      !emb_tensor_ || emb_tensor_->type != GGMLType::Q6_K ||
+      !be.has_prefill_batch())
+    return false;
+  if (!pf_xb_ || pf_cap_t_ < 16u) return false;
+  const uint32_t E = cfg_.n_embd;
+  const uint32_t V = cfg_.n_vocab;
+  const float* out_gamma =
+      static_cast<const float*>(weight(be, *out_norm_tensor_));
+  float* xn = static_cast<float*>(dev_.xn->data());
+  float* logits = static_cast<float*>(dev_.logits->data());
+  const void* head_w = dev_.out_packed->data();
+  int K = 8;
+  if (const char* e = std::getenv("KLLM_LOOKUP_K")) {
+    int v = std::atoi(e);
+    if (v >= 1 && v <= 12) K = v;
+  }
+  std::vector<uint32_t> hist(hist_in, hist_in + hist_len);
+  hist.reserve(hist.size() + count + 16);
+  auto head_argmax_row = [&](int row) -> uint32_t {
+    const float* hp = static_cast<const float*>(pf_xb_->data()) +
+                      static_cast<size_t>(row) * E;
+    be.rms_norm_grouped(hp, out_gamma, xn, 1, E, cfg_.eps, 1);
+    if (!be.matvec_q6k_i16(head_w, xn, logits, V, E)) return UINT32_MAX;
+    return be.argmax_device(logits, V);
+  };
+  uint32_t pending = token;
+  uint32_t made = 0;
+  while (made < count) {
+    // Build temp = hist + pending for prompt-lookup drafting.
+    std::vector<uint32_t> temp;
+    temp.reserve(hist.size() + 1);
+    temp.insert(temp.end(), hist.begin(), hist.end());
+    temp.push_back(pending);
+    const int n = static_cast<int>(temp.size());
+    int best_i = -1, best_L = 0;
+    const int maxL = n - 1 < 16 ? n - 1 : 16;
+    for (int L = maxL; L >= 1 && best_i < 0; --L) {
+      int s = n - L;
+      for (int i = s - 1; i >= 0; --i) {
+        if (i + L >= n) continue;
+        bool ok = true;
+        for (int t = 0; t < L; ++t)
+          if (temp[i + t] != temp[s + t]) { ok = false; break; }
+        if (ok) { best_i = i; best_L = L; break; }
+      }
+    }
+    uint32_t draft[16];
+    int D = 0;
+    if (best_i >= 0) {
+      int st = best_i + best_L;
+      int avail = n - st;
+      D = avail < K ? avail : K;
+      if (D > 12) D = 12;
+      for (int j = 0; j < D; ++j) draft[j] = temp[st + j];
+    }
+    if (std::getenv("KLLM_LOOKUP_DBG")) {
+      std::fprintf(stderr, "lk round pending=%u D=%d draft0=%u best_i=%d best_L=%d made=%u\n",
+                   pending, D, D > 0 ? draft[0] : 0u, best_i, best_L, made);
+    }
+    if (D <= 0) {
+      forward_token(be, pending);
+      hist.push_back(pending);
+      output_logits(be);
+      uint32_t nt = be.argmax_device(logits, V);
+      out[made++] = nt;
+      pending = nt;
+      continue;
+    }
+    uint32_t seq[16];
+    seq[0] = pending;
+    for (int j = 0; j < D; ++j) seq[1 + j] = draft[j];
+    const uint32_t old_pos = pos_;
+    if (!prefill_run(be, seq, static_cast<uint32_t>(D + 1))) {
+      // State was not advanced if prefill_run failed early; fall back to
+      // normal single-step decoding for the rest.
+      while (made < count) {
+        forward_token(be, pending);
+        hist.push_back(pending);
+        output_logits(be);
+        uint32_t nt = be.argmax_device(logits, V);
+        out[made++] = nt;
+        pending = nt;
+      }
+      return true;
+    }
+    int A = 0;
+    uint32_t bonus = 0;
+    for (int j = 0; j <= D; ++j) {
+      uint32_t pred = head_argmax_row(j);
+      if (std::getenv("KLLM_LOOKUP_DBG")) {
+        std::fprintf(stderr, "lk j=%d pred=%u draft=%u D=%d\n", j,
+                     pred, j < D ? draft[j] : 0u, D);
+      }
+      if (j < D) {
+        if (pred == draft[j]) { A = j + 1; continue; }
+        bonus = pred;
+        break;
+      }
+      bonus = pred;
+    }
+    for (int k = 0; k < A && made < count; ++k) out[made++] = draft[k];
+    if (made < count) out[made++] = bonus;
+    hist.push_back(pending);
+    for (int k = 0; k < A; ++k) hist.push_back(draft[k]);
+    pos_ = old_pos + 1u + static_cast<uint32_t>(A);
+    const float* hrow = static_cast<const float*>(pf_xb_->data()) +
+                        static_cast<size_t>(A) * E;
+    be.copy_device_f32(dev_.x->data(), hrow, E);
+    pending = bonus;
+  }
+  be.synchronize();
+  return true;
 }
 
 bool DenseEngine::decode_argmax_batch(Backend& be, uint32_t token, uint32_t count,

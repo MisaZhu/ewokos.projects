@@ -232,6 +232,8 @@ CUresult kuMemcpyDtoD_v2(CUdeviceptr dstDevice, CUdeviceptr srcDevice, size_t By
 CUresult kuMemsetD8_v2(CUdeviceptr dstDevice, unsigned char uc, size_t N);
 CUresult kuMemsetD32_v2(CUdeviceptr dstDevice, unsigned int ui, size_t N);
 
+void kuSetStrictOrder(int on);
+
 CUresult kuLaunchKernel(CUfunction f,
                         unsigned int gridDimX, unsigned int gridDimY, unsigned int gridDimZ,
                         unsigned int blockDimX, unsigned int blockDimY, unsigned int blockDimZ,

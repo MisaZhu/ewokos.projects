@@ -1,6 +1,9 @@
 // KUDA backend for kllm: binds the device kernels compiled into kllm_ops.cubin
 // to the portable Backend interface through libkuda (Orin Nano / GA10B).
 #include <kuda.h>
+#if defined(__x86_64__)
+extern "C" void kuSetStrictOrder(int on);
+#endif
 #if defined(__ewokos__)
 #include <ewoksys/sys.h>
 #include <ewoksys/syscall.h>
@@ -161,6 +164,9 @@ class KudaBackend : public Backend {
     cc_ = major * 10 + minor;
     kuDeviceGetAttribute(&sms_, KU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, dev_);
     amd_ = (cc_ == 115);
+    char dname[64] = {0};
+    if (kuDeviceGetName(dname, sizeof dname, dev_) == KUDA_SUCCESS)
+        adreno_ = std::strstr(dname, "Adreno") != nullptr;
 #if defined(KLLM_SHARED_OPS) && KLLM_SHARED_OPS
     /* Apple9 m4 loads the shared ops_all scalar image (ops.m4), the same
      * binding path as Strix Halo.  amd_ here selects that shared-ops path:
@@ -348,6 +354,8 @@ class KudaBackend : public Backend {
       LOOKUP("q6k_gemv", gemv_q6k);
       q4k_gemv_ = gemv_q4k_;
       q6k_gemv_ = gemv_q6k_;
+      LOOKUP_OPT("q4k_gemv2r", q4k_gemv2r);
+      LOOKUP_OPT("q6k_gemv2r", q6k_gemv2r);
       LOOKUP("vec_add", add);
       LOOKUP("silu_mul", silu);
       LOOKUP("rmsnorm", rmsnorm);
@@ -355,6 +363,18 @@ class KudaBackend : public Backend {
       LOOKUP("rope_neox_freqs", rope_neox);
       LOOKUP("rope_qk", rope_qk);
       LOOKUP_OPT("attention_decode_gqa2", gqa2);
+      LOOKUP_OPT("attention_decode_gqa2_h16", gqa2_h16);
+      LOOKUP_OPT("attention_decode_gqa2_h16_h", gqa2_h16_h);
+      LOOKUP_OPT("attention_decode_gqa2_h16_h4", gqa2_h16_h4);
+      LOOKUP_OPT("attention_decode_gqa2_h16_h4_d2", gqa2_h16_h4_d2);
+      LOOKUP_OPT("attention_decode_gqa2_h16_hsplit", gqa2_h16_hsplit);
+      LOOKUP_OPT("attention_decode_gqa3_h128_split", gqa3_h128_split);
+      LOOKUP_OPT("attention_decode_gqa3_h128_merge", gqa3_h128_merge);
+      LOOKUP_OPT("attention_decode_gqa3_h128_fused", gqa3_h128_fused);
+      LOOKUP_OPT("attention_decode_gqa3_h128_fused1", gqa3_h128_fused1);
+      LOOKUP_OPT("attention_decode_gqa3_h128_fused2", gqa3_h128_fused2);
+      LOOKUP_OPT("attention_decode_gqa2_h16_split2", gqa2_h16_split2);
+      LOOKUP_OPT("attention_decode_gqa3", gqa3_opt);
       LOOKUP_OPT("attention_decode_gqa_h64", gqa_h64);
       LOOKUP_OPT("attention_decode_gqa_h64_2p", gqa_h64_2p);
       LOOKUP_OPT("attention_decode_gqa_h64_32", gqa_h64_32);
@@ -372,11 +392,30 @@ class KudaBackend : public Backend {
        * back to rms_add + scale_f32 + rmsnorm when it is missing. */
       LOOKUP_OPT("rms_add_scale_norm", rms_add_scale_norm);
       LOOKUP("gemv", gemv_f32);
+      LOOKUP_OPT("kllm_quant_q8_1", quant_q8);
+      LOOKUP_OPT("kllm_q4k_gemv_q8", q4k_gemv_q8);
+      LOOKUP_OPT("kllm_q6k_gemv_q8", q6k_gemv_q8);
+      LOOKUP_OPT("iq2xxs_gemv", iq2xxs_gemv);
+      LOOKUP_OPT("iq2xs_gemv", iq2xs_gemv);
+      LOOKUP_OPT("iq3xxs_gemv", iq3xxs_gemv);
+      LOOKUP_OPT("iq4xs_gemv", iq4xs_gemv);
+      LOOKUP_OPT("q4k_gemvr8s1", q4k_gemvr8s1);
+      LOOKUP_OPT("q4k_gemv3", q4k_gemv3_s);
+      LOOKUP_OPT("q6k_gemv3", q6k_gemv3_s);
       LOOKUP_OPT("q4k_gemv3p", q4k_gemv3p);
       LOOKUP_OPT("q4k_gate_silu", q4k_gate_silu);
       LOOKUP_OPT("q4k_gemv_res", q4k_gemv_res);
       LOOKUP_OPT("q4k_gemv_res_wide", q4k_gemv_res_wide);
       LOOKUP_OPT("q4k_gemv_res2", q4k_gemv_res2);
+      LOOKUP_OPT("q4k_repack_b16", q4k_repack_b16);
+      LOOKUP_OPT("q6k_repack_b16", q6k_repack_b16);
+      LOOKUP_OPT("q4k_gemv_res_b16h", q4k_gemv_res_b16h);
+      LOOKUP_OPT("q6k_gemv_res_b16h", q6k_gemv_res_b16h);
+      LOOKUP_OPT("q4k_gemv_res2_b16", q4k_gemv_res2_b16);
+      LOOKUP_OPT("q6k_gemv_res_w32_b16", q6k_gemv_res_w32_b16);
+      LOOKUP_OPT("q4k_qkv_norm_rope_w_b16", q4k_qkv_norm_rope_w_b16);
+      LOOKUP_OPT("q4k_gemv_res_hw", q4k_gemv_res_hw);
+      LOOKUP_OPT("q4k_gemv_res_hw2", q4k_gemv_res_hw2);
       LOOKUP_OPT("q6k_gemv_res", q6k_gemv_res);
       LOOKUP_OPT("q6k_gemv_v2", q6k_gemv_v2);
       LOOKUP_OPT("q6k_gemv_v2_k2", q6k_gemv_v2_k2);
@@ -397,6 +436,7 @@ class KudaBackend : public Backend {
       LOOKUP_OPT("q6k_gemv_v2_i16_w32_sx_u2", q6k_gemv_v2_i16_w32_sx_u2);
       LOOKUP_OPT("q6k_gemv_v2_i16_w32_sx_u2_norm", q6k_gemv_v2_i16_w32_sx_u2_norm);
       LOOKUP_OPT("q6k_gemv_v2_i16_w32_sx_u2_norm_arg", q6k_gemv_v2_i16_w32_sx_u2_norm_arg);
+      LOOKUP_OPT("head_fused_argmax_q6k16", head_fused_argmax_q6k16);
       LOOKUP_OPT("argmax_q6k_embed", argmax_q6k_embed);
       LOOKUP_OPT("q6k_gemv_v2_i16_w32_sx_u4", q6k_gemv_v2_i16_w32_sx_u4);
       LOOKUP_OPT("q6k_gemv_v2_i16_w32_sx_u2_v64", q6k_gemv_v2_i16_w32_sx_u2_v64);
@@ -406,9 +446,18 @@ class KudaBackend : public Backend {
       LOOKUP_OPT("q6k_gemv_res_w32_u2", q6k_gemv_res_w32_u2);
       LOOKUP_OPT("bw_read", bw_read);
       LOOKUP_OPT("llama_forward", llama_forward);
+      LOOKUP_OPT("llama3_qkv_attn", llama3_qkv_attn);
+      LOOKUP_OPT("llama3_back", llama3_back);
+      LOOKUP_OPT("llama3_back2", llama3_back2);
       LOOKUP_OPT("q4k_gemv3p_norm", q4k_gemv3p_norm);
       LOOKUP_OPT("q4k_gate_silu_norm", q4k_gate_silu_norm);
       LOOKUP_OPT("q4k_gate_silu_norm_wide", q4k_gate_silu_norm_wide);
+      LOOKUP_OPT("q4k_gate_silu_norm_b16h", q4k_gate_silu_norm_b16h);
+      LOOKUP_OPT("q4k_gate_silu_norm_hw", q4k_gate_silu_norm_hw);
+      LOOKUP_OPT("q4k_gate_silu_norm_hw2", q4k_gate_silu_norm_hw2);
+      LOOKUP_OPT("q4k_gate_silu_norm_w2", q4k_gate_silu_norm_w2);
+      LOOKUP_OPT("q4k_gate_silu_norm_i8", q4k_gate_silu_norm_i8);
+      LOOKUP_OPT("q4k_gate_silu_norm_d2", q4k_gate_silu_norm_d2);
       LOOKUP_OPT("q4k_gemv_norm", q4k_gemv_norm);
       LOOKUP_OPT("q4k_gemv_silu", q4k_gemv_silu);
       LOOKUP_OPT("q4k_gemv_silu_g", q4k_gemv_silu_g);
@@ -449,6 +498,10 @@ class KudaBackend : public Backend {
       LOOKUP_OPT("attention_prefill_gqa_h64", attention_prefill_gqa_h64);
       LOOKUP_OPT("attention_prefill_gqa_h64_wmma", attention_prefill_gqa_h64_wmma);
       LOOKUP_OPT("attention_prefill_gqa_h64_g4", attention_prefill_gqa_h64_g4);
+      LOOKUP_OPT("attention_prefill_gqa_h128", attention_prefill_gqa_h128);
+      LOOKUP_OPT("attention_prefill_gqa_h128_g3", attention_prefill_gqa_h128_g3);
+      LOOKUP_OPT("attention_prefill_gqa_h128_g3_wmma",
+                 attention_prefill_gqa_h128_g3_wmma);
       LOOKUP_OPT("wmma_probe", wmma_probe);
       LOOKUP_OPT("q6k_repack_align", q6k_repack_align);
       LOOKUP_OPT("prefill_sum4_f32", prefill_sum4_f32);
@@ -467,6 +520,7 @@ class KudaBackend : public Backend {
       LOOKUP_OPT("q4k_qkv_wmma", q4k_qkv_wmma);
       LOOKUP_OPT("q4k_qkv_wmma_k4", q4k_qkv_wmma_k4);
       LOOKUP_OPT("q4k_gate_up_wmma_sb", q4k_gate_up_wmma_sb);
+      LOOKUP_OPT("q4k_gate_up_silu_wmma_sb", q4k_gate_up_silu_wmma_sb);
       LOOKUP_OPT("clock_probe", clock_probe);
       LOOKUP_OPT("q6k_row_batch16", q6k_row_batch16);
       LOOKUP_OPT("q4k_gemv16", q4k_gemv16);
@@ -474,6 +528,8 @@ class KudaBackend : public Backend {
       LOOKUP_OPT("q4k_qkv_norm_rope16", q4k_qkv_norm_rope16);
       LOOKUP_OPT("q4k_qkv_norm_rope_cs", q4k_qkv_norm_rope_cs);
       LOOKUP_OPT("q4k_qkv_q6v_norm_rope", q4k_qkv_q6v_norm_rope);
+      LOOKUP_OPT("q4k_qkv_norm_rope_w", q4k_qkv_norm_rope_w);
+      LOOKUP_OPT("q4k_qkv_norm_rope_hw", q4k_qkv_norm_rope_hw);
       LOOKUP_OPT("rope_prep", rope_prep);
       LOOKUP_OPT("q4k_gate_silu_norm16", q4k_gate_silu_norm16);
       LOOKUP_OPT("q4k_gemv_res16", q4k_gemv_res16);
@@ -487,6 +543,18 @@ class KudaBackend : public Backend {
       LOOKUP_OPT("llama_o_gate", llama_o_gate);
       LOOKUP_OPT("q4k_qkv_rope_x", q4k_qkv_rope_x);
       LOOKUP_OPT("q4k_gate_silu_x", q4k_gate_silu_x);
+      gqa3_warp_cap_ = 0;
+      if (gqa3_opt_) {
+        for (int w = 19; w > 0; --w) {
+          int blocks = 0;
+          if (kuOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, gqa3_opt_,
+                                                          w * 32, 0) ==
+                  KUDA_SUCCESS && blocks > 0) {
+            gqa3_warp_cap_ = w;
+            break;
+          }
+        }
+      }
     }
 #undef LOOKUP_OPT
 #undef LOOKUP
@@ -759,6 +827,24 @@ class KudaBackend : public Backend {
     }
   }
 
+  void* q8_slot(size_t bytes) {
+    constexpr uint32_t kSlots = 128u;
+    if (!q8_ring_ || bytes > q8_slot_bytes_) {
+      synchronize();
+      size_t slot = (bytes + 255u) & ~size_t(255u);
+      q8_ring_ = alloc(slot * kSlots);
+      if (!q8_ring_) throw std::runtime_error("kuda backend: q8 ring alloc failed");
+      q8_slot_bytes_ = slot;
+      q8_slot_next_ = 0;
+    }
+    if (q8_slot_next_ >= kSlots) {
+      synchronize();
+      q8_slot_next_ = 0;
+    }
+    uint32_t idx = q8_slot_next_++;
+    return static_cast<uint8_t*>(q8_ring_->data()) + static_cast<size_t>(idx) * q8_slot_bytes_;
+  }
+
   void matvec_device(GGMLType type, const void* w, const void* x, void* y, uint64_t rows,
                      uint64_t cols) override {
     if (rows == 0 || cols == 0) return;
@@ -785,6 +871,24 @@ class KudaBackend : public Backend {
       return;
     }
     if (type == GGMLType::Q4_K || type == GGMLType::Q6_K) {
+      CUfunction q8f = (type == GGMLType::Q4_K) ? q4k_gemv_q8_ : q6k_gemv_q8_;
+      if (q8f && quant_q8_ && (cols % 256u) == 0 &&
+          std::getenv("KLLM_Q8_1")) {
+        const uint32_t nblk = static_cast<uint32_t>(cols / 32u);
+        void* qslot = q8_slot(static_cast<size_t>(nblk) * 48u);
+        CUdeviceptr qd = dp(qslot);
+        void* qparams[] = {&xd, &qd, &cols_i};
+        const unsigned qgroups = (nblk + 1u) / 2u;
+        check(kuLaunchKernel(quant_q8_, qgroups, 1, 1, 64, 1, 1, 0, nullptr,
+                             qparams, nullptr),
+              "kuLaunchKernel quantize q8_1");
+        void* gparams[] = {&wd, &qd, &yd, &rows_i, &cols_i};
+        const unsigned gg = static_cast<unsigned>((rows + 3u) / 4u);
+        check(kuLaunchKernel(q8f, gg, 1, 1, 64, 1, 1, 0, nullptr,
+                             gparams, nullptr),
+              "kuLaunchKernel q8 gemv");
+        return;
+      }
       if (amd_ && pack16_) {
         CUfunction f = type == GGMLType::Q4_K ? q4k_gemv16_ : q6k_gemv16_;
         if (!f) throw std::runtime_error("kuda backend: missing gemv16 kernel");
@@ -857,9 +961,30 @@ class KudaBackend : public Backend {
               "kuLaunchKernel q6k_gemv_v2_k2");
         return;
       }
+      if (amd_ && !pack16_ && (rows & 1u) == 0 &&
+          std::getenv("KLLM_GEMV2R")) {
+        CUfunction f2 = type == GGMLType::Q4_K ? q4k_gemv2r_ : q6k_gemv2r_;
+        if (f2) {
+          void* params[] = {&wd, &xd, &yd, &rows_i, &cols_i};
+          uint64_t warps = rows / 2u;
+          if (warps > static_cast<uint64_t>(fused_warp_cap_))
+            warps = static_cast<uint64_t>(fused_warp_cap_);
+          if (warps == 0) warps = 1;
+          const unsigned blk = 256u;
+          const unsigned grid =
+              static_cast<unsigned>((warps * 32u + blk - 1u) / blk);
+          check(kuLaunchKernel(f2, grid, 1, 1, blk, 1, 1, 0, nullptr, params,
+                               nullptr),
+                "kuLaunchKernel q4k/q6k gemv2r");
+          return;
+        }
+      }
       CUfunction f = type == GGMLType::Q4_K
                          ? q4k_gemv_
                          : (q6k_gemv_v2_ ? q6k_gemv_v2_ : q6k_gemv_);
+      if (amd_ && type == GGMLType::Q4_K && q4k_gemvr8s1_ &&
+          std::getenv("KLLM_Q4K_R8S1"))
+        f = q4k_gemvr8s1_;
       if (amd_ && type == GGMLType::Q6_K && std::getenv("KLLM_Q6OPT") &&
           q6k_gemv_v2_w32_)
         f = q6k_gemv_v2_w32_;
@@ -868,37 +993,11 @@ class KudaBackend : public Backend {
       unsigned blk = 512u;
       unsigned grid = 0;
       if (amd_) {
-        uint64_t wpb = 4u;
-        if (type == GGMLType::Q4_K) {
-          blk = 128u;
-          wpb = 4u;
-          uint64_t bps = 7u;
-          if (const char* g = std::getenv("KLLM_Q4M_CFG")) {
-            if (g[0] == 'A') { blk = 64u; wpb = 2u; bps = 13u; }
-            else if (g[0] == 'B') { blk = 64u; wpb = 2u; bps = 14u; }
-            else if (g[0] == 'C') { blk = 64u; wpb = 2u; bps = 12u; }
-            else if (g[0] == 'D') { blk = 128u; wpb = 4u; bps = 8u; }
-          }
-          const uint64_t max_blocks = static_cast<uint64_t>(sms_ > 0 ? sms_ : 40) * bps;
-          const uint64_t max_warps = max_blocks * wpb;
-          if (warps > max_warps) warps = max_warps;
-        } else {
-          blk = 64u;
-          wpb = 2u;
-          uint64_t bps = 11u;
-          if (const char* g = std::getenv("KLLM_Q6M_CFG")) {
-            if (g[0] == 'A') bps = 12u;
-            else if (g[0] == 'B') bps = 13u;
-            else if (g[0] == 'C') bps = 14u;
-            else if (g[0] == 'E') { blk = 128u; wpb = 4u; bps = 6u; }
-            else if (g[0] == 'F') bps = 16u;
-            else if (g[0] == 'G') bps = 15u;
-          }
-          const uint64_t max_blocks = static_cast<uint64_t>(sms_ > 0 ? sms_ : 40) * bps;
-          const uint64_t max_warps = max_blocks * wpb;
-          if (warps > max_warps) warps = max_warps;
-        }
+        if (warps > static_cast<uint64_t>(fused_warp_cap_))
+          warps = static_cast<uint64_t>(fused_warp_cap_);
         if (warps == 0) warps = 1;
+        blk = 256u;
+        const unsigned wpb = blk >> 5;
         grid = static_cast<unsigned>((warps + wpb - 1u) / wpb);
       } else {
         if (warps > 512) warps = 512;
@@ -1134,8 +1233,10 @@ class KudaBackend : public Backend {
         cols == 0 || (cols % 256u) != 0 || n != static_cast<uint64_t>(n_tokens) * cols)
       return false;
     if (down_type == GGMLType::Q4_K) {
-      if (!prefill_pack_wmma_x_ || !(q4k_gemm_wmma_ || q4k_gemm_wmma_k4_) ||
-          out_rows < 1024u)
+      if (!prefill_pack_wmma_x_ || std::getenv("KLLM_PF_NO_WMMA") ||
+          std::getenv("KLLM_PF_NO_WMMA_GEMM") ||
+          std::getenv("KLLM_PF_NO_WMMA_Q4") ||
+          !(q4k_gemm_wmma_ || q4k_gemm_wmma_k4_) || out_rows < 1024u)
         return false;
       const uint32_t tpad = ((n_tokens + 63u) / 64u) * 64u;
       void* wh = prefill_w_scratch(static_cast<size_t>(tpad) * cols * 2u);
@@ -1155,7 +1256,11 @@ class KudaBackend : public Backend {
       return true;
     }
     if (down_type == GGMLType::Q6_K) {
-      if (prefill_pack_wmma_x_ && q6k_gemm_wmma_ && out_rows >= 512u &&
+      if (prefill_pack_wmma_x_ && q6k_gemm_wmma_ &&
+          !std::getenv("KLLM_PF_NO_WMMA") &&
+          !std::getenv("KLLM_PF_NO_WMMA_GEMM") &&
+          !std::getenv("KLLM_PF_NO_WMMA_Q6") &&
+          !std::getenv("KLLM_PF_NO_Q6_DOWN") && out_rows >= 512u &&
           (out_rows % 16u) == 0) {
         const uint32_t tpad = ((n_tokens + 63u) / 64u) * 64u;
         void* wh = prefill_w_scratch(static_cast<size_t>(tpad) * cols * 2u);
@@ -1222,7 +1327,9 @@ class KudaBackend : public Backend {
       return true;
     }
     if (!amd_ || !rmsadd_pack_wh_ || !prefill_pack_wmma_x_ || rows == 0 ||
-        n == 0 || (n % 2048u) != 0)
+        n == 0 || (n % 256u) != 0 || std::getenv("KLLM_PF_NO_WMMA") ||
+        std::getenv("KLLM_PF_NO_WMMA_GEMM") ||
+        std::getenv("KLLM_PF_NO_WMMA_Q4"))
       return false;
     const uint32_t tpad = static_cast<uint32_t>(((rows + 63u) / 64u) * 64u);
     void* wh = prefill_w_scratch(static_cast<size_t>(tpad) * n * 2u);
@@ -1263,6 +1370,25 @@ class KudaBackend : public Backend {
                      const void* w2, void* y2, uint64_t n2,
                      const void* x, uint64_t cols) override {
     if (std::getenv("KLLM_NO_FUSED3")) return false;
+    if (amd_ && (adreno_ || std::getenv("KLLM_FUSED3")) &&
+        (type == GGMLType::Q4_K || type == GGMLType::Q6_K) &&
+        w0 && w1 && y0 && y1 && n0 > 0 && n1 > 0 &&
+        cols >= 256 && (cols % 256) == 0) {
+      CUfunction f = type == GGMLType::Q4_K ? q4k_gemv3_s_ : q6k_gemv3_s_;
+      if (!f) return false;
+      const bool has2 = w2 && y2 && n2 > 0;
+      CUdeviceptr W[3] = {dp(w0), dp(w1), has2 ? dp(w2) : dp(w0)};
+      CUdeviceptr Y[3] = {dp(y0), dp(y1), has2 ? dp(y2) : dp(y0)};
+      int NN[3] = {static_cast<int>(n0), static_cast<int>(n1),
+                   has2 ? static_cast<int>(n2) : 0};
+      CUdeviceptr xd = dp(x);
+      int ki = static_cast<int>(cols);
+      void* params[] = {&W[0], &Y[0], &NN[0], &W[1], &Y[1], &NN[1],
+                        &W[2], &Y[2], &NN[2], &xd, &ki};
+      check(kuLaunchKernel(f, 1, 1, 1, 64, 1, 1, 0, nullptr, params, nullptr),
+            "kuLaunchKernel shared gemv3");
+      return true;
+    }
     if (!amd_ && type == GGMLType::NVFP4 && nvfp4_gemv3_ &&
         w0 && w1 && y0 && y1 && n0 > 0 && n1 > 0 &&
         cols >= 256 && (cols % 256) == 0) {
@@ -1413,6 +1539,154 @@ class KudaBackend : public Backend {
     return q4k_gemv_res_ && q6k_gemv_res_ && q4k_gemv3p_norm_ && q4k_gate_silu_norm_;
   }
 
+  void* b16_weight(GGMLType type, const void* w, uint64_t rows,
+                   uint64_t cols) override {
+    if (!amd_ || !w || rows == 0 || cols == 0 || (cols % 256u) != 0 ||
+        (rows % 16u) != 0) return nullptr;
+    const bool q4 = type == GGMLType::Q4_K;
+    const bool q6 = type == GGMLType::Q6_K;
+    if (!q4 && !q6) return nullptr;
+    if ((q4 && !q4k_repack_b16_) || (q6 && !q6k_repack_b16_)) return nullptr;
+    for (auto& e : b16_packs_)
+      if (e.src == w && e.rows == rows && e.cols == cols && e.type == type)
+        return e.buf->data();
+    const uint64_t nb = cols / 256u;
+    const size_t bytes = static_cast<size_t>(rows / 16u) * nb *
+                         (q4 ? 2304u : 3360u);
+    std::unique_ptr<Buffer> buf = alloc(bytes);
+    if (!buf) return nullptr;
+    CUdeviceptr sd = dp(w), dd = dp(buf->data());
+    int ri = static_cast<int>(rows), nbi = static_cast<int>(nb);
+    void* pp[] = {&sd, &dd, &ri, &nbi};
+    check(kuLaunchKernel(q4 ? q4k_repack_b16_ : q6k_repack_b16_,
+                         static_cast<unsigned>(rows / 16u), 1, 1, 256, 1, 1, 0,
+                         nullptr, pp, nullptr),
+          "kuLaunchKernel repack b16");
+    void* p = buf->data();
+    b16_packs_.push_back({w, rows, cols, type, std::move(buf)});
+    return p;
+  }
+
+  bool matvec_qkv_norm_rope_b16(
+      GGMLType type,
+      const void* w0, void* y0, uint64_t n0,
+      const void* w1, void* y1, uint64_t n1,
+      const void* w2, void* y2, uint64_t n2,
+      const void* x, const void* gamma, void* xn_out,
+      uint64_t cols, float eps, uint32_t pos,
+      float base, const float* ff, uint32_t hd) override {
+    if (!amd_ || !q4k_qkv_norm_rope_w_b16_ || type != GGMLType::Q4_K ||
+        !w0 || !w1 || !y0 || !y1 || !x || !gamma || n0 == 0 || n1 == 0 ||
+        (cols % 256u) != 0 || (cols & 3u) != 0 || (n0 & 1u) || (n1 & 1u))
+      return false;
+    const int n2i = static_cast<int>(n2);
+    if (w2 && n2i > 0 && (!y2 || (n2i & 1))) return false;
+    if (n2i < 0 && (!w2 || !y2 || ((-n2i) & 1))) return false;
+    CUdeviceptr W[3] = {dp(w0), dp(w1), w2 ? dp(w2) : 0};
+    CUdeviceptr Y[3] = {dp(y0), dp(y1), (w2 && y2) ? dp(y2) : 0};
+    int NN[3] = {static_cast<int>(n0), static_cast<int>(n1),
+                 (w2 && y2) ? n2i : 0};
+    CUdeviceptr xd = dp(x), gd = dp(gamma), xnd = xn_out ? dp(xn_out) : 0;
+    CUdeviceptr ffd = dp(ff);
+    int ki = static_cast<int>(cols);
+    float eps_f = eps;
+    int pos_i = static_cast<int>(pos);
+    float base_f = base;
+    int hd_i = static_cast<int>(hd);
+    int kh = kv_half_ ? 1 : 0;
+    CUdeviceptr rd = (rope_lut_ && rope_lut_hd_ == hd_i &&
+                      pos_i < rope_lut_nctx_) ? rope_lut_ : 0;
+    void* params[] = {&W[0], &Y[0], &NN[0], &W[1], &Y[1], &NN[1],
+                      &W[2], &Y[2], &NN[2], &xd, &gd, &xnd, &ki, &eps_f,
+                      &pos_i, &base_f, &ffd, &hd_i, &kh, &rd};
+    const uint64_t p2 = NN[2] > 0 ? (static_cast<uint64_t>(NN[2]) + 1) / 2 : 0;
+    const uint64_t total = (static_cast<uint64_t>(NN[0]) + 1) / 2 +
+                           (static_cast<uint64_t>(NN[1]) + 1) / 2 + p2 +
+                           (NN[2] < 0 ? static_cast<uint64_t>(-NN[2]) : 0);
+    if (total == 0) return false;
+    unsigned fblk = 256u;
+    const uint64_t need_grid = (total + 7u) / 8u;
+    const uint64_t max_grid = static_cast<uint64_t>(sms_ > 0 ? sms_ : 40) * 3u;
+    unsigned grid = static_cast<unsigned>(need_grid < max_grid ? need_grid : max_grid);
+    check(kuLaunchKernel(q4k_qkv_norm_rope_w_b16_, grid, 1, 1, fblk, 1, 1, 0,
+                         nullptr, params, nullptr),
+          "kuLaunchKernel q4k_qkv_norm_rope_w_b16");
+    return true;
+  }
+
+  bool matvec_add_residual_b16(GGMLType type, const void* w, const void* x,
+                               void* res, uint64_t rows, uint64_t cols) override {
+    if (!amd_ || !w || !x || !res || rows == 0 || cols == 0 ||
+        (cols % 256u) != 0 || (rows % 16u) != 0) return false;
+    CUfunction f = nullptr;
+    bool pairs = false;
+    if (type == GGMLType::Q4_K && q4k_gemv_res2_b16_ &&
+        (((cols / 256u) % 4u) == 0) && (rows & 1u) == 0 &&
+        std::getenv("KLLM_B16_Q4RES")) {
+      f = q4k_gemv_res2_b16_;
+      pairs = true;
+    } else if (type == GGMLType::Q6_K && q6k_gemv_res_w32_b16_) {
+      f = q6k_gemv_res_w32_b16_;
+    }
+    if (!f) return false;
+    CUdeviceptr wd = dp(w), xd = dp(x), rd = dp(res);
+    int rows_i = static_cast<int>(rows), cols_i = static_cast<int>(cols);
+    void* params[] = {&wd, &xd, &rd, &rows_i, &cols_i};
+    unsigned blk = 64u;
+    uint64_t blocks_per_sm = 16u;
+    if (const char* rc = std::getenv("KLLM_RES_CFG")) {
+      if (rc[0] == 'A') { blk = 128u; blocks_per_sm = 8u; }
+      else if (rc[0] == 'B') { blk = 256u; blocks_per_sm = 4u; }
+      else if (rc[0] == 'C') { blk = 256u; blocks_per_sm = 8u; }
+      else if (rc[0] == 'D') { blk = 128u; blocks_per_sm = 16u; }
+      else if (rc[0] == 'E') { blk = 512u; blocks_per_sm = 4u; }
+      else if (rc[0] == 'F') { blk = 64u; blocks_per_sm = 8u; }
+    }
+    const uint64_t wpb = blk / 32u;
+    const uint64_t max_blocks = static_cast<uint64_t>(sms_ > 0 ? sms_ : 40) * blocks_per_sm;
+    const uint64_t max_warps = max_blocks * wpb;
+    const uint64_t row_work = pairs ? (rows / 2u) : rows;
+    uint64_t warps = row_work < max_warps ? row_work : max_warps;
+    if (row_work > max_warps && (row_work & 1u) == 0 && row_work / 2u <= max_warps)
+      warps = row_work / 2u;
+    if (warps == 0) warps = 1;
+    const unsigned grid = static_cast<unsigned>((warps + wpb - 1u) / wpb);
+    check(kuLaunchKernel(f, grid, 1, 1, blk, 1, 1, 0, nullptr, params, nullptr),
+          "kuLaunchKernel add_residual b16");
+    return true;
+  }
+
+  bool matvec_gate_silu_norm_b16(GGMLType type, const void* wg, const void* wu,
+                                 void* h, uint64_t rows, const void* x,
+                                 const void* gamma, uint64_t cols,
+                                 float eps) override {
+    if (!amd_ || type != GGMLType::Q4_K || !q4k_gate_silu_norm_b16h_ || !wg ||
+        !wu || !h || !x || !gamma || rows == 0 || cols == 0 || cols > 3072u ||
+        (cols % 256u) != 0 || (rows % 16u) != 0) return false;
+    CUdeviceptr wgd = dp(wg), wud = dp(wu), hd = dp(h), xd = dp(x), gd = dp(gamma);
+    int rows_i = static_cast<int>(rows), cols_i = static_cast<int>(cols);
+    float eps_f = eps;
+    void* params[] = {&wgd, &wud, &hd, &rows_i, &xd, &gd, &cols_i, &eps_f};
+    unsigned blk = 256u;
+    uint64_t bps = 4u;
+    if (const char* e = std::getenv("KLLM_B16_GATE_CFG")) {
+      if (e[0] == 'A') { blk = 256u; bps = 2u; }
+      else if (e[0] == 'B') { blk = 256u; bps = 3u; }
+      else if (e[0] == 'C') { blk = 256u; bps = 4u; }
+      else if (e[0] == 'D') { blk = 256u; bps = 6u; }
+      else if (e[0] == 'E') { blk = 128u; bps = 8u; }
+      else if (e[0] == 'F') { blk = 128u; bps = 12u; }
+    }
+    const uint64_t groups = rows / 16u;
+    const uint64_t max_blocks = static_cast<uint64_t>(sms_ > 0 ? sms_ : 40) * bps;
+    unsigned grid = static_cast<unsigned>(groups < max_blocks ? groups : max_blocks);
+    if (grid == 0) grid = 1;
+    check(kuLaunchKernel(q4k_gate_silu_norm_b16h_, grid, 1, 1, blk, 1, 1, 0,
+                         nullptr, params, nullptr),
+          "kuLaunchKernel gate b16h");
+    return true;
+  }
+
   bool matvec_add_residual(GGMLType type, const void* w, const void* x,
                            void* res, uint64_t rows, uint64_t cols) override {
     if (!amd_ && type == GGMLType::NVFP4 && !nvfp4_rp_ &&
@@ -1439,7 +1713,17 @@ class KudaBackend : public Backend {
     if (pack16_) {
       if (type == GGMLType::Q4_K && q4k_gemv_res16_) f = q4k_gemv_res16_;
       else if (type == GGMLType::Q6_K && q6k_gemv_res16_) f = q6k_gemv_res16_;
-    } else if (type == GGMLType::Q4_K && wide4 && q4k_gemv_res_wide_) {
+    } else if (type == GGMLType::Q4_K && q4k_gemv_res_hw2_ &&
+               std::getenv("KLLM_HW_RES") && !std::getenv("KLLM_NO_RES2")) {
+      f = q4k_gemv_res_hw2_;
+    } else if (type == GGMLType::Q4_K && q4k_gemv_res_hw_ &&
+               std::getenv("KLLM_HW_RES1") && !std::getenv("KLLM_NO_RES2")) {
+      f = q4k_gemv_res_hw_;
+    } else if (type == GGMLType::Q4_K && wide4 && q4k_gemv_res2_ &&
+               (rows & 1u) == 0 && !std::getenv("KLLM_NO_RES2")) {
+      f = q4k_gemv_res2_;
+    } else if (type == GGMLType::Q4_K && wide4 && q4k_gemv_res_wide_ &&
+               !std::getenv("KLLM_NO_RWIDE")) {
       f = q4k_gemv_res_wide_;
     }
     if (!f) {
@@ -1454,12 +1738,25 @@ class KudaBackend : public Backend {
     unsigned blk = 64u;
     uint64_t blocks_per_sm = 16u;
     if (pack16_) { blk = 128u; blocks_per_sm = (type == GGMLType::Q4_K) ? 7u : 5u; }
+    if (!pack16_) {
+      if (const char* rc = std::getenv("KLLM_RES_CFG")) {
+        if (rc[0] == 'A') { blk = 128u; blocks_per_sm = 8u; }
+        else if (rc[0] == 'B') { blk = 256u; blocks_per_sm = 4u; }
+        else if (rc[0] == 'C') { blk = 256u; blocks_per_sm = 8u; }
+        else if (rc[0] == 'D') { blk = 128u; blocks_per_sm = 16u; }
+        else if (rc[0] == 'E') { blk = 512u; blocks_per_sm = 4u; }
+        else if (rc[0] == 'F') { blk = 64u; blocks_per_sm = 8u; }
+      }
+    }
     const uint64_t wpb = blk / 32u;
     const uint64_t max_blocks = static_cast<uint64_t>(sms_ > 0 ? sms_ : 40) * blocks_per_sm;
     const uint64_t max_warps = max_blocks * wpb;
-    uint64_t warps = rows < max_warps ? rows : max_warps;
-    if (rows > max_warps && (rows & 1u) == 0 && rows / 2u <= max_warps)
-      warps = rows / 2u;
+    const uint64_t row_work =
+        (f == q4k_gemv_res2_) ? (rows / 2u) : rows;
+    uint64_t warps = row_work < max_warps ? row_work : max_warps;
+    if (row_work > max_warps && (row_work & 1u) == 0 &&
+        row_work / 2u <= max_warps)
+      warps = row_work / 2u;
     if (warps == 0) warps = 1;
     const unsigned grid = static_cast<unsigned>((warps + wpb - 1u) / wpb);
     check(kuLaunchKernel(f, grid, 1, 1, blk, 1, 1, 0, nullptr, params, nullptr),
@@ -1784,7 +2081,7 @@ class KudaBackend : public Backend {
 
   bool set_kv_fp16(bool enable) override {
     kv_half_ = enable && amd_ && !pack16_ && q4k_qkv_norm_rope_ &&
-               q4k_qkv_q6v_norm_rope_ && gqa_h64_;
+               q4k_qkv_q6v_norm_rope_ && (gqa_h64_ || gqa2_h16_h_);
     return kv_half_;
   }
 
@@ -1905,9 +2202,19 @@ class KudaBackend : public Backend {
            argmax_ != nullptr;
   }
 
+  void set_strict_order(bool on) override {
+#if defined(__x86_64__)
+    kuSetStrictOrder(on ? 1 : 0);
+#else
+    (void)on;
+#endif
+  }
+
   bool llama_fused_supported() const override {
-    return amd_ && std::getenv("KLLM_FUSED_LLAMA") && llama_qkv_attn_ &&
-           llama_back_ && llama_o_gate_ && llama_forward_;
+    return amd_ &&
+           ((std::getenv("KLLM_FUSED_LLAMA") && llama_qkv_attn_ &&
+             llama_back_ && llama_o_gate_ && llama_forward_) ||
+            (std::getenv("KLLM_FUSED3") && llama3_qkv_attn_ && llama3_back_));
   }
 
   bool qkv_rope_from_xn(
@@ -2041,6 +2348,7 @@ class KudaBackend : public Backend {
       copy_host_visible(bar_buf_->data(), z.data(), z.size() * sizeof(uint32_t));
       bar_seq_ = 0;
     }
+    const bool f3 = std::getenv("KLLM_FUSED3") != nullptr;
     const unsigned grid = static_cast<unsigned>((sms_ > 0 ? sms_ : 40) * 2);
     if (grid > 250u) return false;
     CUdeviceptr Wq = dp(wq), Qd = dp(q), Wk = dp(wk), Kc = dp(kc);
@@ -2050,6 +2358,33 @@ class KudaBackend : public Backend {
     int Vq6 = v_q6 ? 1 : 0;
     int Pos = static_cast<int>(pos);
     float Eps = eps, Base = base;
+    if (f3 && llama3_qkv_attn_) {
+      if (!llama3_part_) {
+        llama3_part_ = alloc(8192 * sizeof(float));
+        if (!llama3_part_) return false;
+      }
+      unsigned g3 = grid;
+      if (const char* e = std::getenv("KLLM_F3_GRID")) {
+        int v = std::atoi(e);
+        if (v > 0 && v <= 200) g3 = static_cast<unsigned>(v);
+      }
+      unsigned b3 = 512u;
+      if (const char* e = std::getenv("KLLM_F3_BLK")) {
+        int v = std::atoi(e);
+        if (v == 512 || v == 1024) b3 = static_cast<unsigned>(v);
+      }
+      CUdeviceptr Pd = dp(llama3_part_->data());
+      int Gen = static_cast<int>(bar_seq_ + 1);
+      bar_seq_ += 2;
+      int Kh = kv_half_ ? 1 : 0;
+      void* p3[] = {&Wq, &Qd, &Wk, &Kc, &Wv, &Vc, &Vq6,
+                    &Xd, &Gd, &Ad, &Eps, &Pos, &Base, &Ff, &Pd, &Bd, &Gen,
+                    &Kh};
+      check(kuLaunchKernel(llama3_qkv_attn_, g3, 1, 1, b3, 1, 1, 0, nullptr,
+                           p3, nullptr),
+            "kuLaunchKernel llama3_qkv_attn");
+      return true;
+    }
     uint32_t gen = ++bar_seq_;
     int Gen = static_cast<int>(gen);
     void* params[] = {&Wq, &Qd, &Wk, &Kc, &Wv, &Vc, &Vq6,
@@ -2068,8 +2403,47 @@ class KudaBackend : public Backend {
       const void* wd, uint64_t nd, bool down_q6,
       uint64_t k, uint64_t kdown, float eps) override {
     (void)no; (void)nff; (void)nd; (void)k; (void)kdown;
-    if ((!llama_fused_supported() && !std::getenv("KLLM_FUSED_BACK")) ||
-        !wo || !wg || !wu || !wd)
+    if (!wo || !wg || !wu || !wd) return false;
+    if (std::getenv("KLLM_FUSED3") && llama3_back_ && llama3_qkv_attn_ &&
+        k == 3072u && kdown == 8192u) {
+      if (!bar_buf_) {
+        bar_buf_ = alloc(8192 * sizeof(uint32_t));
+        std::vector<uint32_t> z(8192, 0);
+        copy_host_visible(bar_buf_->data(), z.data(),
+                          z.size() * sizeof(uint32_t));
+        bar_seq_ = 0;
+      }
+      unsigned g3 = static_cast<unsigned>((sms_ > 0 ? sms_ : 40) * 2);
+      if (const char* e = std::getenv("KLLM_F3_GRID")) {
+        int v = std::atoi(e);
+        if (v > 0 && v <= 200) g3 = static_cast<unsigned>(v);
+      }
+      unsigned b3 = 512u;
+      if (const char* e = std::getenv("KLLM_F3_BLK")) {
+        int v = std::atoi(e);
+        if (v == 512 || v == 1024) b3 = static_cast<unsigned>(v);
+      }
+      CUdeviceptr Wo = dp(wo), Ad = dp(attn), Xd = dp(x), Gd = dp(ffn_gamma);
+      CUdeviceptr Wg = dp(wg), Wu = dp(wu), Hh = dp(h), Wd = dp(wd);
+      CUdeviceptr Bd = dp(bar_buf_->data());
+      int Down6 = down_q6 ? 1 : 0;
+      float Eps = eps;
+      int Gen = static_cast<int>(bar_seq_ + 1);
+      bar_seq_ += 2;
+      void* p3[] = {&Wo, &Ad, &Xd, &Gd, &Wg, &Wu, &Hh,
+                    &Wd, &Down6, &Eps, &Bd, &Gen};
+      if (llama3_back2_ && std::getenv("KLLM_F3_BACK2")) {
+        check(kuLaunchKernel(llama3_back2_, 40, 1, 1, 512, 1, 1, 0, nullptr,
+                             p3, nullptr),
+              "kuLaunchKernel llama3_back2");
+      } else {
+        check(kuLaunchKernel(llama3_back_, g3, 1, 1, b3, 1, 1, 0, nullptr,
+                             p3, nullptr),
+              "kuLaunchKernel llama3_back");
+      }
+      return true;
+    }
+    if ((!llama_fused_supported() && !std::getenv("KLLM_FUSED_BACK")))
       return false;
     if (!bar_buf_) {
       bar_buf_ = alloc(8192 * sizeof(uint32_t));
@@ -2162,11 +2536,16 @@ class KudaBackend : public Backend {
     const int n2i = static_cast<int>(n2);
     CUfunction qf;
     if (pack16_) qf = q4k_qkv_norm_rope16_;
+    else if (std::getenv("KLLM_QKV_HW") && q4k_qkv_norm_rope_hw_ &&
+             cols <= 3072u)
+      qf = q4k_qkv_norm_rope_hw_;
+    else if (q4k_qkv_norm_rope_w_ && cols <= 3072u)
+      qf = q4k_qkv_norm_rope_w_;
     else if (n2i < 0) qf = q4k_qkv_q6v_norm_rope_;
     else qf = q4k_qkv_norm_rope_;
     if (!amd_ || !qf || type != GGMLType::Q4_K ||
         !w0 || !w1 || !y0 || !y1 || !x || !gamma || n0 == 0 || n1 == 0 ||
-        cols == 0 || cols > 2048 || (cols & 3u) != 0 || (n0 & 1u) || (n1 & 1u))
+        cols == 0 || cols > 3072 || (cols & 3u) != 0 || (n0 & 1u) || (n1 & 1u))
       return false;
     if (w2 && n2i > 0 && (!y2 || (n2i & 1)))
       return false;
@@ -2250,7 +2629,35 @@ class KudaBackend : public Backend {
         if (grid == 0) grid = 1;
       } else if (qc[0] == 'F') {
         fblk = 128u; grid = 240u;
+      } else if (qc[0] == 'G') {
+        fblk = 128u; grid = 280u;
+      } else if (qc[0] == 'H') {
+        fblk = 256u; grid = 160u;
+      } else if (qc[0] == 'J') {
+        fblk = 1024u; grid = 40u;
+      } else if (qc[0] == 'K') {
+        fblk = 256u; grid = 128u;
+      } else if (qc[0] == 'L') {
+        fblk = 256u; grid = 96u;
+      } else if (qc[0] == 'M') {
+        fblk = 256u; grid = 64u;
+      } else if (qc[0] == 'N') {
+        fblk = 256u; grid = 112u;
+      } else if (qc[0] == 'O') {
+        fblk = 256u; grid = 144u;
+      } else if (qc[0] == 'P') {
+        fblk = 128u; grid = 192u;
+      } else if (qc[0] == 'R') {
+        fblk = 256u; grid = 192u;
+      } else if (qc[0] == 'S') {
+        fblk = 256u; grid = 240u;
+      } else if (qc[0] == 'T') {
+        fblk = 512u; grid = 40u;
       }
+    }
+    if (!std::getenv("KLLM_QKV_CFG") && qf == q4k_qkv_norm_rope_hw_) {
+      fblk = 256u;
+      grid = 160u;
     }
     CUfunction qlaunch = (use_cs && !pack16_) ? q4k_qkv_norm_rope_cs_ : qf;
     void** plist = (use_cs && !pack16_) ? params_cs
@@ -2441,21 +2848,51 @@ class KudaBackend : public Backend {
       return true;
     }
     CUfunction gf = pack16_ ? q4k_gate_silu_norm16_ : q4k_gate_silu_norm_;
-    if (!pack16_ && q4k_gate_silu_norm_wide_ &&
+    if (!pack16_ && q4k_gate_silu_norm_d2_ && std::getenv("KLLM_GATE_D2") &&
+        cols <= 3072u && (cols % 256u) == 0)
+      gf = q4k_gate_silu_norm_d2_;
+    else if (!pack16_ && q4k_gate_silu_norm_i8_ && std::getenv("KLLM_GATE_I8") &&
+        cols <= 3072u && (cols % 256u) == 0)
+      gf = q4k_gate_silu_norm_i8_;
+    else if (!pack16_ && q4k_gate_silu_norm_w2_ && std::getenv("KLLM_GATE_W2") &&
+        cols <= 3072u)
+      gf = q4k_gate_silu_norm_w2_;
+    else if (!pack16_ && q4k_gate_silu_norm_hw2_ &&
+        std::getenv("KLLM_HW_GATE") && cols <= 3072u)
+      gf = q4k_gate_silu_norm_hw2_;
+    else if (!pack16_ && q4k_gate_silu_norm_hw_ &&
+        std::getenv("KLLM_HW_GATE1") && ((cols % 512u) == 0) &&
+        cols <= 3072u)
+      gf = q4k_gate_silu_norm_hw_;
+    else if (!pack16_ && q4k_gate_silu_norm_wide_ &&
+        !std::getenv("KLLM_GATE_NOWIDE") &&
         (((cols / 256u) % 4u) == 0))
       gf = q4k_gate_silu_norm_wide_;
     if (!amd_ || !gf || type != GGMLType::Q4_K ||
         !wg || !wu || !h || !x || !gamma || rows == 0 || cols == 0 ||
-        cols > 2048 || (cols & 3u) != 0)
+        cols > 3072 || (cols & 3u) != 0)
       return false;
     CUdeviceptr wgd = dp(wg), wud = dp(wu), hd = dp(h), xd = dp(x), gd = dp(gamma);
     int rows_i = static_cast<int>(rows), cols_i = static_cast<int>(cols);
     float eps_f = eps;
     void* params[] = {&wgd, &wud, &hd, &rows_i, &xd, &gd, &cols_i, &eps_f};
-    const unsigned fblk = 128u;
+    unsigned fblk = 256u;
+    uint64_t max_grid = static_cast<uint64_t>(sms_ > 0 ? sms_ : 40) * 2u;
+    if (const char* gc = std::getenv("KLLM_GS_CFG")) {
+      const uint64_t sm = static_cast<uint64_t>(sms_ > 0 ? sms_ : 40);
+      if (gc[0] == 'A') { fblk = 256u; max_grid = sm * 4u; }
+      else if (gc[0] == 'B') { fblk = 256u; max_grid = sm * 8u; }
+      else if (gc[0] == 'C') { fblk = 512u; max_grid = sm * 2u; }
+      else if (gc[0] == 'D') { fblk = 256u; max_grid = sm * 2u; }
+      else if (gc[0] == 'E') { fblk = 128u; max_grid = sm * 4u; }
+      else if (gc[0] == 'F') { fblk = 256u; max_grid = sm * 6u; }
+      else if (gc[0] == 'G') { fblk = 128u; max_grid = sm * 8u; }
+      else if (gc[0] == 'H') { fblk = 512u; max_grid = sm * 4u; }
+      else if (gc[0] == 'I') { fblk = 128u; max_grid = sm * 16u; }
+      else if (gc[0] == 'J') { fblk = 256u; max_grid = sm * 3u; }
+    }
     const uint64_t wpb = fblk / 32u;
     const uint64_t need_grid = (rows + wpb - 1u) / wpb;
-    const uint64_t max_grid = static_cast<uint64_t>(sms_ > 0 ? sms_ : 40) * 5u;
     const unsigned grid = static_cast<unsigned>(need_grid < max_grid ? need_grid : max_grid);
     check(kuLaunchKernel(gf, grid, 1, 1, fblk, 1, 1, 0, nullptr,
                          params, nullptr),
@@ -2464,6 +2901,12 @@ class KudaBackend : public Backend {
   }
 
   static bool kenv_r4_gate_default() { return false; }
+
+  CUdeviceptr gate_ss(uint64_t rows) {
+    const size_t bytes = static_cast<size_t>(rows) * sizeof(float);
+    if (!gate_ss_ || gate_ss_->size() < bytes) gate_ss_ = alloc(bytes);
+    return gate_ss_ ? dp(gate_ss_->data()) : 0;
+  }
 
   CUdeviceptr nv4_ss(size_t n) {
     const size_t bytes = n * sizeof(float);
@@ -2500,6 +2943,22 @@ class KudaBackend : public Backend {
             "kuLaunchKernel nvfp4_gate_silu");
       return true;
     }
+    if (adreno_ && q4k_gate_silu_ && type == GGMLType::Q4_K &&
+        !std::getenv("KLLM_NO_GATESILU") && wg && wu && h && x &&
+        rows > 0 && cols >= 256 && (cols % 256u) == 0) {
+      CUdeviceptr gsd = gate_ss(rows);
+      if (!gsd) return false;
+      CUdeviceptr wgd = dp(wg), wud = dp(wu), hd = dp(h), xd = dp(x);
+      int rows_i = static_cast<int>(rows), cols_i = static_cast<int>(cols);
+      void* params[] = {&wgd, &wud, &hd, &rows_i, &xd, &cols_i, &gsd};
+      check(kuLaunchKernel(q4k_gate_silu_, 1, 1, 1, 64, 1, 1, 0, nullptr,
+                           params, nullptr),
+            "kuLaunchKernel q4k_gate_silu adreno");
+      return true;
+    }
+    /* the Adreno image carries the 7-parameter q4k_gate_silu; the legacy
+       6-parameter launch below would bind the wrong param window */
+    if (adreno_) return false;
     if (!amd_ || pack16_ || !q4k_gate_silu_ || type != GGMLType::Q4_K ||
         !wg || !wu || !h || !x || rows == 0 || cols == 0)
       return false;
@@ -2696,17 +3155,251 @@ class KudaBackend : public Backend {
       int kh = kv_half_ ? 1 : 0;
       void* params[] = {&qd, &kd, &vd, &od, &nh, &nkv_h, &hd, &nkv, &maxpos, &sc};
       void* params_h64[] = {&qd, &kd, &vd, &od, &nh, &nkv_h, &hd, &nkv, &maxpos, &sc, &kh};
-      if (kv_half_ && !(gqa_h64_ && head_dim == 64 && n_head <= 32))
+      if (kv_half_ &&
+          !(gqa_h64_ && head_dim == 64 && n_head <= 32) &&
+          !(gqa2_h16_h_ && head_dim <= 128))
         throw std::runtime_error("gqa_decode: fp16 KV needs h64 attention kernel");
+      const int G = (n_head_kv > 0 && (n_head % n_head_kv) == 0)
+                        ? static_cast<int>(n_head / n_head_kv) : 0;
+      if (gqa3_opt_ && (G == 1 || G == 2 || G == 4) && head_dim <= 128 &&
+          (head_dim & 3u) == 0 && gqa3_warp_cap_ > 0 &&
+          !std::getenv("KLLM_NO_GQA3")) {
+        int w = (10240 - 3) / (G * (static_cast<int>(head_dim) + 3));
+        if (head_dim <= 64 && w > 16) w = 16;
+        if (w > gqa3_warp_cap_) w = gqa3_warp_cap_;
+        if (w > 0) {
+          check(kuLaunchKernel(gqa3_opt_, n_head_kv, 1, 1,
+                               static_cast<unsigned>(w * 32), 1, 1, 0, nullptr,
+                               params, nullptr),
+                "kuLaunchKernel gqa_decode gqa3");
+          return;
+        }
+      }
       if (gqa_h64_32_ && head_dim == 64 && n_head <= 32) {
         check(kuLaunchKernel(gqa_h64_32_, n_head, 1, 1, 1024, 1, 1, 0, nullptr, params_h64, nullptr),
               "kuLaunchKernel gqa_decode h64 32");
+        return;
       } else if (std::getenv("KLLM_ATTN2P") && gqa_h64_2p_ && head_dim == 64 && n_head <= 32) {
         check(kuLaunchKernel(gqa_h64_2p_, n_head, 1, 1, 1024, 1, 1, 0, nullptr, params_h64, nullptr),
               "kuLaunchKernel gqa_decode h64 2p");
+        return;
       } else if (gqa_h64_ && head_dim == 64 && n_head <= 32) {
         check(kuLaunchKernel(gqa_h64_, n_head, 1, 1, 1024, 1, 1, 0, nullptr, params_h64, nullptr),
               "kuLaunchKernel gqa_decode h64");
+        return;
+      } else if (gqa2_h16_hsplit_ && std::getenv("KLLM_ATTN_HSPLIT") &&
+                 kv_half_ && head_dim == 128 && n_head <= 32 &&
+                 !std::getenv("KLLM_NO_GQA2H16")) {
+        int ns = 6;
+        if (const char* e = std::getenv("KLLM_HSPLITS")) {
+          int v = std::atoi(e);
+          if (v >= 1 && v <= 8) ns = v;
+        }
+        if (static_cast<unsigned>(n_head * ns) > 160u) ns = 160 / n_head;
+        if (ns < 1) ns = 1;
+        if (!bar_buf_) {
+          bar_buf_ = alloc(8192 * sizeof(uint32_t));
+          std::vector<uint32_t> z(8192, 0);
+          copy_host_visible(bar_buf_->data(), z.data(),
+                            z.size() * sizeof(uint32_t));
+          bar_seq_ = 0;
+        }
+        const size_t pbytes = static_cast<size_t>(n_head) * ns * 130u *
+                              sizeof(float);
+        if (!hsp_part_ || hsp_part_->size() < pbytes) hsp_part_ = alloc(pbytes);
+        if (hsp_part_ && bar_buf_) {
+          CUdeviceptr pd = dp(hsp_part_->data());
+          CUdeviceptr bd = dp(bar_buf_->data());
+          int Gen = static_cast<int>(++bar_seq_);
+          void* ps[] = {&qd, &kd, &vd, &od, &pd, &nh, &nkv_h, &hd, &nkv,
+                        &sc, &kh, &ns, &bd, &Gen};
+          check(kuLaunchKernel(gqa2_h16_hsplit_,
+                               static_cast<unsigned>(n_head * ns), 1, 1, 256,
+                               1, 1, 0, nullptr, ps, nullptr),
+                "kuLaunchKernel gqa2 hsplit");
+          return;
+        }
+      } else if (gqa2_h16_h4_d2_ && std::getenv("KLLM_ATTN_D2") &&
+                 kv_half_ && head_dim == 128 && n_head <= 32 &&
+                 !std::getenv("KLLM_NO_GQA2H16")) {
+        void* ph[] = {&qd, &kd, &vd, &od, &nh, &nkv_h, &hd, &nkv, &maxpos,
+                      &sc, &kh};
+        check(kuLaunchKernel(gqa2_h16_h4_d2_, n_head, 1, 1, 1024, 1, 1, 0,
+                             nullptr, ph, nullptr),
+              "kuLaunchKernel gqa_decode h4_d2");
+      } else if ((gqa3_h128_fused2_ || gqa3_h128_fused1_) &&
+                 (std::getenv("KLLM_ATTN_G3F2") ||
+                  std::getenv("KLLM_ATTN_G3F1")) &&
+                 head_dim == 128 && n_head == n_head_kv * 3 &&
+                 n_head_kv <= 8 && nkv >= 16) {
+        const bool use2 = gqa3_h128_fused2_ && std::getenv("KLLM_ATTN_G3F2");
+        int ns = 8;
+        if (const char* e = std::getenv("KLLM_G3_SPLITS")) {
+          int v = std::atoi(e);
+          if (v >= 1 && v <= 8) ns = v;
+        }
+        if (static_cast<unsigned>(n_head_kv * ns) > 80u) ns = 80 / n_head_kv;
+        if (ns < 1) ns = 1;
+        if (!bar_buf_) {
+          bar_buf_ = alloc(8192 * sizeof(uint32_t));
+          std::vector<uint32_t> z(8192, 0);
+          copy_host_visible(bar_buf_->data(), z.data(),
+                            z.size() * sizeof(uint32_t));
+          bar_seq_ = 0;
+        }
+        const size_t pbytes = static_cast<size_t>(n_head_kv) * ns * 3u * 130u *
+                              sizeof(float);
+        if (!gqa3_part_ || gqa3_part_->size() < pbytes)
+          gqa3_part_ = alloc(pbytes);
+        if (gqa3_part_ && bar_buf_) {
+          CUdeviceptr pd = dp(gqa3_part_->data());
+          CUdeviceptr bd = dp(bar_buf_->data());
+          int Gen = static_cast<int>(++bar_seq_);
+          void* ps[] = {&qd, &kd, &vd, &pd, &od, &nh, &nkv_h, &hd, &nkv,
+                        &sc, &ns, &kh, &bd, &Gen};
+          check(kuLaunchKernel(use2 ? gqa3_h128_fused2_ : gqa3_h128_fused1_,
+                               static_cast<unsigned>(n_head_kv * ns), 1, 1,
+                               512, 1, 1, 0, nullptr, ps, nullptr),
+                "kuLaunchKernel gqa3 fused12");
+          return;
+        }
+      } else if (gqa3_h128_fused1_ && std::getenv("KLLM_ATTN_G3F1") &&
+                 head_dim == 128 && n_head == n_head_kv * 3 &&
+                 n_head_kv <= 8 && nkv >= 16) {
+        int ns = 8;
+        if (const char* e = std::getenv("KLLM_G3_SPLITS")) {
+          int v = std::atoi(e);
+          if (v >= 1 && v <= 8) ns = v;
+        }
+        if (static_cast<unsigned>(n_head_kv * ns) > 80u) ns = 80 / n_head_kv;
+        if (ns < 1) ns = 1;
+        if (!bar_buf_) {
+          bar_buf_ = alloc(8192 * sizeof(uint32_t));
+          std::vector<uint32_t> z(8192, 0);
+          copy_host_visible(bar_buf_->data(), z.data(),
+                            z.size() * sizeof(uint32_t));
+          bar_seq_ = 0;
+        }
+        const size_t pbytes = static_cast<size_t>(n_head_kv) * ns * 3u * 130u *
+                              sizeof(float);
+        if (!gqa3_part_ || gqa3_part_->size() < pbytes)
+          gqa3_part_ = alloc(pbytes);
+        if (gqa3_part_ && bar_buf_) {
+          CUdeviceptr pd = dp(gqa3_part_->data());
+          CUdeviceptr bd = dp(bar_buf_->data());
+          int Gen = static_cast<int>(++bar_seq_);
+          void* ps[] = {&qd, &kd, &vd, &pd, &od, &nh, &nkv_h, &hd, &nkv,
+                        &sc, &ns, &kh, &bd, &Gen};
+          check(kuLaunchKernel(gqa3_h128_fused1_,
+                               static_cast<unsigned>(n_head_kv * ns), 1, 1,
+                               512, 1, 1, 0, nullptr, ps, nullptr),
+                "kuLaunchKernel gqa3 fused1");
+          return;
+        }
+      } else if (gqa3_h128_fused_ && std::getenv("KLLM_ATTN_G3F") &&
+                 head_dim == 128 && n_head == n_head_kv * 3 &&
+                 n_head_kv <= 8 && nkv >= 16) {
+        int ns = 4;
+        if (const char* e = std::getenv("KLLM_G3_SPLITS")) {
+          int v = std::atoi(e);
+          if (v >= 1 && v <= 8) ns = v;
+        }
+        if (static_cast<unsigned>(n_head_kv * ns) > 40u) ns = 40 / n_head_kv;
+        if (ns < 1) ns = 1;
+        if (!bar_buf_) {
+          bar_buf_ = alloc(8192 * sizeof(uint32_t));
+          std::vector<uint32_t> z(8192, 0);
+          copy_host_visible(bar_buf_->data(), z.data(),
+                            z.size() * sizeof(uint32_t));
+          bar_seq_ = 0;
+        }
+        const size_t pbytes = static_cast<size_t>(n_head_kv) * ns * 3u * 130u *
+                              sizeof(float);
+        if (!gqa3_part_ || gqa3_part_->size() < pbytes)
+          gqa3_part_ = alloc(pbytes);
+        if (gqa3_part_ && bar_buf_) {
+          CUdeviceptr pd = dp(gqa3_part_->data());
+          CUdeviceptr bd = dp(bar_buf_->data());
+          int Gen = static_cast<int>(++bar_seq_);
+          void* ps[] = {&qd, &kd, &vd, &pd, &od, &nh, &nkv_h, &hd, &nkv,
+                        &sc, &ns, &kh, &bd, &Gen};
+          check(kuLaunchKernel(gqa3_h128_fused_,
+                               static_cast<unsigned>(n_head_kv * ns), 1, 1,
+                               512, 1, 1, 0, nullptr, ps, nullptr),
+                "kuLaunchKernel gqa3 fused");
+          return;
+        }
+      } else if (gqa3_h128_split_ && gqa3_h128_merge_ &&
+                 std::getenv("KLLM_ATTN_G3") && head_dim == 128 &&
+                 n_head == n_head_kv * 3 && n_head_kv <= 8 && nkv >= 16) {
+        int ns = 4;
+        if (const char* e = std::getenv("KLLM_G3_SPLITS")) {
+          int v = std::atoi(e);
+          if (v >= 1 && v <= 8) ns = v;
+        }
+        const size_t pbytes = static_cast<size_t>(n_head_kv) * ns * 3u * 130u *
+                              sizeof(float);
+        if (!gqa3_part_ || gqa3_part_->size() < pbytes)
+          gqa3_part_ = alloc(pbytes);
+        if (gqa3_part_) {
+          CUdeviceptr pd = dp(gqa3_part_->data());
+          void* ps[] = {&qd, &kd, &vd, &pd, &nh, &nkv_h, &hd, &nkv, &sc,
+                        &ns, &kh};
+          check(kuLaunchKernel(gqa3_h128_split_,
+                               static_cast<unsigned>(n_head_kv * ns), 1, 1,
+                               512, 1, 1, 0, nullptr, ps, nullptr),
+                "kuLaunchKernel gqa3 split");
+          void* pm[] = {&pd, &od, &nh, &nkv_h, &ns};
+          check(kuLaunchKernel(gqa3_h128_merge_, n_head, 1, 1, 128, 1, 1, 0,
+                               nullptr, pm, nullptr),
+                "kuLaunchKernel gqa3 merge");
+          return;
+        }
+      }
+      if (false) {
+      } else if (gqa2_h16_split2_ && std::getenv("KLLM_ATTN_SP2") &&
+                 head_dim == 128 && n_head <= 32 && nkv >= 16) {
+        if (!bar_buf_) {
+          bar_buf_ = alloc(8192 * sizeof(uint32_t));
+          std::vector<uint32_t> z(8192, 0);
+          copy_host_visible(bar_buf_->data(), z.data(),
+                            z.size() * sizeof(uint32_t));
+          bar_seq_ = 0;
+        }
+        const size_t pbytes = static_cast<size_t>(n_head) * 2u * 130u *
+                              sizeof(float);
+        if (!sp2_part_ || sp2_part_->size() < pbytes) sp2_part_ = alloc(pbytes);
+        if (sp2_part_ && bar_buf_) {
+          CUdeviceptr pd = dp(sp2_part_->data());
+          CUdeviceptr bd = dp(bar_buf_->data());
+          int Gen = static_cast<int>(++bar_seq_);
+          void* ps[] = {&qd, &kd, &vd, &od, &pd, &nh, &nkv_h, &hd, &nkv,
+                        &sc, &kh, &bd, &Gen};
+          check(kuLaunchKernel(gqa2_h16_split2_, n_head * 2u, 1, 1, 512, 1,
+                               1, 0, nullptr, ps, nullptr),
+                "kuLaunchKernel gqa2 split2");
+          return;
+        }
+      } else if (kv_half_ && (gqa2_h16_h4_ || gqa2_h16_h_) &&
+                 head_dim <= 128 && (head_dim & 3u) == 0 &&
+                 !std::getenv("KLLM_NO_GQA2H16")) {
+        void* ph[] = {&qd, &kd, &vd, &od, &nh, &nkv_h, &hd, &nkv, &maxpos, &sc,
+                      &kh};
+        CUfunction hf = (gqa2_h16_h4_ && !std::getenv("KLLM_NO_ATTN4"))
+                            ? gqa2_h16_h4_ : gqa2_h16_h_;
+        unsigned hblk = (hf == gqa2_h16_h4_) ? 1024u : 512u;
+        if (const char* e = std::getenv("KLLM_ATTN_BLK")) {
+          int v = std::atoi(e);
+          if (v == 512 || v == 1024) hblk = static_cast<unsigned>(v);
+        }
+        check(kuLaunchKernel(hf, n_head, 1, 1, hblk, 1, 1, 0, nullptr,
+                             ph, nullptr),
+              "kuLaunchKernel gqa_decode h16 half");
+      } else if (gqa2_h16_ && head_dim <= 128 && (head_dim & 3u) == 0 &&
+                 !std::getenv("KLLM_NO_GQA2H16")) {
+        check(kuLaunchKernel(gqa2_h16_, n_head, 1, 1, 512, 1, 1, 0, nullptr, params,
+                             nullptr),
+              "kuLaunchKernel gqa_decode h16");
       } else if (gqa2_ && head_dim <= 128 && (head_dim & 3u) == 0) {
         check(kuLaunchKernel(gqa2_, n_head, 1, 1, 256, 1, 1, 0, nullptr, params, nullptr),
               "kuLaunchKernel gqa_decode");
@@ -2835,8 +3528,8 @@ class KudaBackend : public Backend {
     CUdeviceptr wd = dp(w), xd = dp(x), yd = dp(y);
     int rows_i = static_cast<int>(rows), cols_i = static_cast<int>(cols);
     void* params[] = {&wd, &xd, &yd, &rows_i, &cols_i};
-    unsigned blk = 256u;
-    uint64_t bps = 4u;
+    unsigned blk = 128u;
+    uint64_t bps = 8u;
     if (const char* e = std::getenv("KLLM_HEAD_CFG")) {
       if (e[0] == 'B') { blk = 128u; bps = 8u; }
       else if (e[0] == 'C') { blk = 128u; bps = 9u; }
@@ -2845,13 +3538,21 @@ class KudaBackend : public Backend {
       else if (e[0] == 'F') { blk = 128u; bps = 5u; }
       else if (e[0] == 'G') { blk = 256u; bps = 2u; }
       else if (e[0] == 'H') { blk = 128u; bps = 4u; }
+      else if (e[0] == 'I') { blk = 256u; bps = 3u; }
+      else if (e[0] == 'J') { blk = 256u; bps = 1u; }
+      else if (e[0] == 'K') { blk = 256u; bps = 6u; }
+      else if (e[0] == 'L') { blk = 256u; bps = 8u; }
+      else if (e[0] == 'M') { blk = 512u; bps = 2u; }
     }
     const uint64_t ng = rows / 16u;
     const uint64_t max_blocks = static_cast<uint64_t>(sms_ > 0 ? sms_ : 40) * bps;
     unsigned grid = static_cast<unsigned>(ng < max_blocks ? ng : max_blocks);
     if (grid == 0) grid = 1;
-    CUfunction hf = q6k_gemv_v2_i16_w32_sx_u2_ ? q6k_gemv_v2_i16_w32_sx_u2_
-                                                : q6k_gemv_v2_i16_w32_;
+    // sx variants stage x in __shared__ float xs[3072]; larger K must use the
+    // direct-read kernel.
+    CUfunction hf = (q6k_gemv_v2_i16_w32_sx_u2_ && cols <= 3072u)
+                        ? q6k_gemv_v2_i16_w32_sx_u2_
+                        : q6k_gemv_v2_i16_w32_;
     check(kuLaunchKernel(hf, grid, 1, 1, blk, 1, 1, 0, nullptr,
                          params, nullptr),
           "kuLaunchKernel q6k_gemv_v2_i16_w32");
@@ -2861,15 +3562,15 @@ class KudaBackend : public Backend {
   bool matvec_q6k_i16_norm(const void* w, const void* x, const void* gamma,
                            float eps, void* y, uint64_t rows, uint64_t cols) override {
     if (!amd_ || !q6k_gemv_v2_i16_w32_sx_u2_norm_ || !w || !x || !gamma || !y ||
-        rows == 0 || cols == 0 || cols > 2048 || (cols % 256u) != 0 ||
+        rows == 0 || cols == 0 || cols > 3072 || (cols % 256u) != 0 ||
         (rows % 16u) != 0)
       return false;
     CUdeviceptr wd = dp(w), xd = dp(x), gd = dp(gamma), yd = dp(y);
     int rows_i = static_cast<int>(rows), cols_i = static_cast<int>(cols);
     float eps_f = eps;
     void* params[] = {&wd, &xd, &yd, &rows_i, &cols_i, &gd, &eps_f};
-    unsigned blk = 256u;
-    uint64_t bps = 4u;
+    unsigned blk = 128u;
+    uint64_t bps = 8u;
     if (const char* e = std::getenv("KLLM_HEAD_CFG")) {
       if (e[0] == 'B') { blk = 128u; bps = 8u; }
       else if (e[0] == 'C') { blk = 128u; bps = 9u; }
@@ -2878,6 +3579,11 @@ class KudaBackend : public Backend {
       else if (e[0] == 'F') { blk = 128u; bps = 5u; }
       else if (e[0] == 'G') { blk = 256u; bps = 2u; }
       else if (e[0] == 'H') { blk = 128u; bps = 4u; }
+      else if (e[0] == 'I') { blk = 256u; bps = 3u; }
+      else if (e[0] == 'J') { blk = 256u; bps = 1u; }
+      else if (e[0] == 'K') { blk = 256u; bps = 6u; }
+      else if (e[0] == 'L') { blk = 256u; bps = 8u; }
+      else if (e[0] == 'M') { blk = 512u; bps = 2u; }
     }
     const uint64_t ng = rows / 16u;
     const uint64_t max_blocks = static_cast<uint64_t>(sms_ > 0 ? sms_ : 40) * bps;
@@ -2895,9 +3601,42 @@ class KudaBackend : public Backend {
                         uint32_t emb_k) override {
     if (!amd_ || !q6k_gemv_v2_i16_w32_sx_u2_norm_arg_ || !argmax_q6k_embed_ ||
         !head_w || !x || !gamma || !emb_w || !x_next || !tok_out ||
-        rows == 0 || cols == 0 || cols > 2048 || (cols % 256u) != 0 ||
+        rows == 0 || cols == 0 || cols > 3072 || (cols % 256u) != 0 ||
         (rows % 16u) != 0 || emb_k == 0 || (emb_k % 256u) != 0)
       return false;
+    if (!std::getenv("KLLM_HEAD_TWO") && head_fused_argmax_q6k16_) {
+      unsigned fblk = 1024u;
+      unsigned fgrid = static_cast<unsigned>(sms_ > 0 ? sms_ : 40);
+      if (const char* e = std::getenv("KLLM_HEAD_FUSED_GRID")) {
+        int v = std::atoi(e);
+        if (v > 0 && v <= 256) fgrid = static_cast<unsigned>(v);
+      }
+      if (const char* e = std::getenv("KLLM_HEAD_FUSED_BLK")) {
+        int v = std::atoi(e);
+        if (v == 512 || v == 1024) fblk = static_cast<unsigned>(v);
+      }
+      if (fgrid > 256u) fgrid = 256u;
+      if (!head_fused_buf_) {
+        head_fused_buf_ = alloc(16384);
+        if (!head_fused_buf_) return false;
+        std::vector<uint32_t> z(4096, 0);
+        copy_host_visible(head_fused_buf_->data(), z.data(), 16384u);
+      }
+      CUdeviceptr wd = dp(head_w), xd = dp(x), gd = dp(gamma);
+      CUdeviceptr ewd = dp(emb_w), xnd = dp(x_next), td = dp(tok_out);
+      CUdeviceptr base = dp(head_fused_buf_->data());
+      CUdeviceptr pv = base, pi = base + 1024u, bar = base + 2048u;
+      int rows_i = static_cast<int>(rows), cols_i = static_cast<int>(cols);
+      float eps_f = eps;
+      int gen = ++head_fused_gen_;
+      if (gen == 0) gen = ++head_fused_gen_;
+      void* pf[] = {&wd, &xd, &rows_i, &cols_i, &gd, &eps_f, &ewd, &xnd,
+                    &td, &pv, &pi, &bar, &gen};
+      check(kuLaunchKernel(head_fused_argmax_q6k16_, fgrid, 1, 1, fblk, 1, 1,
+                           0, nullptr, pf, nullptr),
+            "kuLaunchKernel head_fused_argmax_q6k16");
+      return true;
+    }
     if (!argmax_scr_) {
       argmax_scr_ = alloc(4096);
       if (!argmax_scr_) return false;
@@ -2912,6 +3651,11 @@ class KudaBackend : public Backend {
       else if (e[0] == 'F') { blk = 128u; bps = 5u; }
       else if (e[0] == 'G') { blk = 256u; bps = 2u; }
       else if (e[0] == 'H') { blk = 128u; bps = 4u; }
+      else if (e[0] == 'I') { blk = 256u; bps = 3u; }
+      else if (e[0] == 'J') { blk = 256u; bps = 1u; }
+      else if (e[0] == 'K') { blk = 256u; bps = 6u; }
+      else if (e[0] == 'L') { blk = 256u; bps = 8u; }
+      else if (e[0] == 'M') { blk = 512u; bps = 2u; }
     }
     const uint64_t ng = rows / 16u;
     const uint64_t max_blocks = static_cast<uint64_t>(sms_ > 0 ? sms_ : 40) * bps;
@@ -2926,7 +3670,12 @@ class KudaBackend : public Backend {
     check(kuLaunchKernel(q6k_gemv_v2_i16_w32_sx_u2_norm_arg_, grid, 1, 1, blk, 1, 1,
                          0, nullptr, p, nullptr),
           "kuLaunchKernel q6k_gemv_v2_i16_w32_sx_u2_norm_arg");
+    if (std::getenv("KLLM_HEAD_SYNC")) synchronize();
     CUdeviceptr ewd = dp(emb_w), xnd = dp(x_next), td = dp(tok_out);
+    if (std::getenv("KLLM_HEAD_SEP")) {
+      if (!head_sep_buf_) head_sep_buf_ = alloc(16384);
+      if (head_sep_buf_) xnd = dp(head_sep_buf_->data());
+    }
     int gi = static_cast<int>(grid), ki = static_cast<int>(emb_k);
     void* q[] = {&pv, &pi, &gi, &ewd, &xnd, &ki, &td};
     check(kuLaunchKernel(argmax_q6k_embed_, emb_k / 256u, 1, 1, 256, 1, 1, 0, nullptr,
@@ -3006,6 +3755,15 @@ class KudaBackend : public Backend {
     }
     return prefill_wh_ ? prefill_wh_->data() : nullptr;
   }
+
+  void* prefill_w2_scratch(size_t bytes) {
+    if (bytes == 0) return nullptr;
+    if (!prefill_wh2_ || prefill_wh2_->size() < bytes) {
+      prefill_wh2_ = alloc(bytes);
+      if (prefill_wh2_) kuMemsetD8(dp(prefill_wh2_->data()), 0, bytes);
+    }
+    return prefill_wh2_ ? prefill_wh2_->data() : nullptr;
+  }
   bool prefill_pack_x(const void* xkey, CUdeviceptr xd, uint32_t n_tokens,
                       uint32_t cols, int kind, CUdeviceptr& out) {
     const uint32_t tpad = ((n_tokens + 19u) / 20u) * 20u;
@@ -3040,8 +3798,9 @@ class KudaBackend : public Backend {
     void* wh = prefill_w_scratch(static_cast<size_t>(tpad) * cols * 2u);
     if (!wh) return false;
     outw = dp(wh);
-    if (pack_wh_src_ == xkey && pack_wh_T_ == n_tokens && pack_wh_K_ == cols) {
-      pack_w_ = outw;
+    if (pack_wh_src_ == xkey && pack_wh_T_ == n_tokens && pack_wh_K_ == cols &&
+        pack_w_ != 0) {
+      outw = pack_w_;
       return true;
     }
     CUdeviceptr xorig = xd;
@@ -3247,8 +4006,10 @@ class KudaBackend : public Backend {
     if (type == GGMLType::Q4_K) {
       CUfunction ffull = q4k_gemm_bt20f_;
       if (!ffull || (rows % 16u) != 0) return false;
-      if (q4k_gemm_wmma_ && rows >= 512u &&
-          (rows % 16u) == 0 && (cols % 256u) == 0) {
+      if (q4k_gemm_wmma_ && !std::getenv("KLLM_PF_NO_WMMA") &&
+          !std::getenv("KLLM_PF_NO_WMMA_GEMM") &&
+          !std::getenv("KLLM_PF_NO_WMMA_Q4") &&
+          rows >= 512u && (rows % 16u) == 0 && (cols % 256u) == 0) {
         CUdeviceptr wf = 0;
         if (!prefill_pack_wh(x, xd, n_tokens, static_cast<uint32_t>(cols), wf))
           return false;
@@ -3262,12 +4023,15 @@ class KudaBackend : public Backend {
             CUdeviceptr pd = dp(spb);
             int ns = 4;
             void* ps[] = {&wd, &wf, &pd, &rows_i, &cols_i, &Tvalid, &ns};
+            const unsigned rpb = (rows % 256u) == 0 ? 256u : 128u;
+            const unsigned blk = rpb == 256u ? 512u : 256u;
             check(kuLaunchKernel(q4k_gemm_wmma_sb_,
-                                 static_cast<unsigned>((rows / 128u) * 4u), gy,
-                                 1, 256, 1, 1, 0, nullptr, ps, nullptr),
+                                 static_cast<unsigned>((rows / rpb) * 4u), gy,
+                                 1, blk, 1, 1, 0, nullptr, ps, nullptr),
                   "kuLaunchKernel q4k_gemm_wmma_sb_splitx");
             int ni = static_cast<int>(pe);
-            void* sr[] = {&pd, &yd, &ni};
+            int nsr = 4;
+            void* sr[] = {&pd, &yd, &ni, &nsr};
             unsigned ng = static_cast<unsigned>(((ni >> 2) + 255) / 256);
             if (ng > 512u) ng = 512u;
             check(kuLaunchKernel(prefill_sum4_f32_, ng, 1, 1, 256, 1, 1, 0,
@@ -3330,8 +4094,12 @@ class KudaBackend : public Backend {
       return true;
     }
     if (type == GGMLType::Q6_K) {
-      if (q6k_gemm_wmma_ && prefill_pack_wmma_x_ && rows >= 512u &&
-          (rows % 16u) == 0) {
+      if (q6k_gemm_wmma_ && !std::getenv("KLLM_PF_NO_WMMA") &&
+          !std::getenv("KLLM_PF_NO_WMMA_GEMM") &&
+          !std::getenv("KLLM_PF_NO_WMMA_Q6") &&
+          !(std::getenv("KLLM_PF_NO_Q6_V") && rows <= 1024u) &&
+          !(std::getenv("KLLM_PF_NO_Q6_DOWN") && rows > 1024u) &&
+          prefill_pack_wmma_x_ && rows >= 512u && (rows % 16u) == 0) {
         CUdeviceptr wf = 0;
         if (!prefill_pack_wh(x, xd, n_tokens, static_cast<uint32_t>(cols), wf))
           return false;
@@ -3339,8 +4107,33 @@ class KudaBackend : public Backend {
         int ns1 = 1;
         void* pw[] = {&wd, &wf, &yd, &rows_i, &cols_i, &Tvalid, &ns1};
         if (q6k_gemm_wmma_sb_ && (rows % 128u) == 0) {
+          const unsigned rpb = (rows % 256u) == 0 ? 256u : 128u;
+          const unsigned blk = rpb == 256u ? 512u : 256u;
+          if (prefill_sum4_f32_ && rows >= 1024u && cols >= 4096u &&
+              (cols % 1024u) == 0 && n_tokens > 0) {
+            const size_t pe = static_cast<size_t>(n_tokens) * rows;
+            void* spb = prefill_split_scratch(pe * 2u * sizeof(float));
+            if (spb) {
+              CUdeviceptr pd = dp(spb);
+              int ns = 2;
+              void* ps[] = {&wd, &wf, &pd, &rows_i, &cols_i, &Tvalid, &ns};
+              check(kuLaunchKernel(q6k_gemm_wmma_sb_,
+                                   static_cast<unsigned>((rows / rpb) * 2u), gy,
+                                   1, blk, 1, 1, 0, nullptr, ps, nullptr),
+                    "kuLaunchKernel q6k_gemm_wmma_sb_split2");
+              int ni = static_cast<int>(pe);
+              int nsr = 2;
+              void* sr[] = {&pd, &yd, &ni, &nsr};
+              unsigned ng = static_cast<unsigned>(((ni >> 2) + 255) / 256);
+              if (ng > 512u) ng = 512u;
+              check(kuLaunchKernel(prefill_sum4_f32_, ng, 1, 1, 256, 1, 1, 0,
+                                   nullptr, sr, nullptr),
+                    "kuLaunchKernel prefill_sum4_f32 q6");
+              return true;
+            }
+          }
           check(kuLaunchKernel(q6k_gemm_wmma_sb_,
-                               static_cast<unsigned>(rows / 128u), gy, 1, 256,
+                               static_cast<unsigned>(rows / rpb), gy, 1, blk,
                                1, 1, 0, nullptr, pw, nullptr),
                 "kuLaunchKernel q6k_gemm_wmma_sb");
         } else if (q6k_gemm_wmma_k4_) {
@@ -3456,12 +4249,48 @@ class KudaBackend : public Backend {
     return true;
   }
 
+  bool prefill_gate_up_pair_silu(GGMLType type, const void* wg, const void* wu,
+                                 const void* x, void* h_packed, uint64_t rows,
+                                 uint64_t cols, uint32_t n_tokens) override {
+    if (!amd_ || type != GGMLType::Q4_K || !q4k_gate_up_silu_wmma_sb_ ||
+        !wg || !wu || !x || !h_packed || rows == 0 || cols == 0 ||
+        n_tokens == 0 || (rows % 256u) != 0 || (cols % 256u) != 0 ||
+        std::getenv("KLLM_NO_GU_SILU_FUSE") ||
+        std::getenv("KLLM_PF_NO_WMMA") ||
+        std::getenv("KLLM_PF_NO_WMMA_GEMM") ||
+        std::getenv("KLLM_PF_NO_WMMA_Q4"))
+      return false;
+    CUdeviceptr xd = dp(x), wf = 0;
+    if (!prefill_pack_wh(x, xd, n_tokens, static_cast<uint32_t>(cols), wf))
+      return false;
+    const uint32_t tpad = ((n_tokens + 63u) / 64u) * 64u;
+    void* wh2 = prefill_w2_scratch(static_cast<size_t>(tpad) * rows * 2u);
+    if (!wh2) return false;
+    CUdeviceptr wgd = dp(wg), wud = dp(wu), hd = dp(wh2);
+    int rows_i = static_cast<int>(rows), cols_i = static_cast<int>(cols);
+    int Tvalid = static_cast<int>(n_tokens);
+    const unsigned gy = static_cast<unsigned>((n_tokens + 63u) / 64u);
+    void* p[] = {&wgd, &wud, &wf, &hd, &rows_i, &cols_i, &Tvalid};
+    check(kuLaunchKernel(q4k_gate_up_silu_wmma_sb_,
+                         gy, static_cast<unsigned>(rows / 128u), 1, 512, 1, 1,
+                         0, nullptr, p, nullptr),
+          "kuLaunchKernel q4k_gate_up_silu_wmma_sb");
+    pack_w_ = hd;
+    pack_wh_src_ = h_packed;
+    pack_wh_T_ = n_tokens;
+    pack_wh_K_ = static_cast<uint32_t>(rows);
+    return true;
+  }
+
   bool prefill_gate_up_pair(GGMLType type, const void* wg, const void* wu,
                             const void* x, void* yg, void* yu, uint64_t rows,
                             uint64_t cols, uint32_t n_tokens) override {
     if (!amd_ || type != GGMLType::Q4_K || !q4k_gate_up_wmma_sb_ || !wg ||
         !wu || !x || !yg || !yu || rows == 0 || cols == 0 || n_tokens == 0 ||
-        (rows % 128u) != 0 || (cols % 256u) != 0)
+        (rows % 128u) != 0 || (cols % 256u) != 0 ||
+        std::getenv("KLLM_PF_NO_WMMA") ||
+        std::getenv("KLLM_PF_NO_WMMA_GEMM") ||
+        std::getenv("KLLM_PF_NO_WMMA_Q4"))
       return false;
     CUdeviceptr xd = dp(x), wf = 0;
     if (!prefill_pack_wh(x, xd, n_tokens, static_cast<uint32_t>(cols), wf))
@@ -3560,9 +4389,14 @@ class KudaBackend : public Backend {
             "kuLaunchKernel nvfp4_prefill_rope_kv");
       return true;
     }
-    if (!amd_ || !q || !kt || !vt || !kcache || !vcache || hd != 64u ||
-        heads == 0 || kv_heads == 0 || n_tokens == 0)
+    if (!amd_ || !q || !kt || !vt || !kcache || !vcache ||
+        (hd != 64u && hd != 128u) || heads == 0 || kv_heads == 0 ||
+        n_tokens == 0) {
+      if (std::getenv("KLLM_PFDBG"))
+        std::fprintf(stderr, "pf_rope_kv guard: amd=%d q=%p kt=%p vt=%p kc=%p vc=%p hd=%u h=%u kv=%u T=%u\n",
+                     (int)amd_, q, kt, vt, kcache, vcache, hd, heads, kv_heads, n_tokens);
       return false;
+    }
     CUdeviceptr qd = dp(q), kd = dp(kt), vd = dp(vt);
     CUdeviceptr kcd = dp(kcache), vcd = dp(vcache);
     CUdeviceptr rd = dp(ropecs), ffd = dp(ff);
@@ -3602,8 +4436,35 @@ class KudaBackend : public Backend {
       return true;
     }
     if (!amd_ || !q || !kcache || !vcache || !out || n_tokens == 0 ||
-        heads == 0 || kv_heads == 0 || hd != 64u)
+        heads == 0 || kv_heads == 0 || (hd != 64u && hd != 128u))
       return false;
+    if (hd == 128u) {
+      CUdeviceptr qd = dp(q), kd = dp(kcache), vd = dp(vcache), od = dp(out);
+      int T = static_cast<int>(n_tokens), h = static_cast<int>(heads);
+      int kvh = static_cast<int>(kv_heads);
+      int pos = static_cast<int>(pos0), kh = kv_half ? 1 : 0;
+      float sc = scale;
+      void* p[] = {&qd, &kd, &vd, &od, &T, &h, &kvh, &pos, &sc, &kh};
+      if (attention_prefill_gqa_h128_g3_wmma_ && heads == kv_heads * 3u &&
+          !std::getenv("KLLM_NO_PF_WMMA")) {
+        const unsigned nqr = (n_tokens + 15u) / 16u;
+        check(kuLaunchKernel(attention_prefill_gqa_h128_g3_wmma_, kv_heads, nqr,
+                             1, 96, 1, 1, 0, nullptr, p, nullptr),
+              "kuLaunchKernel attention_prefill_gqa_h128_g3_wmma");
+        return true;
+      }
+      if (attention_prefill_gqa_h128_g3_ && heads == kv_heads * 3u) {
+        check(kuLaunchKernel(attention_prefill_gqa_h128_g3_, kv_heads, n_tokens,
+                             1, 32, 1, 1, 0, nullptr, p, nullptr),
+              "kuLaunchKernel attention_prefill_gqa_h128_g3");
+        return true;
+      }
+      if (!attention_prefill_gqa_h128_) return false;
+      check(kuLaunchKernel(attention_prefill_gqa_h128_, heads, n_tokens, 1, 32,
+                           1, 1, 0, nullptr, p, nullptr),
+            "kuLaunchKernel attention_prefill_gqa_h128");
+      return true;
+    }
     CUdeviceptr qd = dp(q), kd = dp(kcache), vd = dp(vcache), od = dp(out);
     int T = static_cast<int>(n_tokens), h = static_cast<int>(heads);
     int kvh = static_cast<int>(kv_heads), hd_i = static_cast<int>(hd);
@@ -3655,7 +4516,9 @@ class KudaBackend : public Backend {
         return true;
       }
     }
-    if (attention_prefill_gqa_h64_wmma_ && kv_half && heads == kv_heads * 4u) {
+    if (attention_prefill_gqa_h64_wmma_ && !std::getenv("KLLM_PF_NO_WMMA") &&
+        !std::getenv("KLLM_PF_NO_WMMA_ATTN") &&
+        kv_half && heads == kv_heads * 4u) {
       const unsigned nqr = (n_tokens + 15u) / 16u;
       check(kuLaunchKernel(attention_prefill_gqa_h64_wmma_, kv_heads, nqr, 1,
                            128, 1, 1, 0, nullptr, p, nullptr),
@@ -4091,12 +4954,20 @@ class KudaBackend : public Backend {
     int count_i = static_cast<int>(count), qtype_i = qcode;
     KllmGroupOffs o = offs;
     if (qcode == static_cast<int>(GGMLType::IQ4_XS)) {
-      if (count == 1) {
+      if (count == 1 && iq4xs_warp2_) {
         const unsigned grid = static_cast<unsigned>((rows + 15) / 16);
         void* params[] = {&wd, &xd, &yd, &rows_i, &cols_i, &aux};
         check(kuLaunchKernel(iq4xs_warp2_, grid, 1, 1, 256, 1, 1, 0, nullptr,
                              params, nullptr),
               "kuLaunchKernel iq4xs gemv warp2");
+        return;
+      }
+      if (count == 1 && iq4xs_gemv_) {
+        const unsigned grid = static_cast<unsigned>((rows + 127u) / 128u);
+        void* params[] = {&wd, &xd, &yd, &rows_i, &cols_i, &aux};
+        check(kuLaunchKernel(iq4xs_gemv_, grid, 1, 1, 128, 1, 1, 0, nullptr,
+                             params, nullptr),
+              "kuLaunchKernel iq4xs gemv shared");
         return;
       }
       if (!iq4xs_warp_) throw std::runtime_error("kuda IQ4_XS group: legacy kernel not in cubin");
@@ -4108,7 +4979,20 @@ class KudaBackend : public Backend {
             "kuLaunchKernel iq4xs gemv warp");
       return;
     }
-    if (!iq_subwarp_) throw std::runtime_error("kuda IQ group: legacy kernel not in cubin");
+    if (!iq_subwarp_) {
+      CUfunction f = nullptr;
+      if (qcode == static_cast<int>(GGMLType::IQ2_XXS)) f = iq2xxs_gemv_;
+      else if (qcode == static_cast<int>(GGMLType::IQ2_XS)) f = iq2xs_gemv_;
+      else if (qcode == static_cast<int>(GGMLType::IQ3_XXS)) f = iq3xxs_gemv_;
+      if (!f) throw std::runtime_error("kuda IQ group: legacy kernel not in cubin");
+      if (count != 1) throw std::runtime_error("kuda IQ group: generic iq gemv needs count 1");
+      const unsigned grid = static_cast<unsigned>((rows + 127u) / 128u);
+      void* params[] = {&wd, &xd, &yd, &rows_i, &cols_i, &aux, &ksigns};
+      check(kuLaunchKernel(f, grid, 1, 1, 128, 1, 1, 0, nullptr, params,
+                           nullptr),
+            "kuLaunchKernel iq gemv shared");
+      return;
+    }
     const uint64_t threads = rows * static_cast<uint64_t>(count) * static_cast<uint64_t>(G);
     const unsigned grid = static_cast<unsigned>((threads + 255) / 256);
     if (with_ksigns) {
@@ -4171,6 +5055,7 @@ class KudaBackend : public Backend {
   int cc_ = 0;
   int sms_ = 0;
   bool amd_ = false;
+  bool adreno_ = false;
   bool norm_fusion_ = false;
   int raw_warp_cap_ = 2048;
   int raw_block_ = 512;
@@ -4189,6 +5074,10 @@ class KudaBackend : public Backend {
   std::atomic<uint64_t> shared_lo_{0};
   std::atomic<uint64_t> shared_hi_{0};
   std::unique_ptr<Buffer> xbuf_;
+  std::unique_ptr<Buffer> q8_ring_;
+  size_t q8_slot_bytes_ = 0;
+  uint32_t q8_slot_next_ = 0;
+  CUfunction quant_q8_ = nullptr, q4k_gemv_q8_ = nullptr, q6k_gemv_q8_ = nullptr;
   std::unique_ptr<Buffer> argbuf_;
   std::unique_ptr<Buffer> iq_tables_;
   std::unique_ptr<Buffer> scalarbuf_;
@@ -4204,6 +5093,7 @@ class KudaBackend : public Backend {
                    std::unique_ptr<Buffer> buf; };
   std::vector<Nv4Pack> nv4_packs_;
   const void* pack_src_ = nullptr;
+  std::unique_ptr<Buffer> prefill_wh2_;
   const void* pack_wh_src_ = nullptr;
   uint32_t pack_wh_T_ = 0, pack_wh_K_ = 0;
   uint32_t pack_T_ = 0, pack_K_ = 0;
@@ -4252,6 +5142,9 @@ class KudaBackend : public Backend {
   CUfunction attention_prefill_gqa_h64_ = nullptr;
   CUfunction attention_prefill_gqa_h64_g4_ = nullptr;
   CUfunction attention_prefill_gqa_h64_wmma_ = nullptr;
+  CUfunction attention_prefill_gqa_h128_ = nullptr;
+  CUfunction attention_prefill_gqa_h128_g3_ = nullptr;
+  CUfunction attention_prefill_gqa_h128_g3_wmma_ = nullptr;
   CUfunction wmma_probe_ = nullptr;
   CUfunction prefill_copy_f32_ = nullptr;
   CUfunction q6k_gemm_bt39f_ = nullptr;
@@ -4263,6 +5156,7 @@ class KudaBackend : public Backend {
   CUfunction q6k_gemm_wmma_k4_ = nullptr;
   CUfunction q4k_gemm_wmma_sb_ = nullptr;
   CUfunction q4k_gate_up_wmma_sb_ = nullptr;
+  CUfunction q4k_gate_up_silu_wmma_sb_ = nullptr;
   CUfunction q6k_gemm_wmma_sb_ = nullptr;
   CUfunction q6k_repack_align_ = nullptr;
   CUfunction prefill_sum4_f32_ = nullptr;
@@ -4282,6 +5176,8 @@ class KudaBackend : public Backend {
   CUdeviceptr pack_w_ = 0;
   CUfunction q6k_row_batch16_ = nullptr;
   CUfunction q4k_gemv16_ = nullptr, q6k_gemv16_ = nullptr;
+  CUfunction q4k_gemv2r_ = nullptr;
+  CUfunction q6k_gemv2r_ = nullptr;
   CUfunction q6k_gemv_v2_k2_ = nullptr;
   CUfunction q6k_gemv_v2_r2_ = nullptr;
   CUfunction q6k_gemv_v2_shx_ = nullptr;
@@ -4298,8 +5194,12 @@ class KudaBackend : public Backend {
   CUfunction q6k_gemv_v2_i16_w32_sx_u2_ = nullptr;
   CUfunction q6k_gemv_v2_i16_w32_sx_u2_norm_ = nullptr;
   CUfunction q6k_gemv_v2_i16_w32_sx_u2_norm_arg_ = nullptr;
+  CUfunction head_fused_argmax_q6k16_ = nullptr;
   CUfunction argmax_q6k_embed_ = nullptr;
   std::unique_ptr<Buffer> argmax_scr_;
+  std::unique_ptr<Buffer> head_fused_buf_;
+  int head_fused_gen_ = 0;
+  std::unique_ptr<Buffer> head_sep_buf_;
   CUfunction q6k_gemv_v2_i16_w32_sx_u4_ = nullptr;
   CUfunction q6k_gemv_v2_i16_w32_sx_u2_v64_ = nullptr;
   CUfunction q6k_gemv_v2_i16_w32_sx_u2_v80_ = nullptr;
@@ -4315,6 +5215,8 @@ class KudaBackend : public Backend {
   CUfunction q4k_qkv_norm_rope16_ = nullptr, q4k_gate_silu_norm16_ = nullptr;
   CUfunction q4k_qkv_norm_rope_cs_ = nullptr, rope_prep_ = nullptr;
   CUfunction q4k_qkv_q6v_norm_rope_ = nullptr;
+  CUfunction q4k_qkv_norm_rope_w_ = nullptr;
+  CUfunction q4k_qkv_norm_rope_hw_ = nullptr;
   std::unique_ptr<Buffer> ropecs_buf_;
   int rope_cs_pos_ = -1;
   const void* rope_cs_ff_ = nullptr;
@@ -4346,13 +5248,39 @@ class KudaBackend : public Backend {
   CUfunction q4k_gemv_res_ = nullptr, q6k_gemv_res_ = nullptr;
   CUfunction q4k_gemv_res_wide_ = nullptr;
   CUfunction q4k_gemv_res2_ = nullptr;
+  CUfunction q4k_repack_b16_ = nullptr;
+  CUfunction q6k_repack_b16_ = nullptr;
+  CUfunction q4k_gemv_res_b16h_ = nullptr;
+  CUfunction q6k_gemv_res_b16h_ = nullptr;
+  CUfunction q4k_gemv_res2_b16_ = nullptr;
+  CUfunction q6k_gemv_res_w32_b16_ = nullptr;
+  CUfunction q4k_qkv_norm_rope_w_b16_ = nullptr;
+  struct B16Entry {
+    const void* src;
+    uint64_t rows, cols;
+    GGMLType type;
+    std::unique_ptr<Buffer> buf;
+  };
+  std::vector<B16Entry> b16_packs_;
+  CUfunction q4k_gemv_res_hw_ = nullptr;
+  CUfunction q4k_gemv_res_hw2_ = nullptr;
   CUfunction q4k_gemv3p_norm_ = nullptr, q4k_gate_silu_norm_ = nullptr;
   CUfunction q4k_gate_silu_norm_wide_ = nullptr;
+  CUfunction q4k_gate_silu_norm_b16h_ = nullptr;
+  CUfunction q4k_gate_silu_norm_hw_ = nullptr;
+  CUfunction q4k_gate_silu_norm_hw2_ = nullptr;
+  CUfunction q4k_gate_silu_norm_w2_ = nullptr;
+  CUfunction q4k_gate_silu_norm_i8_ = nullptr;
+  CUfunction q4k_gate_silu_norm_d2_ = nullptr;
   CUfunction q4k_qkv_norm_rope_ = nullptr;
   CUfunction q6k_gemv_v2_ = nullptr;
   CUfunction llama_forward_ = nullptr;
   CUfunction q6k_row_ = nullptr;
   CUfunction llama_qkv_attn_ = nullptr;
+  CUfunction llama3_qkv_attn_ = nullptr;
+  CUfunction llama3_back_ = nullptr;
+  CUfunction llama3_back2_ = nullptr;
+  std::unique_ptr<Buffer> llama3_part_;
   CUfunction llama_back_ = nullptr;
   CUfunction llama_qkv_v_ = nullptr;
   CUfunction llama_o_gate_ = nullptr;
@@ -4361,6 +5289,20 @@ class KudaBackend : public Backend {
   std::unique_ptr<Buffer> bar_buf_;
   uint32_t bar_seq_ = 0;
   CUfunction rope_qk_ = nullptr, gqa2_ = nullptr;
+  CUfunction gqa2_h16_ = nullptr;
+  CUfunction gqa2_h16_h_ = nullptr;
+  CUfunction gqa2_h16_h4_ = nullptr;
+  CUfunction gqa2_h16_h4_d2_ = nullptr;
+  CUfunction gqa2_h16_hsplit_ = nullptr;
+  std::unique_ptr<Buffer> hsp_part_;
+  CUfunction gqa3_h128_split_ = nullptr;
+  CUfunction gqa3_h128_merge_ = nullptr;
+  CUfunction gqa3_h128_fused_ = nullptr;
+  CUfunction gqa3_h128_fused1_ = nullptr;
+  CUfunction gqa3_h128_fused2_ = nullptr;
+  CUfunction gqa2_h16_split2_ = nullptr;
+  std::unique_ptr<Buffer> sp2_part_;
+  std::unique_ptr<Buffer> gqa3_part_;
   CUfunction gqa_h64_ = nullptr;
   CUfunction gqa_h64_2p_ = nullptr;
   CUfunction gqa_h64_32_ = nullptr;
@@ -4416,12 +5358,15 @@ class KudaBackend : public Backend {
   CUfunction nvfp4_gemv_add_res_ss_ = nullptr;
   CUfunction nvfp4_gate_silu_norm_k_ = nullptr;
   std::unique_ptr<Buffer> nv4_ss_;
+  std::unique_ptr<Buffer> gate_ss_;
   bool nvfp4_rp_ = false;
   CUfunction q5k_gemv_fast_ = nullptr;
   CUfunction iq1s_gemv_ = nullptr, iq1m_gemv_ = nullptr, iq2s_gemv_ = nullptr;
   CUfunction iq2xs_gemv_ = nullptr, iq2xxs_gemv_ = nullptr;
   CUfunction iq3s_gemv_ = nullptr, iq3xxs_gemv_ = nullptr, iq4xs_gemv_ = nullptr;
   CUfunction iq_subwarp_ = nullptr;
+  CUfunction q4k_gemvr8s1_ = nullptr;
+  CUfunction q4k_gemv3_s_ = nullptr, q6k_gemv3_s_ = nullptr;
   CUfunction iq4xs_warp_ = nullptr;
   CUfunction iq4xs_warp2_ = nullptr;
   CUfunction ple_gated_ = nullptr;

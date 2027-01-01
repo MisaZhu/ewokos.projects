@@ -72,7 +72,7 @@ endif
 ifeq ($(BOARD_KLLM_SHARED_OPS),1)
 GPU_LIBS = $(BOARD_KLLM_GPU_LIBS)
 CXXFLAGS += -DKLLM_SHARED_OPS=1 -DKLLM_NO_SHARED_POOL=1
-CUBIN_SRC = $(BUILD_DIR)/rootfs/lib/kuda/ops.m4
+CUBIN_SRC = $(if $(BOARD_KLLM_OPS_IMAGE),$(BOARD_KLLM_OPS_IMAGE),$(BUILD_DIR)/rootfs/lib/kuda/ops.m4)
 endif
 
 SUPPORTED_HW := orin.nano strix.halo e300 dgx.spark macmini.m4
@@ -129,6 +129,7 @@ $(CUBIN_SRC):
 $(TASK): $(CUBIN_SRC)
 endif
 ifneq ($(BOARD_KUDA_LIB_DIR),)
+.PHONY: $(CUBIN_SRC)
 $(CUBIN_SRC):
 	$(MAKE) -C $(BOARD_KUDA_LIB_DIR) HW=$(HW) ARCH=$(ARCH)
 $(TASK): $(CUBIN_SRC)

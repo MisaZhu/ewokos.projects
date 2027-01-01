@@ -22,6 +22,7 @@
 extern "C" {
 #endif
 
+#ifdef KUDA_SIM
 __device__ static inline float iq4xs_row_dot(const uint8_t *row,
                                              const float *x, int nb,
                                              const uint8_t *kv)
@@ -52,6 +53,59 @@ __device__ static inline float iq4xs_row_dot(const uint8_t *row,
     }
     return acc;
 }
+#else
+__device__ static inline uint32_t iq4_byte(uint32_t n)
+{
+    const uint32_t w01 = ((n & 4u) != 0u) ? 0xF6EADDCFu : 0xBFAD9881u;
+    const uint32_t w23 = ((n & 4u) != 0u) ? 0x71594535u : 0x26190D01u;
+    const uint32_t w = ((n & 8u) != 0u) ? w23 : w01;
+    return (w >> ((n & 3u) << 3u)) & 0xFFu;
+}
+
+__device__ static inline float iq4_val(uint32_t n)
+{
+    int v = (int)iq4_byte(n & 15u);
+    return (float)((v > 127) ? (v - 256) : v);
+}
+
+__device__ static inline float iq4xs_row_dot(const uint8_t *row,
+                                             const float *x, int nb,
+                                             const uint8_t *kv)
+{
+    (void)kv;
+    float acc = 0.0f;
+    int k = 0;
+    for (int b = 0; b < nb; b++) {
+        const uint8_t *blk = row + b * 136;
+        float d = qk_h2f(qk_rd16(blk));
+        uint16_t sh = qk_rd16(blk + 2);
+        const uint8_t *sl = blk + 4;
+        const uint8_t *qs = blk + 8;
+        for (int ib32 = 0; ib32 < 8; ib32++) {
+            int ls = ((sl[ib32 / 2] >> (4 * (ib32 % 2))) & 0xf) |
+                     (((sh >> (2 * ib32)) & 3) << 4);
+            float dl = d * (float)(ls - 32);
+            const uint2 q01 = *(const uint2 *)(qs + ib32 * 16);
+            const uint2 q23 = *(const uint2 *)(qs + ib32 * 16 + 8);
+            uint32_t w0 = q01.x, w1 = q01.y, w2 = q23.x, w3 = q23.y;
+            for (int j = 0; j < 16; j++) {
+                uint32_t byte = (j < 8) ? ((j < 4) ? w0 : w1)
+                                        : ((j < 12) ? w2 : w3);
+                float w = dl * iq4_val((byte >> ((j & 3) * 8)) & 15u);
+                acc += w * x[k++];
+            }
+            for (int j = 0; j < 16; j++) {
+                uint32_t byte = (j < 8) ? ((j < 4) ? w0 : w1)
+                                        : ((j < 12) ? w2 : w3);
+                float w = dl * iq4_val((byte >> ((j & 3) * 8 + 4)) & 15u);
+                acc += w * x[k++];
+            }
+            qs += 16;
+        }
+    }
+    return acc;
+}
+#endif
 
 // v3d_grid_stride
 __global__ void iq4xs_gemv(const uint8_t *W, const float *x, float *y,

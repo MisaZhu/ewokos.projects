@@ -20,6 +20,19 @@
 #endif
 #include "iq_common.h"
 
+/* ksigns_iq2xs[idx] == idx | ((popcount(idx) & 1) << 7): parity by ALU
+ * replaces the SSBO table load (spark/engine Vulkan kllm_iq_sign port). */
+#ifndef KLLM_IQ_KSIGNS
+#define KLLM_IQ_KSIGNS
+__device__ static inline uint8_t iq_ksigns(uint32_t idx)
+{
+    uint32_t p = (idx ^ (idx >> 4u)) & 127u;
+    p ^= p >> 2u;
+    p ^= p >> 1u;
+    return (uint8_t)(idx | ((p & 1u) << 7u));
+}
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -29,6 +42,7 @@ __device__ static inline float iq3xxs_row_dot(const uint8_t *row,
                                               const uint8_t *grid,
                                               const uint8_t *ksigns)
 {
+    (void)ksigns;
     float acc = 0.0f;
     int k = 0;
     for (int b = 0; b < nb; b++) {
@@ -40,7 +54,7 @@ __device__ static inline float iq3xxs_row_dot(const uint8_t *row,
             uint32_t aux = iq_rd32(ss + 4 * ib32);
             float db = d * (0.5f + (float)(aux >> 28)) * 0.5f;
             for (int l = 0; l < 4; l++) {
-                uint8_t signs = ksigns[(aux >> (7 * l)) & 127];
+                uint8_t signs = iq_ksigns((aux >> (7u * (uint32_t)l)) & 127u);
                 const uint8_t *g1 = grid + (uint32_t)qs[8 * ib32 + 2 * l] * 4;
                 const uint8_t *g2 =
                     grid + (uint32_t)qs[8 * ib32 + 2 * l + 1] * 4;

@@ -758,6 +758,15 @@ __device__ __forceinline__ float gqa2_wsum(float v)
     return v;
 }
 
+#if defined(KUDACC_AMDGPU)
+__device__ __forceinline__ float gqa2_exp(float x)
+{
+    return __builtin_amdgcn_exp2f(x * 1.4426950408889634f);
+}
+#else
+__device__ __forceinline__ float gqa2_exp(float x) { return expf(x); }
+#endif
+
 __device__ static void gqa2_body(const float *q, const float *K,
                                  const float *V, float *out, int heads,
                                  int kv_heads, int hd, int plen,
@@ -792,7 +801,7 @@ __device__ static void gqa2_body(const float *q, const float *K,
         float s = k0.x * q0.x + k0.y * q0.y + k0.z * q0.z + k0.w * q0.w;
         s = gqa_cap(gqa2_wsum(s) * scale, cap);
         float mn = fmaxf(m, s);
-        float r = expf(m - mn), e = expf(s - mn);
+        float r = gqa2_exp(m - mn), e = gqa2_exp(s - mn);
         l = l * r + e;
         const float4 *vp = (const float4 *)(V + ((size_t)p * kv_heads + kvh) * hd);
         float4 v0 = lane < nd ? vp[lane] : make_float4(0, 0, 0, 0);
@@ -817,7 +826,7 @@ __device__ static void gqa2_body(const float *q, const float *K,
             M = fmaxf(M, pm[w]);
         float acc = 0.0f, L = 0.0f;
         for (int w = 0; w < nwarp; w++) {
-            float r = expf(pm[w] - M);
+            float r = gqa2_exp(pm[w] - M);
             acc += r * pa[w][tid];
             L += r * pl[w];
         }
@@ -911,6 +920,429 @@ __global__ void attention_decode_gqa2w(const float *q, const float *K,
     } else if (tid == 0) {
         gqa_head_scalar(q, K, V, out, h, heads, kv_heads, hd, plen,
                         scale, cap);
+    }
+}
+#endif
+
+#ifndef KUDA_SIM
+/* Block-per-head online softmax tuned for hd<=128: up to 16 warps per block
+ * and two positions per warp iteration, so the two K/V loads and their dot
+ * reductions overlap and one rescale consumes both scores. */
+__global__ void attention_decode_gqa2_h16(const float *q, const float *K,
+                                          const float *V, float *out,
+                                          int heads, int kv_heads, int hd,
+                                          int plen, int maxpos, float scale)
+{
+    (void)maxpos;
+    __shared__ __align__(16) float qh[128];
+    __shared__ float pm[16], pl[16];
+    __shared__ float pa[16][128];
+    int h = blockIdx.x;
+    if (h >= heads)
+        return;
+    int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
+    int nwarp = blockDim.x >> 5;
+    int kvh = h * kv_heads / heads;
+    int nd = hd >> 2;
+    for (int d = tid; d < hd; d += blockDim.x)
+        qh[d] = q[h * hd + d];
+    __syncthreads();
+    const float4 *qh4 = (const float4 *)qh;
+    float4 q0 = qh4[lane < nd ? lane : 0];
+    float m = -INFINITY, l = 0.0f;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    size_t row = (size_t)kv_heads * hd;
+    const float *Kh = K + (size_t)kvh * hd;
+    const float *Vh = V + (size_t)kvh * hd;
+    for (int p = wid; p < plen; p += 2 * nwarp) {
+        int p2 = p + nwarp;
+        int has2 = p2 < plen;
+        const float4 *kp = (const float4 *)(Kh + (size_t)p * row);
+        const float4 *vp = (const float4 *)(Vh + (size_t)p * row);
+        float4 kA = lane < nd ? kp[lane] : make_float4(0, 0, 0, 0);
+        float4 vA = lane < nd ? vp[lane] : make_float4(0, 0, 0, 0);
+        float4 kB = make_float4(0, 0, 0, 0), vB = make_float4(0, 0, 0, 0);
+        if (has2) {
+            const float4 *kp2 = (const float4 *)(Kh + (size_t)p2 * row);
+            const float4 *vp2 = (const float4 *)(Vh + (size_t)p2 * row);
+            kB = lane < nd ? kp2[lane] : make_float4(0, 0, 0, 0);
+            vB = lane < nd ? vp2[lane] : make_float4(0, 0, 0, 0);
+        }
+        float sA = kA.x * q0.x + kA.y * q0.y + kA.z * q0.z + kA.w * q0.w;
+        float sB = kB.x * q0.x + kB.y * q0.y + kB.z * q0.z + kB.w * q0.w;
+        sA = gqa2_wsum(sA) * scale;
+        sB = gqa2_wsum(sB) * scale;
+        if (!has2)
+            sB = -INFINITY;
+        float mn = fmaxf(fmaxf(m, sA), sB);
+        float r = gqa2_exp(m - mn);
+        float eA = gqa2_exp(sA - mn);
+        float eB = has2 ? gqa2_exp(sB - mn) : 0.0f;
+        l = l * r + eA + eB;
+        a0 = a0 * r + eA * vA.x + eB * vB.x;
+        a1 = a1 * r + eA * vA.y + eB * vB.y;
+        a2 = a2 * r + eA * vA.z + eB * vB.z;
+        a3 = a3 * r + eA * vA.w + eB * vB.w;
+        m = mn;
+    }
+    if (lane == 0) {
+        pm[wid] = m;
+        pl[wid] = l;
+    }
+    if (lane < nd) {
+        pa[wid][lane * 4 + 0] = a0;
+        pa[wid][lane * 4 + 1] = a1;
+        pa[wid][lane * 4 + 2] = a2;
+        pa[wid][lane * 4 + 3] = a3;
+    }
+    __syncthreads();
+    if (tid < hd) {
+        float M = pm[0];
+        for (int w = 1; w < nwarp; w++)
+            M = fmaxf(M, pm[w]);
+        float acc = 0.0f, L = 0.0f;
+        for (int w = 0; w < nwarp; w++) {
+            float r = gqa2_exp(pm[w] - M);
+            acc += r * pa[w][tid];
+            L += r * pl[w];
+        }
+        out[h * hd + tid] = acc / L;
+    }
+}
+
+/* hd<=128 online-softmax attention with optional fp16 KV cache (kv_half). */
+#if defined(KUDACC_AMDGPU)
+__device__ static inline float4 gqa2h_ld4(const float *P, size_t kvo,
+                                          size_t ro, int lane, int nd, int kh)
+{
+    if (lane >= nd)
+        return make_float4(0, 0, 0, 0);
+    if (kh) {
+        const __half *hp = (const __half *)P + kvo + ro + (size_t)lane * 4;
+        float2 a = __half22float2(*(const __half2 *)hp);
+        float2 b = __half22float2(*(const __half2 *)(hp + 2));
+        return make_float4(a.x, a.y, b.x, b.y);
+    }
+    return ((const float4 *)(P + kvo + ro))[lane];
+}
+#endif
+
+__global__ void attention_decode_gqa2_h16_h(const float *q, const float *K,
+                                            const float *V, float *out,
+                                            int heads, int kv_heads, int hd,
+                                            int plen, int maxpos, float scale,
+                                            int kv_half)
+{
+    (void)maxpos;
+    __shared__ __align__(16) float qh[128];
+    __shared__ float pm[16], pl[16];
+    __shared__ float pa[16][128];
+    int h = blockIdx.x;
+    if (h >= heads)
+        return;
+    int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
+    int nwarp = blockDim.x >> 5;
+    int kvh = h * kv_heads / heads;
+    int nd = hd >> 2;
+    for (int d = tid; d < hd; d += blockDim.x)
+        qh[d] = q[h * hd + d];
+    __syncthreads();
+    const float4 *qh4 = (const float4 *)qh;
+    float4 q0 = qh4[lane < nd ? lane : 0];
+    float m = -INFINITY, l = 0.0f;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    size_t row = (size_t)kv_heads * hd;
+    size_t kvo = (size_t)kvh * hd;
+    for (int p = wid; p < plen; p += 2 * nwarp) {
+        int p2 = p + nwarp;
+        int has2 = p2 < plen;
+#if defined(KUDACC_AMDGPU)
+        float4 kA = gqa2h_ld4(K, kvo, (size_t)p * row, lane, nd, kv_half);
+        float4 vA = gqa2h_ld4(V, kvo, (size_t)p * row, lane, nd, kv_half);
+        float4 kB = make_float4(0, 0, 0, 0), vB = make_float4(0, 0, 0, 0);
+        if (has2) {
+            kB = gqa2h_ld4(K, kvo, (size_t)p2 * row, lane, nd, kv_half);
+            vB = gqa2h_ld4(V, kvo, (size_t)p2 * row, lane, nd, kv_half);
+        }
+#else
+        const float4 *kp = (const float4 *)(K + kvo + (size_t)p * row);
+        const float4 *vp = (const float4 *)(V + kvo + (size_t)p * row);
+        float4 kA = lane < nd ? kp[lane] : make_float4(0, 0, 0, 0);
+        float4 vA = lane < nd ? vp[lane] : make_float4(0, 0, 0, 0);
+        float4 kB = make_float4(0, 0, 0, 0), vB = make_float4(0, 0, 0, 0);
+        if (has2) {
+            const float4 *kp2 = (const float4 *)(K + kvo + (size_t)p2 * row);
+            const float4 *vp2 = (const float4 *)(V + kvo + (size_t)p2 * row);
+            kB = lane < nd ? kp2[lane] : make_float4(0, 0, 0, 0);
+            vB = lane < nd ? vp2[lane] : make_float4(0, 0, 0, 0);
+        }
+#endif
+        float sA = kA.x * q0.x + kA.y * q0.y + kA.z * q0.z + kA.w * q0.w;
+        float sB = kB.x * q0.x + kB.y * q0.y + kB.z * q0.z + kB.w * q0.w;
+        sA = gqa2_wsum(sA) * scale;
+        sB = gqa2_wsum(sB) * scale;
+        if (!has2)
+            sB = -INFINITY;
+        float mn = fmaxf(fmaxf(m, sA), sB);
+        float r = gqa2_exp(m - mn);
+        float eA = gqa2_exp(sA - mn);
+        float eB = has2 ? gqa2_exp(sB - mn) : 0.0f;
+        l = l * r + eA + eB;
+        a0 = a0 * r + eA * vA.x + eB * vB.x;
+        a1 = a1 * r + eA * vA.y + eB * vB.y;
+        a2 = a2 * r + eA * vA.z + eB * vB.z;
+        a3 = a3 * r + eA * vA.w + eB * vB.w;
+        m = mn;
+    }
+    if (lane == 0) {
+        pm[wid] = m;
+        pl[wid] = l;
+    }
+    if (lane < nd) {
+        pa[wid][lane * 4 + 0] = a0;
+        pa[wid][lane * 4 + 1] = a1;
+        pa[wid][lane * 4 + 2] = a2;
+        pa[wid][lane * 4 + 3] = a3;
+    }
+    __syncthreads();
+    if (tid < hd) {
+        float M = pm[0];
+        for (int w = 1; w < nwarp; w++)
+            M = fmaxf(M, pm[w]);
+        float acc = 0.0f, L = 0.0f;
+        for (int w = 0; w < nwarp; w++) {
+            float r = gqa2_exp(pm[w] - M);
+            acc += r * pa[w][tid];
+            L += r * pl[w];
+        }
+        out[h * hd + tid] = acc / L;
+    }
+}
+
+/* 4-position-per-iteration hd<=128 attention with optional fp16 KV. */
+__global__ void attention_decode_gqa2_h16_h4(const float *q, const float *K,
+                                             const float *V, float *out,
+                                             int heads, int kv_heads, int hd,
+                                             int plen, int maxpos, float scale,
+                                             int kv_half)
+{
+    (void)maxpos;
+    __shared__ __align__(16) float qh[128];
+    __shared__ float pm[32], pl[32];
+    __shared__ float pa[32][128];
+    int h = blockIdx.x;
+    if (h >= heads)
+        return;
+    int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
+    int nwarp = blockDim.x >> 5;
+    int kvh = h * kv_heads / heads;
+    int nd = hd >> 2;
+    for (int d = tid; d < hd; d += blockDim.x)
+        qh[d] = q[h * hd + d];
+    __syncthreads();
+    const float4 *qh4 = (const float4 *)qh;
+    float4 q0 = qh4[lane < nd ? lane : 0];
+    float m = -INFINITY, l = 0.0f;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    size_t row = (size_t)kv_heads * hd;
+    size_t kvo = (size_t)kvh * hd;
+    for (int p = wid; p < plen; p += 4 * nwarp) {
+        int p1 = p + nwarp, p2 = p + 2 * nwarp, p3 = p + 3 * nwarp;
+        int h1 = p1 < plen, h2 = p2 < plen, h3 = p3 < plen;
+#if defined(KUDACC_AMDGPU)
+        float4 k0 = gqa2h_ld4(K, kvo, (size_t)p * row, lane, nd, kv_half);
+        float4 v0 = gqa2h_ld4(V, kvo, (size_t)p * row, lane, nd, kv_half);
+        float4 k1 = make_float4(0, 0, 0, 0), v1 = k1, k2 = k1, v2 = k1,
+               k3 = k1, v3 = k1;
+        if (h1) {
+            k1 = gqa2h_ld4(K, kvo, (size_t)p1 * row, lane, nd, kv_half);
+            v1 = gqa2h_ld4(V, kvo, (size_t)p1 * row, lane, nd, kv_half);
+        }
+        if (h2) {
+            k2 = gqa2h_ld4(K, kvo, (size_t)p2 * row, lane, nd, kv_half);
+            v2 = gqa2h_ld4(V, kvo, (size_t)p2 * row, lane, nd, kv_half);
+        }
+        if (h3) {
+            k3 = gqa2h_ld4(K, kvo, (size_t)p3 * row, lane, nd, kv_half);
+            v3 = gqa2h_ld4(V, kvo, (size_t)p3 * row, lane, nd, kv_half);
+        }
+#else
+        const float4 *kp0 = (const float4 *)(K + kvo + (size_t)p * row);
+        const float4 *vp0 = (const float4 *)(V + kvo + (size_t)p * row);
+        float4 k0 = lane < nd ? kp0[lane] : make_float4(0, 0, 0, 0);
+        float4 v0 = lane < nd ? vp0[lane] : make_float4(0, 0, 0, 0);
+        float4 k1 = k0, v1 = v0, k2 = k0, v2 = v0, k3 = k0, v3 = v0;
+        if (h1) {
+            const float4 *kp = (const float4 *)(K + kvo + (size_t)p1 * row);
+            const float4 *vp = (const float4 *)(V + kvo + (size_t)p1 * row);
+            k1 = lane < nd ? kp[lane] : make_float4(0, 0, 0, 0);
+            v1 = lane < nd ? vp[lane] : make_float4(0, 0, 0, 0);
+        }
+        if (h2) {
+            const float4 *kp = (const float4 *)(K + kvo + (size_t)p2 * row);
+            const float4 *vp = (const float4 *)(V + kvo + (size_t)p2 * row);
+            k2 = lane < nd ? kp[lane] : make_float4(0, 0, 0, 0);
+            v2 = lane < nd ? vp[lane] : make_float4(0, 0, 0, 0);
+        }
+        if (h3) {
+            const float4 *kp = (const float4 *)(K + kvo + (size_t)p3 * row);
+            const float4 *vp = (const float4 *)(V + kvo + (size_t)p3 * row);
+            k3 = lane < nd ? kp[lane] : make_float4(0, 0, 0, 0);
+            v3 = lane < nd ? vp[lane] : make_float4(0, 0, 0, 0);
+        }
+#endif
+        float s0 = gqa2_wsum(k0.x * q0.x + k0.y * q0.y + k0.z * q0.z + k0.w * q0.w) * scale;
+        float s1 = gqa2_wsum(k1.x * q0.x + k1.y * q0.y + k1.z * q0.z + k1.w * q0.w) * scale;
+        float s2 = gqa2_wsum(k2.x * q0.x + k2.y * q0.y + k2.z * q0.z + k2.w * q0.w) * scale;
+        float s3 = gqa2_wsum(k3.x * q0.x + k3.y * q0.y + k3.z * q0.z + k3.w * q0.w) * scale;
+        if (!h1) s1 = -INFINITY;
+        if (!h2) s2 = -INFINITY;
+        if (!h3) s3 = -INFINITY;
+        float mn = fmaxf(fmaxf(fmaxf(m, s0), fmaxf(s1, s2)), s3);
+        float r = gqa2_exp(m - mn);
+        float e0 = gqa2_exp(s0 - mn);
+        float e1 = h1 ? gqa2_exp(s1 - mn) : 0.0f;
+        float e2 = h2 ? gqa2_exp(s2 - mn) : 0.0f;
+        float e3 = h3 ? gqa2_exp(s3 - mn) : 0.0f;
+        l = l * r + e0 + e1 + e2 + e3;
+        a0 = a0 * r + e0 * v0.x + e1 * v1.x + e2 * v2.x + e3 * v3.x;
+        a1 = a1 * r + e0 * v0.y + e1 * v1.y + e2 * v2.y + e3 * v3.y;
+        a2 = a2 * r + e0 * v0.z + e1 * v1.z + e2 * v2.z + e3 * v3.z;
+        a3 = a3 * r + e0 * v0.w + e1 * v1.w + e2 * v2.w + e3 * v3.w;
+        m = mn;
+    }
+    if (lane == 0) {
+        pm[wid] = m;
+        pl[wid] = l;
+    }
+    if (lane < nd) {
+        pa[wid][lane * 4 + 0] = a0;
+        pa[wid][lane * 4 + 1] = a1;
+        pa[wid][lane * 4 + 2] = a2;
+        pa[wid][lane * 4 + 3] = a3;
+    }
+    __syncthreads();
+    if (tid < hd) {
+        float M = pm[0];
+        for (int w = 1; w < nwarp; w++)
+            M = fmaxf(M, pm[w]);
+        float acc = 0.0f, L = 0.0f;
+        for (int w = 0; w < nwarp; w++) {
+            float r = gqa2_exp(pm[w] - M);
+            acc += r * pa[w][tid];
+            L += r * pl[w];
+        }
+        out[h * hd + tid] = acc / L;
+    }
+}
+
+#ifdef KUDACC_AMDGPU
+typedef _Float16 gq_v2h __attribute__((ext_vector_type(2)));
+static inline __device__ float gq_fdot(float acc, gq_v2h a, gq_v2h b)
+{
+    return __builtin_amdgcn_fdot2(a, b, acc, false);
+}
+#endif
+__global__ void attention_decode_gqa2_h16_h4_d2(const float *q, const float *K,
+                                             const float *V, float *out,
+                                             int heads, int kv_heads, int hd,
+                                             int plen, int maxpos, float scale,
+                                             int kv_half)
+{
+    (void)maxpos;
+    __shared__ __align__(16) float qh[128];
+    __shared__ float pm[32], pl[32];
+    __shared__ float pa[32][128];
+    int h = blockIdx.x;
+    if (h >= heads)
+        return;
+    int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
+    int nwarp = blockDim.x >> 5;
+    int kvh = h * kv_heads / heads;
+    int nd = hd >> 2;
+    for (int d = tid; d < hd; d += blockDim.x)
+        qh[d] = q[h * hd + d];
+    __syncthreads();
+    const float4 *qh4 = (const float4 *)qh;
+    float4 q0 = qh4[lane < nd ? lane : 0];
+    gq_v2h q01, q23;
+    q01.x = (_Float16)q0.x; q01.y = (_Float16)q0.y;
+    q23.x = (_Float16)q0.z; q23.y = (_Float16)q0.w;
+    float m = -INFINITY, l = 0.0f;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    size_t row = (size_t)kv_heads * hd;
+    size_t kvo = (size_t)kvh * hd;
+    for (int p = wid; p < plen; p += 4 * nwarp) {
+        int p1 = p + nwarp, p2 = p + 2 * nwarp, p3 = p + 3 * nwarp;
+        int h1 = p1 < plen, h2 = p2 < plen, h3 = p3 < plen;
+        const __half *Kh = (const __half *)K;
+        const size_t hbase = kvo + (size_t)lane * 4;
+        gq_v2h zz; zz.x = zz.y = (_Float16)0;
+        gq_v2h k01 = zz, k23 = zz, k11 = zz, k13 = zz,
+              k21 = zz, k23b = zz, k31 = zz, k33 = zz;
+#define GQLD(D0, D1, PP) do { \
+            uint2 _u = *(const uint2 *)(Kh + hbase + (size_t)(PP) * row); \
+            __builtin_memcpy(&(D0), &_u.x, 4); \
+            __builtin_memcpy(&(D1), &_u.y, 4); \
+        } while (0)
+        GQLD(k01, k23, p);
+        float4 v0 = gqa2h_ld4(V, kvo, (size_t)p * row, lane, nd, kv_half);
+        float4 v1 = make_float4(0, 0, 0, 0), v2 = v1, v3 = v1;
+        if (h1) {
+            GQLD(k11, k13, p1);
+            v1 = gqa2h_ld4(V, kvo, (size_t)p1 * row, lane, nd, kv_half);
+        }
+        if (h2) {
+            GQLD(k21, k23b, p2);
+            v2 = gqa2h_ld4(V, kvo, (size_t)p2 * row, lane, nd, kv_half);
+        }
+        if (h3) {
+            GQLD(k31, k33, p3);
+            v3 = gqa2h_ld4(V, kvo, (size_t)p3 * row, lane, nd, kv_half);
+        }
+#undef GQLD
+        float s0 = gqa2_wsum(gq_fdot(gq_fdot(0.0f, k01, q01), k23, q23)) * scale;
+        float s1 = gqa2_wsum(gq_fdot(gq_fdot(0.0f, k11, q01), k13, q23)) * scale;
+        float s2 = gqa2_wsum(gq_fdot(gq_fdot(0.0f, k21, q01), k23b, q23)) * scale;
+        float s3 = gqa2_wsum(gq_fdot(gq_fdot(0.0f, k31, q01), k33, q23)) * scale;
+        if (!h1) s1 = -INFINITY;
+        if (!h2) s2 = -INFINITY;
+        if (!h3) s3 = -INFINITY;
+        float mn = fmaxf(fmaxf(fmaxf(m, s0), fmaxf(s1, s2)), s3);
+        float r = gqa2_exp(m - mn);
+        float e0 = gqa2_exp(s0 - mn);
+        float e1 = h1 ? gqa2_exp(s1 - mn) : 0.0f;
+        float e2 = h2 ? gqa2_exp(s2 - mn) : 0.0f;
+        float e3 = h3 ? gqa2_exp(s3 - mn) : 0.0f;
+        l = l * r + e0 + e1 + e2 + e3;
+        a0 = a0 * r + e0 * v0.x + e1 * v1.x + e2 * v2.x + e3 * v3.x;
+        a1 = a1 * r + e0 * v0.y + e1 * v1.y + e2 * v2.y + e3 * v3.y;
+        a2 = a2 * r + e0 * v0.z + e1 * v1.z + e2 * v2.z + e3 * v3.z;
+        a3 = a3 * r + e0 * v0.w + e1 * v1.w + e2 * v2.w + e3 * v3.w;
+        m = mn;
+    }
+    if (lane == 0) {
+        pm[wid] = m;
+        pl[wid] = l;
+    }
+    if (lane < nd) {
+        pa[wid][lane * 4 + 0] = a0;
+        pa[wid][lane * 4 + 1] = a1;
+        pa[wid][lane * 4 + 2] = a2;
+        pa[wid][lane * 4 + 3] = a3;
+    }
+    __syncthreads();
+    if (tid < hd) {
+        float M = pm[0];
+        for (int w = 1; w < nwarp; w++)
+            M = fmaxf(M, pm[w]);
+        float acc = 0.0f, L = 0.0f;
+        for (int w = 0; w < nwarp; w++) {
+            float r = gqa2_exp(pm[w] - M);
+            acc += r * pa[w][tid];
+            L += r * pl[w];
+        }
+        out[h * hd + tid] = acc / L;
     }
 }
 #endif
@@ -1585,6 +2017,846 @@ __global__ void attention_decode_gqa3_hd64(const float *q, const float *K,
     if (hd != 64 || heads != 4 * kv_heads || !gqa3_fast(q, K, V, heads, kv_heads, 64))
         return;
     gqa3_run<4, 0, 64>(q, K, V, out, kv_heads, 64, plen, scale, sm);
+}
+#endif
+
+#ifdef KUDACC_AMDGPU
+__device__ static inline float g3_expf(float x)
+{
+    return __builtin_amdgcn_exp2f(x * 1.4426950408889634f);
+}
+__device__ static inline float g3_wsum(float v)
+{
+    for (int o = 16; o; o >>= 1)
+        v += __shfl_xor_sync(0xffffffffu, v, o);
+    return v;
+}
+__device__ static inline float4 g3_ld4(const float *P, size_t kvo, size_t ro,
+                                       int lane, int khalf)
+{
+    if (khalf) {
+        const __half *hp = (const __half *)P + kvo + ro + (size_t)lane * 4;
+        float2 a = __half22float2(*(const __half2 *)hp);
+        float2 b = __half22float2(*(const __half2 *)(hp + 2));
+        return make_float4(a.x, a.y, b.x, b.y);
+    }
+    return ((const float4 *)(P + kvo + ro))[lane];
+}
+/* GQA3 (3 q heads per kv head) hd=128 split-KV partial attention:
+ * grid = kv_heads * nsplit, block 512 (16 warps). part layout:
+ * [kv_heads][nsplit][3][130] (m,l,acc[128]). */
+__global__ void attention_decode_gqa3_h128_split(
+    const float *q, const float *K, const float *V, float *part,
+    int heads, int kv_heads, int hd, int plen, float scale, int nsplit,
+    int khalf)
+{
+    __shared__ __align__(16) float qh[3][128];
+    __shared__ float pm[16][3], pl[16][3];
+    __shared__ float pa[16][3][128];
+    int blk = (int)blockIdx.x;
+    int kvh = blk / nsplit;
+    int sp = blk - kvh * nsplit;
+    int tid = (int)threadIdx.x;
+    int wid = tid >> 5, lane = tid & 31;
+    int nwarp = (int)(blockDim.x >> 5);
+    if (kvh >= kv_heads) return;
+    for (int g = 0; g < 3; g++) {
+        int h = kvh * 3 + g;
+        for (int d = tid; d < 128; d += (int)blockDim.x)
+            qh[g][d] = q[h * hd + d];
+    }
+    __syncthreads();
+    float4 qv0 = ((const float4 *)qh[0])[lane];
+    float4 qv1 = ((const float4 *)qh[1])[lane];
+    float4 qv2 = ((const float4 *)qh[2])[lane];
+    float m0 = -INFINITY, m1 = m0, m2 = m0;
+    float l0 = 0.0f, l1 = 0.0f, l2 = 0.0f;
+    float a00 = 0, a01 = 0, a02 = 0, a03 = 0;
+    float a10 = 0, a11 = 0, a12 = 0, a13 = 0;
+    float a20 = 0, a21 = 0, a22 = 0, a23 = 0;
+    int chunk = (plen + nsplit - 1) / nsplit;
+    int p_lo = sp * chunk;
+    int p_hi = p_lo + chunk;
+    if (p_hi > plen) p_hi = plen;
+    size_t kvo = (size_t)kvh * hd;
+    size_t row = (size_t)kv_heads * hd;
+    for (int p = p_lo + wid; p < p_hi; p += 4 * nwarp) {
+        int p1 = p + nwarp, p2 = p + 2 * nwarp, p3 = p + 3 * nwarp;
+        int e1 = p1 < p_hi, e2 = p2 < p_hi, e3 = p3 < p_hi;
+        float4 k0 = g3_ld4(K, kvo, (size_t)p * row, lane, khalf);
+        float4 v0 = g3_ld4(V, kvo, (size_t)p * row, lane, khalf);
+        float4 k1 = make_float4(0, 0, 0, 0), v1 = k1, k2 = k1, v2 = k1,
+               k3 = k1, v3 = k1;
+        if (e1) {
+            k1 = g3_ld4(K, kvo, (size_t)p1 * row, lane, khalf);
+            v1 = g3_ld4(V, kvo, (size_t)p1 * row, lane, khalf);
+        }
+        if (e2) {
+            k2 = g3_ld4(K, kvo, (size_t)p2 * row, lane, khalf);
+            v2 = g3_ld4(V, kvo, (size_t)p2 * row, lane, khalf);
+        }
+        if (e3) {
+            k3 = g3_ld4(K, kvo, (size_t)p3 * row, lane, khalf);
+            v3 = g3_ld4(V, kvo, (size_t)p3 * row, lane, khalf);
+        }
+#define G3_UPDATE(QQ, MM, LL, A0, A1, A2, A3) do { \
+            float s0 = g3_wsum(k0.x * (QQ).x + k0.y * (QQ).y + k0.z * (QQ).z + k0.w * (QQ).w) * scale; \
+            float s1 = g3_wsum(k1.x * (QQ).x + k1.y * (QQ).y + k1.z * (QQ).z + k1.w * (QQ).w) * scale; \
+            float s2 = g3_wsum(k2.x * (QQ).x + k2.y * (QQ).y + k2.z * (QQ).z + k2.w * (QQ).w) * scale; \
+            float s3 = g3_wsum(k3.x * (QQ).x + k3.y * (QQ).y + k3.z * (QQ).z + k3.w * (QQ).w) * scale; \
+            if (!e1) s1 = -INFINITY; if (!e2) s2 = -INFINITY; if (!e3) s3 = -INFINITY; \
+            float mn = fmaxf(fmaxf(fmaxf((MM), s0), fmaxf(s1, s2)), s3); \
+            float r = g3_expf((MM) - mn); \
+            float f0 = g3_expf(s0 - mn); \
+            float f1 = e1 ? g3_expf(s1 - mn) : 0.0f; \
+            float f2 = e2 ? g3_expf(s2 - mn) : 0.0f; \
+            float f3 = e3 ? g3_expf(s3 - mn) : 0.0f; \
+            (LL) = (LL) * r + f0 + f1 + f2 + f3; \
+            (A0) = (A0) * r + f0 * v0.x + f1 * v1.x + f2 * v2.x + f3 * v3.x; \
+            (A1) = (A1) * r + f0 * v0.y + f1 * v1.y + f2 * v2.y + f3 * v3.y; \
+            (A2) = (A2) * r + f0 * v0.z + f1 * v1.z + f2 * v2.z + f3 * v3.z; \
+            (A3) = (A3) * r + f0 * v0.w + f1 * v1.w + f2 * v2.w + f3 * v3.w; \
+            (MM) = mn; \
+        } while (0)
+        G3_UPDATE(qv0, m0, l0, a00, a01, a02, a03);
+        G3_UPDATE(qv1, m1, l1, a10, a11, a12, a13);
+        G3_UPDATE(qv2, m2, l2, a20, a21, a22, a23);
+#undef G3_UPDATE
+    }
+    if (lane == 0) {
+        pm[wid][0] = m0; pl[wid][0] = l0;
+        pm[wid][1] = m1; pl[wid][1] = l1;
+        pm[wid][2] = m2; pl[wid][2] = l2;
+    }
+    pa[wid][0][lane * 4 + 0] = a00; pa[wid][0][lane * 4 + 1] = a01;
+    pa[wid][0][lane * 4 + 2] = a02; pa[wid][0][lane * 4 + 3] = a03;
+    pa[wid][1][lane * 4 + 0] = a10; pa[wid][1][lane * 4 + 1] = a11;
+    pa[wid][1][lane * 4 + 2] = a12; pa[wid][1][lane * 4 + 3] = a13;
+    pa[wid][2][lane * 4 + 0] = a20; pa[wid][2][lane * 4 + 1] = a21;
+    pa[wid][2][lane * 4 + 2] = a22; pa[wid][2][lane * 4 + 3] = a23;
+    __syncthreads();
+    if (tid < 128) {
+        for (int g = 0; g < 3; g++) {
+            float M = -INFINITY;
+            for (int w = 0; w < nwarp; w++)
+                if (pl[w][g] > 0.0f && pm[w][g] > M) M = pm[w][g];
+            float acc = 0.0f, L = 0.0f;
+            for (int w = 0; w < nwarp; w++) {
+                if (pl[w][g] <= 0.0f) continue;
+                float r = g3_expf(pm[w][g] - M);
+                acc += r * pa[w][g][tid];
+                L += r * pl[w][g];
+            }
+            float *po = part + (size_t)(kvh * nsplit + sp) * 3 * 130 + g * 130;
+            if (tid == 0) { po[0] = M; po[1] = L; }
+            po[2 + tid] = acc;
+        }
+    }
+}
+
+/* GQA3 hd=128 split attention with in-kernel grid barrier + merge (single
+ * launch). grid = kv_heads * nsplit, block 512; all blocks must be resident. */
+__global__ void attention_decode_gqa3_h128_fused(
+    const float *q, const float *K, const float *V, float *part, float *out,
+    int heads, int kv_heads, int hd, int plen, float scale, int nsplit,
+    int khalf, int *bar, int gen)
+{
+    __shared__ __align__(16) float qh[3][128];
+    __shared__ float pm[16][3], pl[16][3];
+    __shared__ float pa[16][3][128];
+    int blk = (int)blockIdx.x;
+    int kvh = blk / nsplit;
+    int sp = blk - kvh * nsplit;
+    int tid = (int)threadIdx.x;
+    int wid = tid >> 5, lane = tid & 31;
+    int nwarp = (int)(blockDim.x >> 5);
+    if (kvh < kv_heads) {
+        for (int g = 0; g < 3; g++) {
+            int h = kvh * 3 + g;
+            for (int d = tid; d < 128; d += (int)blockDim.x)
+                qh[g][d] = q[h * hd + d];
+        }
+        __syncthreads();
+        float4 qv0 = ((const float4 *)qh[0])[lane];
+        float4 qv1 = ((const float4 *)qh[1])[lane];
+        float4 qv2 = ((const float4 *)qh[2])[lane];
+        float m0 = -INFINITY, m1 = m0, m2 = m0;
+        float l0 = 0.0f, l1 = 0.0f, l2 = 0.0f;
+        float a00 = 0, a01 = 0, a02 = 0, a03 = 0;
+        float a10 = 0, a11 = 0, a12 = 0, a13 = 0;
+        float a20 = 0, a21 = 0, a22 = 0, a23 = 0;
+        int chunk = (plen + nsplit - 1) / nsplit;
+        int p_lo = sp * chunk;
+        int p_hi = p_lo + chunk;
+        if (p_hi > plen) p_hi = plen;
+        size_t kvo = (size_t)kvh * hd;
+        size_t row = (size_t)kv_heads * hd;
+        for (int p = p_lo + wid; p < p_hi; p += 4 * nwarp) {
+            int p1 = p + nwarp, p2 = p + 2 * nwarp, p3 = p + 3 * nwarp;
+            int e1 = p1 < p_hi, e2 = p2 < p_hi, e3 = p3 < p_hi;
+            float4 k0 = g3_ld4(K, kvo, (size_t)p * row, lane, khalf);
+            float4 v0 = g3_ld4(V, kvo, (size_t)p * row, lane, khalf);
+            float4 k1 = make_float4(0, 0, 0, 0), v1 = k1, k2 = k1, v2 = k1,
+                   k3 = k1, v3 = k1;
+            if (e1) {
+                k1 = g3_ld4(K, kvo, (size_t)p1 * row, lane, khalf);
+                v1 = g3_ld4(V, kvo, (size_t)p1 * row, lane, khalf);
+            }
+            if (e2) {
+                k2 = g3_ld4(K, kvo, (size_t)p2 * row, lane, khalf);
+                v2 = g3_ld4(V, kvo, (size_t)p2 * row, lane, khalf);
+            }
+            if (e3) {
+                k3 = g3_ld4(K, kvo, (size_t)p3 * row, lane, khalf);
+                v3 = g3_ld4(V, kvo, (size_t)p3 * row, lane, khalf);
+            }
+#define G3FU(QQ, MM, LL, A0, A1, A2, A3) do { \
+                float s0 = g3_wsum(k0.x * (QQ).x + k0.y * (QQ).y + k0.z * (QQ).z + k0.w * (QQ).w) * scale; \
+                float s1 = g3_wsum(k1.x * (QQ).x + k1.y * (QQ).y + k1.z * (QQ).z + k1.w * (QQ).w) * scale; \
+                float s2 = g3_wsum(k2.x * (QQ).x + k2.y * (QQ).y + k2.z * (QQ).z + k2.w * (QQ).w) * scale; \
+                float s3 = g3_wsum(k3.x * (QQ).x + k3.y * (QQ).y + k3.z * (QQ).z + k3.w * (QQ).w) * scale; \
+                if (!e1) s1 = -INFINITY; if (!e2) s2 = -INFINITY; if (!e3) s3 = -INFINITY; \
+                float mn = fmaxf(fmaxf(fmaxf((MM), s0), fmaxf(s1, s2)), s3); \
+                float r = g3_expf((MM) - mn); \
+                float f0 = g3_expf(s0 - mn); \
+                float f1 = e1 ? g3_expf(s1 - mn) : 0.0f; \
+                float f2 = e2 ? g3_expf(s2 - mn) : 0.0f; \
+                float f3 = e3 ? g3_expf(s3 - mn) : 0.0f; \
+                (LL) = (LL) * r + f0 + f1 + f2 + f3; \
+                (A0) = (A0) * r + f0 * v0.x + f1 * v1.x + f2 * v2.x + f3 * v3.x; \
+                (A1) = (A1) * r + f0 * v0.y + f1 * v1.y + f2 * v2.y + f3 * v3.y; \
+                (A2) = (A2) * r + f0 * v0.z + f1 * v1.z + f2 * v2.z + f3 * v3.z; \
+                (A3) = (A3) * r + f0 * v0.w + f1 * v1.w + f2 * v2.w + f3 * v3.w; \
+                (MM) = mn; \
+            } while (0)
+            G3FU(qv0, m0, l0, a00, a01, a02, a03);
+            G3FU(qv1, m1, l1, a10, a11, a12, a13);
+            G3FU(qv2, m2, l2, a20, a21, a22, a23);
+#undef G3FU
+        }
+        if (lane == 0) {
+            pm[wid][0] = m0; pl[wid][0] = l0;
+            pm[wid][1] = m1; pl[wid][1] = l1;
+            pm[wid][2] = m2; pl[wid][2] = l2;
+        }
+        pa[wid][0][lane * 4 + 0] = a00; pa[wid][0][lane * 4 + 1] = a01;
+        pa[wid][0][lane * 4 + 2] = a02; pa[wid][0][lane * 4 + 3] = a03;
+        pa[wid][1][lane * 4 + 0] = a10; pa[wid][1][lane * 4 + 1] = a11;
+        pa[wid][1][lane * 4 + 2] = a12; pa[wid][1][lane * 4 + 3] = a13;
+        pa[wid][2][lane * 4 + 0] = a20; pa[wid][2][lane * 4 + 1] = a21;
+        pa[wid][2][lane * 4 + 2] = a22; pa[wid][2][lane * 4 + 3] = a23;
+        __syncthreads();
+        if (tid < 128) {
+            for (int g = 0; g < 3; g++) {
+                float M = -INFINITY;
+                for (int w = 0; w < nwarp; w++)
+                    if (pl[w][g] > 0.0f && pm[w][g] > M) M = pm[w][g];
+                float acc = 0.0f, L = 0.0f;
+                for (int w = 0; w < nwarp; w++) {
+                    if (pl[w][g] <= 0.0f) continue;
+                    float r = g3_expf(pm[w][g] - M);
+                    acc += r * pa[w][g][tid];
+                    L += r * pl[w][g];
+                }
+                float *po = part + (size_t)(kvh * nsplit + sp) * 3 * 130 + g * 130;
+                if (tid == 0) { po[0] = M; po[1] = L; }
+                po[2 + tid] = acc;
+            }
+        }
+    }
+    __syncthreads();
+    if (blockIdx.x == 0) {
+        if (tid == 0) { __threadfence(); ((volatile int *)bar)[0] = gen; }
+        for (int _i = tid; _i < (int)gridDim.x; _i += (int)blockDim.x) {
+            volatile int *_fl = (volatile int *)(bar + _i * 32);
+            while (*_fl < gen) { asm volatile("s_sleep 64;"); }
+        }
+        __syncthreads();
+        if (tid == 0) __threadfence();
+        __syncthreads();
+        for (int _i = tid; _i < (int)gridDim.x; _i += (int)blockDim.x)
+            ((volatile int *)(bar + _i * 32))[1] = gen;
+    } else if (tid == 0) {
+        __threadfence();
+        ((volatile int *)(bar + blockIdx.x * 32))[0] = gen;
+        volatile int *_rl = (volatile int *)(bar + blockIdx.x * 32 + 1);
+        while (*_rl < gen) { asm volatile("s_sleep 64;"); }
+        __threadfence();
+    }
+    __syncthreads();
+    if ((int)blockIdx.x < heads && tid < 128) {
+        int h = (int)blockIdx.x;
+        int hv = h / 3;
+        int g = h - hv * 3;
+        float M = -INFINITY;
+        for (int s = 0; s < nsplit; s++) {
+            const float *po = part + (size_t)(hv * nsplit + s) * 3 * 130 + g * 130;
+            if (po[1] > 0.0f && po[0] > M) M = po[0];
+        }
+        float acc = 0.0f, L = 0.0f;
+        for (int s = 0; s < nsplit; s++) {
+            const float *po = part + (size_t)(hv * nsplit + s) * 3 * 130 + g * 130;
+            if (po[1] <= 0.0f) continue;
+            float r = g3_expf(po[0] - M);
+            acc += r * po[2 + tid];
+            L += r * po[1];
+        }
+        out[h * 128 + tid] = acc / L;
+    }
+}
+
+/* Low-register GQA3 hd=128 fused attention: 1 position per warp iteration to
+ * fit 64 VGPRs, allowing 64x512 blocks (2/CU) with resident grid barrier. */
+__global__ void __attribute__((amdgpu_num_vgpr(64)))
+attention_decode_gqa3_h128_fused1(
+    const float *q, const float *K, const float *V, float *part, float *out,
+    int heads, int kv_heads, int hd, int plen, float scale, int nsplit,
+    int khalf, int *bar, int gen)
+{
+    __shared__ __align__(16) float qh[3][128];
+    __shared__ float pm[16][3], pl[16][3];
+    __shared__ float pa[16][3][128];
+    int blk = (int)blockIdx.x;
+    int kvh = blk / nsplit;
+    int sp = blk - kvh * nsplit;
+    int tid = (int)threadIdx.x;
+    int wid = tid >> 5, lane = tid & 31;
+    int nwarp = (int)(blockDim.x >> 5);
+    if (kvh < kv_heads) {
+        for (int g = 0; g < 3; g++) {
+            int h = kvh * 3 + g;
+            for (int d = tid; d < 128; d += (int)blockDim.x)
+                qh[g][d] = q[h * hd + d];
+        }
+        __syncthreads();
+        float4 qv0 = ((const float4 *)qh[0])[lane];
+        float4 qv1 = ((const float4 *)qh[1])[lane];
+        float4 qv2 = ((const float4 *)qh[2])[lane];
+        float m0 = -INFINITY, m1 = m0, m2 = m0;
+        float l0 = 0.0f, l1 = 0.0f, l2 = 0.0f;
+        float a00 = 0, a01 = 0, a02 = 0, a03 = 0;
+        float a10 = 0, a11 = 0, a12 = 0, a13 = 0;
+        float a20 = 0, a21 = 0, a22 = 0, a23 = 0;
+        int chunk = (plen + nsplit - 1) / nsplit;
+        int p_lo = sp * chunk;
+        int p_hi = p_lo + chunk;
+        if (p_hi > plen) p_hi = plen;
+        size_t kvo = (size_t)kvh * hd;
+        size_t row = (size_t)kv_heads * hd;
+        for (int p = p_lo + wid; p < p_hi; p += nwarp) {
+            float4 k0 = g3_ld4(K, kvo, (size_t)p * row, lane, khalf);
+            float4 v0 = g3_ld4(V, kvo, (size_t)p * row, lane, khalf);
+#define G3U1(QQ, MM, LL, A0, A1, A2, A3) do { \
+                float s = g3_wsum(k0.x * (QQ).x + k0.y * (QQ).y + k0.z * (QQ).z + k0.w * (QQ).w) * scale; \
+                float mn = fmaxf((MM), s); \
+                float r = g3_expf((MM) - mn); \
+                float e = g3_expf(s - mn); \
+                (LL) = (LL) * r + e; \
+                (A0) = (A0) * r + e * v0.x; \
+                (A1) = (A1) * r + e * v0.y; \
+                (A2) = (A2) * r + e * v0.z; \
+                (A3) = (A3) * r + e * v0.w; \
+                (MM) = mn; \
+            } while (0)
+            G3U1(qv0, m0, l0, a00, a01, a02, a03);
+            G3U1(qv1, m1, l1, a10, a11, a12, a13);
+            G3U1(qv2, m2, l2, a20, a21, a22, a23);
+#undef G3U1
+        }
+        if (lane == 0) {
+            pm[wid][0] = m0; pl[wid][0] = l0;
+            pm[wid][1] = m1; pl[wid][1] = l1;
+            pm[wid][2] = m2; pl[wid][2] = l2;
+        }
+        pa[wid][0][lane * 4 + 0] = a00; pa[wid][0][lane * 4 + 1] = a01;
+        pa[wid][0][lane * 4 + 2] = a02; pa[wid][0][lane * 4 + 3] = a03;
+        pa[wid][1][lane * 4 + 0] = a10; pa[wid][1][lane * 4 + 1] = a11;
+        pa[wid][1][lane * 4 + 2] = a12; pa[wid][1][lane * 4 + 3] = a13;
+        pa[wid][2][lane * 4 + 0] = a20; pa[wid][2][lane * 4 + 1] = a21;
+        pa[wid][2][lane * 4 + 2] = a22; pa[wid][2][lane * 4 + 3] = a23;
+        __syncthreads();
+        if (tid < 128) {
+            for (int g = 0; g < 3; g++) {
+                float M = -INFINITY;
+                for (int w = 0; w < nwarp; w++)
+                    if (pl[w][g] > 0.0f && pm[w][g] > M) M = pm[w][g];
+                float acc = 0.0f, L = 0.0f;
+                for (int w = 0; w < nwarp; w++) {
+                    if (pl[w][g] <= 0.0f) continue;
+                    float r = g3_expf(pm[w][g] - M);
+                    acc += r * pa[w][g][tid];
+                    L += r * pl[w][g];
+                }
+                float *po = part + (size_t)(kvh * nsplit + sp) * 3 * 130 + g * 130;
+                if (tid == 0) { po[0] = M; po[1] = L; }
+                po[2 + tid] = acc;
+            }
+        }
+    }
+    __syncthreads();
+    if (blockIdx.x == 0) {
+        if (tid == 0) { __threadfence(); ((volatile int *)bar)[0] = gen; }
+        for (int _i = tid; _i < (int)gridDim.x; _i += (int)blockDim.x) {
+            volatile int *_fl = (volatile int *)(bar + _i * 32);
+            while (*_fl < gen) { asm volatile("s_sleep 64;"); }
+        }
+        __syncthreads();
+        if (tid == 0) __threadfence();
+        __syncthreads();
+        for (int _i = tid; _i < (int)gridDim.x; _i += (int)blockDim.x)
+            ((volatile int *)(bar + _i * 32))[1] = gen;
+    } else if (tid == 0) {
+        __threadfence();
+        ((volatile int *)(bar + blockIdx.x * 32))[0] = gen;
+        volatile int *_rl = (volatile int *)(bar + blockIdx.x * 32 + 1);
+        while (*_rl < gen) { asm volatile("s_sleep 64;"); }
+        __threadfence();
+    }
+    __syncthreads();
+    if ((int)blockIdx.x < heads && tid < 128) {
+        int h = (int)blockIdx.x;
+        int hv = h / 3;
+        int g = h - hv * 3;
+        float M = -INFINITY;
+        for (int s = 0; s < nsplit; s++) {
+            const float *po = part + (size_t)(hv * nsplit + s) * 3 * 130 + g * 130;
+            if (po[1] > 0.0f && po[0] > M) M = po[0];
+        }
+        float acc = 0.0f, L = 0.0f;
+        for (int s = 0; s < nsplit; s++) {
+            const float *po = part + (size_t)(hv * nsplit + s) * 3 * 130 + g * 130;
+            if (po[1] <= 0.0f) continue;
+            float r = g3_expf(po[0] - M);
+            acc += r * po[2 + tid];
+            L += r * po[1];
+        }
+        out[h * 128 + tid] = acc / L;
+    }
+}
+
+__global__ void __attribute__((amdgpu_num_vgpr(64)))
+attention_decode_gqa3_h128_fused2(
+    const float *q, const float *K, const float *V, float *part, float *out,
+    int heads, int kv_heads, int hd, int plen, float scale, int nsplit,
+    int khalf, int *bar, int gen)
+{
+    __shared__ __align__(16) float qh[3][128];
+    __shared__ float pm[16][3], pl[16][3];
+    __shared__ float pa[16][3][128];
+    int blk = (int)blockIdx.x;
+    int kvh = blk / nsplit;
+    int sp = blk - kvh * nsplit;
+    int tid = (int)threadIdx.x;
+    int wid = tid >> 5, lane = tid & 31;
+    int nwarp = (int)(blockDim.x >> 5);
+    if (kvh < kv_heads) {
+        for (int g = 0; g < 3; g++) {
+            int h = kvh * 3 + g;
+            for (int d = tid; d < 128; d += (int)blockDim.x)
+                qh[g][d] = q[h * hd + d];
+        }
+        __syncthreads();
+        float m0 = -INFINITY, m1 = m0, m2 = m0;
+        float l0 = 0.0f, l1 = 0.0f, l2 = 0.0f;
+        float a00 = 0, a01 = 0, a02 = 0, a03 = 0;
+        float a10 = 0, a11 = 0, a12 = 0, a13 = 0;
+        float a20 = 0, a21 = 0, a22 = 0, a23 = 0;
+        int chunk = (plen + nsplit - 1) / nsplit;
+        int p_lo = sp * chunk;
+        int p_hi = p_lo + chunk;
+        if (p_hi > plen) p_hi = plen;
+        size_t kvo = (size_t)kvh * hd;
+        size_t row = (size_t)kv_heads * hd;
+        for (int p = p_lo + wid; p < p_hi; p += 2 * nwarp) {
+            int p1 = p + nwarp;
+            int e1 = p1 < p_hi;
+            float4 k0 = g3_ld4(K, kvo, (size_t)p * row, lane, khalf);
+            float4 v0 = g3_ld4(V, kvo, (size_t)p * row, lane, khalf);
+            float4 k1 = make_float4(0, 0, 0, 0), v1 = k1;
+            if (e1) {
+                k1 = g3_ld4(K, kvo, (size_t)p1 * row, lane, khalf);
+                v1 = g3_ld4(V, kvo, (size_t)p1 * row, lane, khalf);
+            }
+#define G3U2(GQ, MM, LL, A0, A1, A2, A3) do { \
+                float4 QQ = ((const float4 *)qh[(GQ)])[lane]; \
+                float s0 = g3_wsum(k0.x * QQ.x + k0.y * QQ.y + k0.z * QQ.z + k0.w * QQ.w) * scale; \
+                float s1 = g3_wsum(k1.x * QQ.x + k1.y * QQ.y + k1.z * QQ.z + k1.w * QQ.w) * scale; \
+                if (!e1) s1 = -INFINITY; \
+                float mn = fmaxf(fmaxf((MM), s0), s1); \
+                float r = g3_expf((MM) - mn); \
+                float f0 = g3_expf(s0 - mn); \
+                float f1 = e1 ? g3_expf(s1 - mn) : 0.0f; \
+                (LL) = (LL) * r + f0 + f1; \
+                (A0) = (A0) * r + f0 * v0.x + f1 * v1.x; \
+                (A1) = (A1) * r + f0 * v0.y + f1 * v1.y; \
+                (A2) = (A2) * r + f0 * v0.z + f1 * v1.z; \
+                (A3) = (A3) * r + f0 * v0.w + f1 * v1.w; \
+                (MM) = mn; \
+            } while (0)
+            G3U2(0, m0, l0, a00, a01, a02, a03);
+            G3U2(1, m1, l1, a10, a11, a12, a13);
+            G3U2(2, m2, l2, a20, a21, a22, a23);
+#undef G3U2
+        }
+        if (lane == 0) {
+            pm[wid][0] = m0; pl[wid][0] = l0;
+            pm[wid][1] = m1; pl[wid][1] = l1;
+            pm[wid][2] = m2; pl[wid][2] = l2;
+        }
+        pa[wid][0][lane * 4 + 0] = a00; pa[wid][0][lane * 4 + 1] = a01;
+        pa[wid][0][lane * 4 + 2] = a02; pa[wid][0][lane * 4 + 3] = a03;
+        pa[wid][1][lane * 4 + 0] = a10; pa[wid][1][lane * 4 + 1] = a11;
+        pa[wid][1][lane * 4 + 2] = a12; pa[wid][1][lane * 4 + 3] = a13;
+        pa[wid][2][lane * 4 + 0] = a20; pa[wid][2][lane * 4 + 1] = a21;
+        pa[wid][2][lane * 4 + 2] = a22; pa[wid][2][lane * 4 + 3] = a23;
+        __syncthreads();
+        if (tid < 128) {
+            for (int g = 0; g < 3; g++) {
+                float M = -INFINITY;
+                for (int w = 0; w < nwarp; w++)
+                    if (pl[w][g] > 0.0f && pm[w][g] > M) M = pm[w][g];
+                float acc = 0.0f, L = 0.0f;
+                for (int w = 0; w < nwarp; w++) {
+                    if (pl[w][g] <= 0.0f) continue;
+                    float r = g3_expf(pm[w][g] - M);
+                    acc += r * pa[w][g][tid];
+                    L += r * pl[w][g];
+                }
+                float *po = part + (size_t)(kvh * nsplit + sp) * 3 * 130 + g * 130;
+                if (tid == 0) { po[0] = M; po[1] = L; }
+                po[2 + tid] = acc;
+            }
+        }
+    }
+    __syncthreads();
+    if (blockIdx.x == 0) {
+        if (tid == 0) { __threadfence(); ((volatile int *)bar)[0] = gen; }
+        for (int _i = tid; _i < (int)gridDim.x; _i += (int)blockDim.x) {
+            volatile int *_fl = (volatile int *)(bar + _i * 32);
+            while (*_fl < gen) { asm volatile("s_sleep 64;"); }
+        }
+        __syncthreads();
+        if (tid == 0) __threadfence();
+        __syncthreads();
+        for (int _i = tid; _i < (int)gridDim.x; _i += (int)blockDim.x)
+            ((volatile int *)(bar + _i * 32))[1] = gen;
+    } else if (tid == 0) {
+        __threadfence();
+        ((volatile int *)(bar + blockIdx.x * 32))[0] = gen;
+        volatile int *_rl = (volatile int *)(bar + blockIdx.x * 32 + 1);
+        while (*_rl < gen) { asm volatile("s_sleep 64;"); }
+        __threadfence();
+    }
+    __syncthreads();
+    if ((int)blockIdx.x < heads && tid < 128) {
+        int h = (int)blockIdx.x;
+        int hv = h / 3;
+        int g = h - hv * 3;
+        float M = -INFINITY;
+        for (int s = 0; s < nsplit; s++) {
+            const float *po = part + (size_t)(hv * nsplit + s) * 3 * 130 + g * 130;
+            if (po[1] > 0.0f && po[0] > M) M = po[0];
+        }
+        float acc = 0.0f, L = 0.0f;
+        for (int s = 0; s < nsplit; s++) {
+            const float *po = part + (size_t)(hv * nsplit + s) * 3 * 130 + g * 130;
+            if (po[1] <= 0.0f) continue;
+            float r = g3_expf(po[0] - M);
+            acc += r * po[2 + tid];
+            L += r * po[1];
+        }
+        out[h * 128 + tid] = acc / L;
+    }
+}
+
+__global__ void attention_decode_gqa3_h128_merge(
+    const float *part, float *out, int heads, int kv_heads, int nsplit)
+{
+    int h = (int)blockIdx.x;
+    int tid = (int)threadIdx.x;
+    if (h >= heads || tid >= 128) return;
+    int kvh = h / 3;
+    int g = h - kvh * 3;
+    const float *base = part + (size_t)kvh * nsplit * 3 * 130 + g * 130;
+    float M = -INFINITY;
+    for (int sp = 0; sp < nsplit; sp++) {
+        const float *po = base + (size_t)sp * 3 * 130;
+        if (po[1] > 0.0f && po[0] > M) M = po[0];
+    }
+    float acc = 0.0f, L = 0.0f;
+    for (int sp = 0; sp < nsplit; sp++) {
+        const float *po = base + (size_t)sp * 3 * 130;
+        if (po[1] <= 0.0f) continue;
+        float r = g3_expf(po[0] - M);
+        acc += r * po[2 + tid];
+        L += r * po[1];
+    }
+    out[h * 128 + tid] = acc / L;
+}
+#endif
+
+#ifdef KUDACC_AMDGPU
+/* GQA2 hd=128 single-head split-N attention: block 256 (8 warps), grid
+ * heads*nsplit, resident-grid barrier then merge. */
+__global__ void attention_decode_gqa2_h16_hsplit(
+    const float *q, const float *K, const float *V, float *out, float *part,
+    int heads, int kv_heads, int hd, int plen, float scale, int khalf,
+    int nsplit, int *bar, int gen)
+{
+    __shared__ __align__(16) float qh[128];
+    __shared__ float pm[8], pl[8];
+    __shared__ float pa[8][128];
+    int blk = (int)blockIdx.x;
+    int h = blk / nsplit;
+    int sp = blk - h * nsplit;
+    int tid = (int)threadIdx.x, wid = tid >> 5, lane = tid & 31;
+    int nwarp = (int)(blockDim.x >> 5);
+    if (h < heads) {
+        int kvh = h * kv_heads / heads;
+        int nd = hd >> 2;
+        for (int d = tid; d < hd; d += (int)blockDim.x)
+            qh[d] = q[h * hd + d];
+        __syncthreads();
+        const float4 *qh4 = (const float4 *)qh;
+        float4 q0 = qh4[lane < nd ? lane : 0];
+        int chunk = (plen + nsplit - 1) / nsplit;
+        int p_lo = sp * chunk;
+        int p_hi = p_lo + chunk;
+        if (p_hi > plen) p_hi = plen;
+        float m = -INFINITY, l = 0.0f;
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        size_t row = (size_t)kv_heads * hd;
+        size_t kvo = (size_t)kvh * hd;
+        for (int p = p_lo + wid; p < p_hi; p += 4 * nwarp) {
+            int p1 = p + nwarp, p2 = p + 2 * nwarp, p3 = p + 3 * nwarp;
+            int e1 = p1 < p_hi, e2 = p2 < p_hi, e3 = p3 < p_hi;
+            float4 k0 = g3_ld4(K, kvo, (size_t)p * row, lane, khalf);
+            float4 v0 = g3_ld4(V, kvo, (size_t)p * row, lane, khalf);
+            float4 k1 = make_float4(0, 0, 0, 0), v1 = k1, k2 = k1, v2 = k1,
+                   k3 = k1, v3 = k1;
+            if (e1) {
+                k1 = g3_ld4(K, kvo, (size_t)p1 * row, lane, khalf);
+                v1 = g3_ld4(V, kvo, (size_t)p1 * row, lane, khalf);
+            }
+            if (e2) {
+                k2 = g3_ld4(K, kvo, (size_t)p2 * row, lane, khalf);
+                v2 = g3_ld4(V, kvo, (size_t)p2 * row, lane, khalf);
+            }
+            if (e3) {
+                k3 = g3_ld4(K, kvo, (size_t)p3 * row, lane, khalf);
+                v3 = g3_ld4(V, kvo, (size_t)p3 * row, lane, khalf);
+            }
+            float s0 = g3_wsum(k0.x * q0.x + k0.y * q0.y + k0.z * q0.z + k0.w * q0.w) * scale;
+            float s1 = g3_wsum(k1.x * q0.x + k1.y * q0.y + k1.z * q0.z + k1.w * q0.w) * scale;
+            float s2 = g3_wsum(k2.x * q0.x + k2.y * q0.y + k2.z * q0.z + k2.w * q0.w) * scale;
+            float s3 = g3_wsum(k3.x * q0.x + k3.y * q0.y + k3.z * q0.z + k3.w * q0.w) * scale;
+            if (!e1) s1 = -INFINITY;
+            if (!e2) s2 = -INFINITY;
+            if (!e3) s3 = -INFINITY;
+            float mn = fmaxf(fmaxf(fmaxf(m, s0), fmaxf(s1, s2)), s3);
+            float r = g3_expf(m - mn);
+            float f0 = g3_expf(s0 - mn);
+            float f1 = e1 ? g3_expf(s1 - mn) : 0.0f;
+            float f2 = e2 ? g3_expf(s2 - mn) : 0.0f;
+            float f3 = e3 ? g3_expf(s3 - mn) : 0.0f;
+            l = l * r + f0 + f1 + f2 + f3;
+            a0 = a0 * r + f0 * v0.x + f1 * v1.x + f2 * v2.x + f3 * v3.x;
+            a1 = a1 * r + f0 * v0.y + f1 * v1.y + f2 * v2.y + f3 * v3.y;
+            a2 = a2 * r + f0 * v0.z + f1 * v1.z + f2 * v2.z + f3 * v3.z;
+            a3 = a3 * r + f0 * v0.w + f1 * v1.w + f2 * v2.w + f3 * v3.w;
+            m = mn;
+        }
+        if (lane == 0) { pm[wid] = m; pl[wid] = l; }
+        pa[wid][lane * 4 + 0] = a0;
+        pa[wid][lane * 4 + 1] = a1;
+        pa[wid][lane * 4 + 2] = a2;
+        pa[wid][lane * 4 + 3] = a3;
+        __syncthreads();
+        if (tid < 128) {
+            float M = -INFINITY;
+            for (int w = 0; w < nwarp; w++)
+                if (pl[w] > 0.0f && pm[w] > M) M = pm[w];
+            float acc = 0.0f, L = 0.0f;
+            for (int w = 0; w < nwarp; w++) {
+                if (pl[w] <= 0.0f) continue;
+                float r = g3_expf(pm[w] - M);
+                acc += r * pa[w][tid];
+                L += r * pl[w];
+            }
+            float *po = part + ((size_t)h * nsplit + sp) * 130u;
+            if (tid == 0) { po[0] = M; po[1] = L; }
+            po[2 + tid] = acc;
+        }
+    }
+    __syncthreads();
+    if (blockIdx.x == 0) {
+        if (tid == 0) { __threadfence(); ((volatile int *)bar)[0] = gen; }
+        for (int _i = tid; _i < (int)gridDim.x; _i += (int)blockDim.x) {
+            volatile int *_fl = (volatile int *)(bar + _i * 32);
+            while (*_fl < gen) { asm volatile("s_sleep 32;"); }
+        }
+        __syncthreads();
+        if (tid == 0) __threadfence();
+        __syncthreads();
+        for (int _i = tid; _i < (int)gridDim.x; _i += (int)blockDim.x)
+            ((volatile int *)(bar + _i * 32))[1] = gen;
+    } else if (tid == 0) {
+        __threadfence();
+        ((volatile int *)(bar + blockIdx.x * 32))[0] = gen;
+        volatile int *_rl = (volatile int *)(bar + blockIdx.x * 32 + 1);
+        while (*_rl < gen) { asm volatile("s_sleep 32;"); }
+        __threadfence();
+    }
+    __syncthreads();
+    if (sp == 0 && h < heads && tid < 128) {
+        float M = -INFINITY;
+        for (int s = 0; s < nsplit; s++) {
+            const float *po = part + ((size_t)h * nsplit + s) * 130u;
+            if (po[1] > 0.0f && po[0] > M) M = po[0];
+        }
+        float acc = 0.0f, L = 0.0f;
+        for (int s = 0; s < nsplit; s++) {
+            const float *po = part + ((size_t)h * nsplit + s) * 130u;
+            if (po[1] <= 0.0f) continue;
+            float r = g3_expf(po[0] - M);
+            acc += r * po[2 + tid];
+            L += r * po[1];
+        }
+        out[h * 128 + tid] = acc / L;
+    }
+}
+
+/* GQA2 hd=128 single-head split-2 attention with in-kernel merge barrier:
+ * grid = heads * 2 blocks of 512 threads. */
+__global__ void attention_decode_gqa2_h16_split2(
+    const float *q, const float *K, const float *V, float *out, float *part,
+    int heads, int kv_heads, int hd, int plen, float scale, int khalf,
+    int *bar, int gen)
+{
+    __shared__ __align__(16) float qh[128];
+    __shared__ float pm[16], pl[16];
+    __shared__ float pa[16][128];
+    int blk = (int)blockIdx.x;
+    int h = blk >> 1;
+    int sp = blk & 1;
+    int tid = (int)threadIdx.x, wid = tid >> 5, lane = tid & 31;
+    int nwarp = (int)(blockDim.x >> 5);
+    if (h < heads) {
+        int kvh = h * kv_heads / heads;
+        int nd = hd >> 2;
+        for (int d = tid; d < hd; d += (int)blockDim.x)
+            qh[d] = q[h * hd + d];
+        __syncthreads();
+        const float4 *qh4 = (const float4 *)qh;
+        float4 q0 = qh4[lane < nd ? lane : 0];
+        int chunk = (plen + 1) >> 1;
+        int p_lo = sp * chunk;
+        int p_hi = p_lo + chunk;
+        if (p_hi > plen) p_hi = plen;
+        float m = -INFINITY, l = 0.0f;
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        size_t row = (size_t)kv_heads * hd;
+        size_t kvo = (size_t)kvh * hd;
+        for (int p = p_lo + wid; p < p_hi; p += 4 * nwarp) {
+            int p1 = p + nwarp, p2 = p + 2 * nwarp, p3 = p + 3 * nwarp;
+            int e1 = p1 < p_hi, e2 = p2 < p_hi, e3 = p3 < p_hi;
+            float4 k0 = g3_ld4(K, kvo, (size_t)p * row, lane, khalf);
+            float4 v0 = g3_ld4(V, kvo, (size_t)p * row, lane, khalf);
+            float4 k1 = make_float4(0, 0, 0, 0), v1 = k1, k2 = k1, v2 = k1,
+                   k3 = k1, v3 = k1;
+            if (e1) {
+                k1 = g3_ld4(K, kvo, (size_t)p1 * row, lane, khalf);
+                v1 = g3_ld4(V, kvo, (size_t)p1 * row, lane, khalf);
+            }
+            if (e2) {
+                k2 = g3_ld4(K, kvo, (size_t)p2 * row, lane, khalf);
+                v2 = g3_ld4(V, kvo, (size_t)p2 * row, lane, khalf);
+            }
+            if (e3) {
+                k3 = g3_ld4(K, kvo, (size_t)p3 * row, lane, khalf);
+                v3 = g3_ld4(V, kvo, (size_t)p3 * row, lane, khalf);
+            }
+            float s0 = g3_wsum(k0.x * q0.x + k0.y * q0.y + k0.z * q0.z + k0.w * q0.w) * scale;
+            float s1 = g3_wsum(k1.x * q0.x + k1.y * q0.y + k1.z * q0.z + k1.w * q0.w) * scale;
+            float s2 = g3_wsum(k2.x * q0.x + k2.y * q0.y + k2.z * q0.z + k2.w * q0.w) * scale;
+            float s3 = g3_wsum(k3.x * q0.x + k3.y * q0.y + k3.z * q0.z + k3.w * q0.w) * scale;
+            if (!e1) s1 = -INFINITY;
+            if (!e2) s2 = -INFINITY;
+            if (!e3) s3 = -INFINITY;
+            float mn = fmaxf(fmaxf(fmaxf(m, s0), fmaxf(s1, s2)), s3);
+            float r = g3_expf(m - mn);
+            float f0 = g3_expf(s0 - mn);
+            float f1 = e1 ? g3_expf(s1 - mn) : 0.0f;
+            float f2 = e2 ? g3_expf(s2 - mn) : 0.0f;
+            float f3 = e3 ? g3_expf(s3 - mn) : 0.0f;
+            l = l * r + f0 + f1 + f2 + f3;
+            a0 = a0 * r + f0 * v0.x + f1 * v1.x + f2 * v2.x + f3 * v3.x;
+            a1 = a1 * r + f0 * v0.y + f1 * v1.y + f2 * v2.y + f3 * v3.y;
+            a2 = a2 * r + f0 * v0.z + f1 * v1.z + f2 * v2.z + f3 * v3.z;
+            a3 = a3 * r + f0 * v0.w + f1 * v1.w + f2 * v2.w + f3 * v3.w;
+            m = mn;
+        }
+        if (lane == 0) { pm[wid] = m; pl[wid] = l; }
+        pa[wid][lane * 4 + 0] = a0;
+        pa[wid][lane * 4 + 1] = a1;
+        pa[wid][lane * 4 + 2] = a2;
+        pa[wid][lane * 4 + 3] = a3;
+        __syncthreads();
+        if (tid < 128) {
+            float M = -INFINITY;
+            for (int w = 0; w < nwarp; w++)
+                if (pl[w] > 0.0f && pm[w] > M) M = pm[w];
+            float acc = 0.0f, L = 0.0f;
+            for (int w = 0; w < nwarp; w++) {
+                if (pl[w] <= 0.0f) continue;
+                float r = g3_expf(pm[w] - M);
+                acc += r * pa[w][tid];
+                L += r * pl[w];
+            }
+            float *po = part + (size_t)h * 2u * 130u + sp * 130u;
+            if (tid == 0) { po[0] = M; po[1] = L; }
+            po[2 + tid] = acc;
+        }
+    }
+    __syncthreads();
+    if (blockIdx.x == 0) {
+        if (tid == 0) { __threadfence(); ((volatile int *)bar)[0] = gen; }
+        for (int _i = tid; _i < (int)gridDim.x; _i += (int)blockDim.x) {
+            volatile int *_fl = (volatile int *)(bar + _i * 32);
+            while (*_fl < gen) { asm volatile("s_sleep 64;"); }
+        }
+        __syncthreads();
+        if (tid == 0) __threadfence();
+        __syncthreads();
+        for (int _i = tid; _i < (int)gridDim.x; _i += (int)blockDim.x)
+            ((volatile int *)(bar + _i * 32))[1] = gen;
+    } else if (tid == 0) {
+        __threadfence();
+        ((volatile int *)(bar + blockIdx.x * 32))[0] = gen;
+        volatile int *_rl = (volatile int *)(bar + blockIdx.x * 32 + 1);
+        while (*_rl < gen) { asm volatile("s_sleep 64;"); }
+        __threadfence();
+    }
+    __syncthreads();
+    if ((blk & 1) == 0 && h < heads && tid < 128) {
+        const float *pa0 = part + (size_t)h * 2u * 130u;
+        const float *pa1 = pa0 + 130u;
+        float M = -INFINITY;
+        if (pa0[1] > 0.0f) M = pa0[0];
+        if (pa1[1] > 0.0f && pa1[0] > M) M = pa1[0];
+        float acc = 0.0f, L = 0.0f;
+        if (pa0[1] > 0.0f) {
+            float r = g3_expf(pa0[0] - M);
+            acc += r * pa0[2 + tid];
+            L += r * pa0[1];
+        }
+        if (pa1[1] > 0.0f) {
+            float r = g3_expf(pa1[0] - M);
+            acc += r * pa1[2 + tid];
+            L += r * pa1[1];
+        }
+        out[h * 128 + tid] = acc / L;
+    }
 }
 #endif
 

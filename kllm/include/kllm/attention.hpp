@@ -153,6 +153,10 @@ class AttnLayer {
   // the output projection + HC combine back into the stream. Returns false
   // before touching state when the backend cannot take this path.
   bool forward_v3(Backend& be, float* res_dev, AttnState& st, uint32_t pos) const;
+  // K-token batched verify: batched projections + per-token host attention step
+  // (identical numerics to forward_v3) + batched output projection.
+  bool forward_v3_batch(Backend& be, float* res_batch, AttnState& st, uint32_t pos0,
+                        uint32_t k_tokens, uint64_t res_stride_floats) const;
 
   // Windowed projections; packed KV retains single-token K/V arithmetic.
   // Returns null when the layer cannot take the device path for every token in
@@ -165,6 +169,8 @@ class AttnLayer {
   struct Scratch {
     const Backend* be = nullptr;
     std::unique_ptr<Buffer> idx_k, idx_q, q, k, v, attn;
+    // K-token batched verify buffers (token-major).
+    std::unique_ptr<Buffer> bq4, bk4, bv4, bik4, biq4;
     std::unique_ptr<Buffer> dx, ax;
     // Only the device path uses these: the normed q, its gate, the normed
     // indexer query, and the four norm vectors uploaded once.
@@ -191,6 +197,10 @@ class AttnLayer {
                                uint32_t n_cells, uint32_t& n_sel,
                                bool paged_device = false) const;
 
+  void host_step_v3(Backend& be, AttnState& st, Scratch& s, uint32_t pos,
+                    std::vector<float>& kraw, std::vector<float>& qidx,
+                    std::vector<float>& qfull, std::vector<float>& kcur,
+                    std::vector<float>& vcur, std::vector<float>& ax_out) const;
   AttnConfig cfg_;
   uint32_t layer_ = 0;
   uint32_t kpool_ = 0;

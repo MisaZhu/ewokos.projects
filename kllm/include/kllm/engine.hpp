@@ -17,6 +17,7 @@
 #include "kllm/gguf.hpp"
 #include "kllm/hc.hpp"
 #include "kllm/moe.hpp"
+#include "kllm/mtp.hpp"
 #include "kllm/ple.hpp"
 #include "kllm/prefetch.hpp"
 #include "kllm/tensor_cache.hpp"
@@ -258,7 +259,30 @@ class Engine {
   // mixers, the attention blocks and the mixture stay per token: they either
   // carry state that has to advance in order, or they are not where the time
   // goes. Must be called with tokens in order, like decode().
-  void decode_batch(Backend& be, const uint32_t* tokens, uint32_t n_tokens, float* logits);
+  void decode_batch(Backend& be, const uint32_t* tokens, uint32_t n_tokens, float* logits,
+                    bool per_token = false, float* hidden_out = nullptr);
+
+  // K-token batched verify on the musa v3 CDM path (K<=4): dense kernels are
+  // weight-shared across the tokens, attention still runs per token.
+  void decode_batch_v3(Backend& be, const uint32_t* tokens, uint32_t n_tokens,
+                       float* logits, float* hidden_out);
+
+  // Commits the first accepted+1 tokens of the last decode_batch_v3 call
+  // (zero-copy: dn state slots + attn KV length + PLE state).
+  void commit_batch_verify(uint32_t accepted);
+
+  // Batched-verify rollback: snapshot the recurrent DN state, attention KV
+  // length and position before a speculative batch, then restore to replay only
+  // the accepted prefix.
+  struct VerifySnapshot {
+    std::vector<std::vector<float>> dn_conv, dn_ssm;
+    std::vector<uint32_t> attn_nkv, attn_first;
+    std::vector<float> ple_conv;
+    std::vector<int32_t> ple_hist;
+    uint32_t pos = 0;
+  };
+  void save_verify_state(VerifySnapshot& s) const;
+  void restore_verify_state(const VerifySnapshot& s);
 
   // Leaves the output head out of decode(): the token still advances every
   // recurrent state, but no logits are produced. Prompt tokens use this,
@@ -291,6 +315,16 @@ class Engine {
   // most rather than the lowest ids.
   uint64_t preload_experts();
   void enable_routed_q4_gpu(Backend& be);
+
+  // Builds the model's built-in MTP (nextn) block on top of the decode layers.
+  // No-op when the checkpoint has no nextn block. The block runs the generic
+  // host-capable path and carries its own attention KV.
+  void enable_mtp();
+  // Repack blk.40 (Q5_K attention -> Q8_0, Q5_K routed experts, Q5_K shared ->
+  // Q8_0) and append it to the v3 CDM pipeline so the MTP block runs on the same
+  // device path as the trunk. No-op without a ready v3 backend or nextn block.
+  void setup_mtp_v3(Backend& be);
+  MtpBlock* mtp() { return mtp_.get(); }
 
   // The expert pack the routed weights come from, or nullptr when the engine
   // reads them out of the GGUF shards.
@@ -389,8 +423,16 @@ class Engine {
   PleConfig ple_cfg_;
   std::unique_ptr<TokenEmbedding> emb_;
   std::unique_ptr<OutputHead> head_;
+  std::unique_ptr<MtpBlock> mtp_;
   std::unique_ptr<Buffer> v3_logits_;
   std::vector<std::vector<uint32_t>> v3_slot_offs_;
+  // Repacked blk.40 weights owned for the lifetime of the v3 MTP layer.
+  std::unique_ptr<Buffer> mtp_v3_attn_q_, mtp_v3_attn_k_, mtp_v3_attn_v_, mtp_v3_attn_o_;
+  std::unique_ptr<Buffer> mtp_v3_attn_hc_down_, mtp_v3_attn_hc_up_;
+  std::unique_ptr<Buffer> mtp_v3_ffn_hc_down_, mtp_v3_ffn_hc_up_;
+  std::unique_ptr<Buffer> mtp_v3_experts_, mtp_v3_sh_gate_, mtp_v3_sh_up_, mtp_v3_sh_down_;
+  std::vector<uint32_t> mtp_v3_offsets_;
+  bool mtp_v3_done_ = false;
   uint32_t n_layer_ = 0;
   std::vector<bool> routed_q4_candidate_;
   std::vector<bool> routed_q4_active_;
@@ -460,6 +502,15 @@ class Engine {
   std::unique_ptr<Buffer> res_batch_;
   const Backend* res_batch_be_ = nullptr;
   uint32_t res_batch_cap_ = 0;
+  std::unique_ptr<Buffer> v3b_logits_;
+  const Backend* v3b_logits_be_ = nullptr;
+  uint32_t v3b_logits_cap_ = 0;
+  Backend* batch_be_ = nullptr;
+  bool batch_pending_ = false;
+  uint32_t batch_base_pos_ = 0;
+  std::vector<uint32_t> batch_base_nkv_;
+  std::vector<std::vector<float>> batch_ple_conv_;
+  std::vector<std::vector<int32_t>> batch_ple_hist_;
   std::unique_ptr<Buffer> res_norm_batch_dev_;
   const Backend* res_norm_batch_be_ = nullptr;
   uint32_t res_norm_batch_cap_ = 0;

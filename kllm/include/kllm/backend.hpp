@@ -10,6 +10,7 @@
 #include "kllm/gguf.hpp"
 
 namespace kllm {
+struct MusaV3Layer;
 
 enum class DeviceKind { Cpu, Kuda, Cuda, Metal, Vulkan };
 
@@ -153,6 +154,14 @@ class Backend {
                               size_t logical_bytes) {
     (void)data; (void)type; (void)rows; (void)cols; (void)logical_bytes;
   }
+  // Dequantize a Q5_K weight to F32 and re-quantize to packed Q8_0 so the v3
+  // attention path (which requires packed Q8_0) can run the MTP block. Returns
+  // null when unsupported. The source bytes are the raw Q5_K tensor.
+  virtual std::unique_ptr<Buffer> repack_q5_to_q8(const void* src, uint64_t rows,
+                                                  uint64_t cols) {
+    (void)src; (void)rows; (void)cols;
+    return nullptr;
+  }
   virtual bool unpack_weight_row(GGMLType type, const void* packed, uint32_t row,
                                  float* out, uint32_t k) const {
     (void)type; (void)packed; (void)row; (void)out; (void)k;
@@ -211,6 +220,7 @@ class Backend {
   }
   virtual void prefill_reserve_scratch(size_t /*wh_bytes*/, size_t /*split_bytes*/) {}
   virtual bool prefill_gate_up_pair(GGMLType /*type*/, const void* /*wg*/, const void* /*wu*/, const void* /*x*/, void* /*yg*/, void* /*yu*/, uint64_t /*rows*/, uint64_t /*cols*/, uint32_t /*n_tokens*/) { return false; }
+  virtual bool prefill_gate_up_pair_silu(GGMLType /*type*/, const void* /*wg*/, const void* /*wu*/, const void* /*x*/, void* /*h_packed*/, uint64_t /*rows*/, uint64_t /*cols*/, uint32_t /*n_tokens*/) { return false; }
   virtual bool prefill_packed_weights() const { return false; }
   virtual bool prefill_gemm(GGMLType type, const void* w, const void* x, void* y,
                             uint64_t rows, uint64_t cols, uint32_t n_tokens) {
@@ -502,6 +512,55 @@ class Backend {
     (void)layer; (void)res_dev; (void)ax_host;
     return false;
   }
+  virtual bool musa_v3_attn_project_batch(uint32_t layer, const float* res_batch,
+                                          uint32_t k_tokens, void* q_batch, void* k_batch,
+                                          void* v_batch, void* idx_k_batch,
+                                          void* idx_q_batch) {
+    (void)layer; (void)res_batch; (void)k_tokens; (void)q_batch; (void)k_batch;
+    (void)v_batch; (void)idx_k_batch; (void)idx_q_batch;
+    return false;
+  }
+  virtual bool musa_v3_attn_out_batch(uint32_t layer, float* res_batch,
+                                      const float* const* ax_hosts, uint32_t k_tokens) {
+    (void)layer; (void)res_batch; (void)ax_hosts; (void)k_tokens;
+    return false;
+  }
+  // Append one layer to the v3 CDM pipeline (used to add the MTP block as layer
+  // n_layer so its attention/MoE run on the same device path as the trunk).
+  virtual bool musa_v3_append_layer(const MusaV3Layer& layer) {
+    (void)layer;
+    return false;
+  }
+  // Run the MoE half (HC(ffn) mix + router + experts + shared + HC combine) of one
+  // appended v3 layer into res_dev and flush. Used by the MTP block so its MoE
+  // runs on the same device path as the trunk.
+  virtual bool musa_v3_moe(uint32_t layer, float* res_dev) {
+    (void)layer; (void)res_dev;
+    return false;
+  }
+  // ---- K-token batched verify (musa v3 CDM, K<=4) ----
+  // res_batch: K token residuals laid out token-major (hc*n_embd floats each,
+  // contiguous). Attention layers are still driven per token by the caller via
+  // forward_v3; the dense dn/moe/head kernels are weight-shared across tokens.
+  virtual bool musa_v3_batch_begin() { return true; }
+  virtual bool musa_v3_batch_dn(uint32_t layer, float* res_batch, uint32_t k_tokens) {
+    (void)layer; (void)res_batch; (void)k_tokens;
+    return false;
+  }
+  virtual bool musa_v3_batch_moe(uint32_t layer, float* res_batch, uint32_t k_tokens) {
+    (void)layer; (void)res_batch; (void)k_tokens;
+    return false;
+  }
+  virtual bool musa_v3_batch_head(float* res_batch, uint32_t k_tokens, float* logits_batch) {
+    (void)res_batch; (void)k_tokens; (void)logits_batch;
+    return false;
+  }
+  virtual bool musa_v3_batch_end(uint32_t k_tokens) { (void)k_tokens; return true; }
+  virtual bool musa_v3_batch_commit(uint32_t tok_index) { (void)tok_index; return false; }
+  // Move the dn conv ping-pong state into its canonical buffer (parity 0) so a
+  // host snapshot can read it; and reset the descriptor parity after a restore.
+  virtual void musa_v3_normalize_dn_state() {}
+  virtual void musa_v3_reset_dn_parity() {}
   // Packed quantized Q/K/V GEMV in one launch when the backend has a
   // mixed-type kernel (e.g. Q4_K Q/K + Q6_K V). Returns false to fall back.
   virtual bool matvec_qkv_packed(const void* wq, void* yq, uint64_t nq,
@@ -552,6 +611,38 @@ class Backend {
   // by the dense decode path (residual add in o/down epilogues, RMSNorm
   // folded into the qkv and gate/up launches).
   virtual bool dense_norm_fusion() const { return false; }
+  virtual void* b16_weight(GGMLType type, const void* w, uint64_t rows,
+                           uint64_t cols) {
+    (void)type; (void)w; (void)rows; (void)cols;
+    return nullptr;
+  }
+  virtual bool matvec_qkv_norm_rope_b16(
+      GGMLType type,
+      const void* w0, void* y0, uint64_t n0,
+      const void* w1, void* y1, uint64_t n1,
+      const void* w2, void* y2, uint64_t n2,
+      const void* x, const void* gamma, void* xn_out,
+      uint64_t cols, float eps, uint32_t pos,
+      float base, const float* ff, uint32_t hd) {
+    (void)type; (void)w0; (void)y0; (void)n0; (void)w1; (void)y1; (void)n1;
+    (void)w2; (void)y2; (void)n2; (void)x; (void)gamma; (void)xn_out;
+    (void)cols; (void)eps; (void)pos; (void)base; (void)ff; (void)hd;
+    return false;
+  }
+  virtual bool matvec_add_residual_b16(GGMLType type, const void* w,
+                                       const void* x, void* res, uint64_t rows,
+                                       uint64_t cols) {
+    (void)type; (void)w; (void)x; (void)res; (void)rows; (void)cols;
+    return false;
+  }
+  virtual bool matvec_gate_silu_norm_b16(GGMLType type, const void* wg,
+                                         const void* wu, void* h, uint64_t rows,
+                                         const void* x, const void* gamma,
+                                         uint64_t cols, float eps) {
+    (void)type; (void)wg; (void)wu; (void)h; (void)rows; (void)x; (void)gamma;
+    (void)cols; (void)eps;
+    return false;
+  }
   virtual bool matvec_add_residual(GGMLType type, const void* w, const void* x,
                                    void* res, uint64_t rows, uint64_t cols) {
     (void)type; (void)w; (void)x; (void)res; (void)rows; (void)cols;
@@ -1551,6 +1642,7 @@ class Backend {
   // Requests fp16 storage for the KV cache layouts that the engine allocates.
   // Returns true when the backend has matching qkv/attention kernels.
   virtual bool set_kv_fp16(bool enable) { (void)enable; return false; }
+  virtual void set_strict_order(bool on) { (void)on; }
   virtual void set_rope_lut(const void* tab, uint32_t n_ctx, uint32_t hd) {
     (void)tab; (void)n_ctx; (void)hd;
   }

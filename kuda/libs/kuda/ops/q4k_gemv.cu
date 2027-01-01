@@ -1577,6 +1577,71 @@ __global__ void q4k_gemv(const uint8_t *W, const float *x, float *y,
             y[row] = acc;
     }
 }
+/* Two rows per warp: the lane's activation bytes (a, c) are loaded once and
+ * reused for both rows' quant words, halving the activation traffic per weight
+ * byte and giving two independent accumulation chains per loop step. */
+__global__ void q4k_gemv2r(const uint8_t *W, const float *x, float *y,
+                           int N, int K)
+{
+    int nb = K / 256;
+    int lane = threadIdx.x & 31;
+    int nw = (gridDim.x * blockDim.x) >> 5;
+    int p = lane >> 3, off = (lane & 7) * 4;
+    int npairs = N >> 1;
+    for (int rp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5; rp < npairs;
+         rp += nw) {
+        const uint8_t *rp0 = W + (size_t)(rp * 2) * nb * 144;
+        const uint8_t *rp1 = rp0 + (size_t)nb * 144;
+        float acc0 = 0.0f, acc1 = 0.0f;
+#pragma unroll 2
+        for (int b = 0; b < nb; b++) {
+            const float *xb = x + b * 256 + 64 * p + off;
+            float4 a = *(const float4 *)xb;
+            float4 c = *(const float4 *)(xb + 32);
+            const uint8_t *blk = rp0 + b * 144;
+            uint4 hd = *(const uint4 *)blk;
+            float d = qk_h2f((uint16_t)(hd.x & 0xffffu));
+            float dmin = qk_h2f((uint16_t)(hd.x >> 16));
+            uint32_t q = *(const uint32_t *)(blk + 16 + lane * 4);
+            float s0, m0, s1, m1;
+            q4k_scale_pair(hd.y, hd.z, hd.w, p, &s0, &m0, &s1, &m1);
+            float ds0 = d * s0, mm0 = dmin * m0;
+            float ds1 = d * s1, mm1 = dmin * m1;
+            acc0 += (ds0 * (float)(q & 0xFu) - mm0) * a.x;
+            acc0 += (ds1 * (float)((q >> 4) & 0xFu) - mm1) * c.x;
+            acc0 += (ds0 * (float)((q >> 8) & 0xFu) - mm0) * a.y;
+            acc0 += (ds1 * (float)((q >> 12) & 0xFu) - mm1) * c.y;
+            acc0 += (ds0 * (float)((q >> 16) & 0xFu) - mm0) * a.z;
+            acc0 += (ds1 * (float)((q >> 20) & 0xFu) - mm1) * c.z;
+            acc0 += (ds0 * (float)((q >> 24) & 0xFu) - mm0) * a.w;
+            acc0 += (ds1 * (float)(q >> 28) - mm1) * c.w;
+            blk = rp1 + b * 144;
+            hd = *(const uint4 *)blk;
+            d = qk_h2f((uint16_t)(hd.x & 0xffffu));
+            dmin = qk_h2f((uint16_t)(hd.x >> 16));
+            q = *(const uint32_t *)(blk + 16 + lane * 4);
+            q4k_scale_pair(hd.y, hd.z, hd.w, p, &s0, &m0, &s1, &m1);
+            ds0 = d * s0; mm0 = dmin * m0;
+            ds1 = d * s1; mm1 = dmin * m1;
+            acc1 += (ds0 * (float)(q & 0xFu) - mm0) * a.x;
+            acc1 += (ds1 * (float)((q >> 4) & 0xFu) - mm1) * c.x;
+            acc1 += (ds0 * (float)((q >> 8) & 0xFu) - mm0) * a.y;
+            acc1 += (ds1 * (float)((q >> 12) & 0xFu) - mm1) * c.y;
+            acc1 += (ds0 * (float)((q >> 16) & 0xFu) - mm0) * a.z;
+            acc1 += (ds1 * (float)((q >> 20) & 0xFu) - mm1) * c.z;
+            acc1 += (ds0 * (float)((q >> 24) & 0xFu) - mm0) * a.w;
+            acc1 += (ds1 * (float)(q >> 28) - mm1) * c.w;
+        }
+        for (int k = 16; k > 0; k >>= 1) {
+            acc0 += __shfl_down_sync(0xffffffffu, acc0, k);
+            acc1 += __shfl_down_sync(0xffffffffu, acc1, k);
+        }
+        if (lane == 0) {
+            y[rp * 2] = acc0;
+            y[rp * 2 + 1] = acc1;
+        }
+    }
+}
 #else
 /* V3D CSD CL route: no warp shuffle, so the engine-contract q4k_gemv name
  * carries the scalar one-thread-per-row word-dot body (the q4k_gemvr8s1
@@ -1748,7 +1813,7 @@ __global__ void q4k_qkv_norm_rope(const uint8_t *W0, float *y0, int N0,
                                   int pos0, float base, const float *ff,
                                   int hd, int kv_half, const float *ropecs)
 {
-    __shared__ float xs[2048];
+    __shared__ float xs[3072];
     __shared__ float red[32];
     __shared__ float ctab[64], stab[64];
     int tid = threadIdx.x;
@@ -1925,7 +1990,7 @@ __global__ void q4k_qkv_q6v_norm_rope(const uint8_t *W0, float *y0, int N0,
                                   int pos0, float base, const float *ff,
                                   int hd, int kv_half, const float *ropecs)
 {
-    __shared__ float xs[2048];
+    __shared__ float xs[3072];
     __shared__ float red[32];
     __shared__ float ctab[64], stab[64];
     int tid = threadIdx.x;
@@ -2033,6 +2098,7 @@ __global__ void q4k_qkv_q6v_norm_rope(const uint8_t *W0, float *y0, int N0,
             const uint8_t *p0 = W + (size_t)r0 * nb * 144;
             const uint8_t *p1 = has2 ? W + (size_t)r1 * nb * 144 : p0;
             float a0 = 0.0f, a1 = 0.0f;
+            #pragma unroll 2
             for (int b = 0; b < nb; b++) {
                 const float *xb = xs + b * 256 + 64 * p + off;
                 float4 A = *(const float4 *)xb;
@@ -2088,15 +2154,15 @@ __global__ void q4k_qkv_q6v_norm_rope(const uint8_t *W0, float *y0, int N0,
             int is = ck * 8 + (kk >> 1);
             const uint8_t *rowp = W2 + (size_t)row * nb * 210;
             float acc = 0.0f;
-            for (int b = 0; b < nb; b += 2) {
+                        for (int b = 0; b < nb; b += 2) {
                 int bb = b + c;
                 if (bb >= nb) continue;
                 const uint8_t *blk = rowp + (size_t)bb * 210;
                 float d = qk_h2f(qk_rd16(blk + 208));
-                uint32_t q0 = *(const uint32_t *)(blk + k * 8);
-                uint32_t q1 = *(const uint32_t *)(blk + k * 8 + 4);
-                uint32_t h0 = *(const uint32_t *)(blk + 128 + ck * 32 + ((kk * 8) & 31));
-                uint32_t h1 = *(const uint32_t *)(blk + 128 + ck * 32 + ((kk * 8) & 31) + 4);
+                uint64_t q64 = *(const uint64_t *)(blk + k * 8);
+                uint64_t h64 = *(const uint64_t *)(blk + 128 + ck * 32 + ((kk * 8) & 31));
+                uint32_t q0 = (uint32_t)q64, q1 = (uint32_t)(q64 >> 32);
+                uint32_t h0 = (uint32_t)h64, h1 = (uint32_t)(h64 >> 32);
                 float s0 = d * (float)((const int8_t *)blk)[192 + is];
                 float s1 = d * (float)((const int8_t *)blk)[196 + is];
                 const float *xb = xs + (size_t)bb * 256 + ck * 128 + kk * 8;
@@ -2183,6 +2249,148 @@ __global__ void q4k_gemv_res(const uint8_t *W, const float *x, float *res,
 
 /* Wide-load Q4_K residual: four blocks per warp, eight lanes per block,
  * each lane loads a 128-bit q chunk. */
+/* Two rows per warp sharing the activation float4 loads, wide 4-block lane
+ * split (lane j covers 16 ql bytes = 32 values of block b0+bl). */
+__global__ void q4k_gemv_res2(const uint8_t *W, const float *x, float *res,
+                              int N, int K)
+{
+    int nb = K / 256;
+    int lane = threadIdx.x & 31;
+    int nw = (gridDim.x * blockDim.x) >> 5;
+    int bl = lane >> 3;
+    int j = lane & 7;
+    int p = j >> 1;
+    int h = j & 1;
+    int npairs = N >> 1;
+    for (int rp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5; rp < npairs;
+         rp += nw) {
+        const uint8_t *rowp0 = W + (size_t)(rp * 2) * nb * 144;
+        const uint8_t *rowp1 = rowp0 + (size_t)nb * 144;
+        float acc0 = 0.0f, acc1 = 0.0f;
+        for (int b0 = 0; b0 < nb; b0 += 4) {
+            int bb = b0 + bl;
+            const uint8_t *blk0 = rowp0 + (size_t)bb * 144;
+            const uint8_t *blk1 = rowp1 + (size_t)bb * 144;
+            uint4 hd0 = *(const uint4 *)blk0;
+            uint4 hd1 = *(const uint4 *)blk1;
+            float d0 = qk_h2f((uint16_t)(hd0.x & 0xffffu));
+            float dm0 = qk_h2f((uint16_t)(hd0.x >> 16));
+            float d1 = qk_h2f((uint16_t)(hd1.x & 0xffffu));
+            float dm1 = qk_h2f((uint16_t)(hd1.x >> 16));
+            float s0a, m0a, s0b, m0b, s1a, m1a, s1b, m1b;
+            q4k_scale_pair(hd0.y, hd0.z, hd0.w, p, &s0a, &m0a, &s0b, &m0b);
+            q4k_scale_pair(hd1.y, hd1.z, hd1.w, p, &s1a, &m1a, &s1b, &m1b);
+            float ds0a = d0 * s0a, mm0a = dm0 * m0a;
+            float ds0b = d0 * s0b, mm0b = dm0 * m0b;
+            float ds1a = d1 * s1a, mm1a = dm1 * m1a;
+            float ds1b = d1 * s1b, mm1b = dm1 * m1b;
+            const float *xl = x + (size_t)bb * 256 + 64 * p + 16 * h;
+            const float *xh = xl + 32;
+            const uint8_t *qb0 = blk0 + 16 + j * 16;
+            const uint8_t *qb1 = blk1 + 16 + j * 16;
+#pragma unroll
+            for (int o = 0; o < 4; o++) {
+                float4 av = *(const float4 *)(xl + o * 4);
+                float4 cv = *(const float4 *)(xh + o * 4);
+                uint32_t w0 = *(const uint32_t *)(qb0 + o * 4);
+                uint32_t w1 = *(const uint32_t *)(qb1 + o * 4);
+#define Q4R2X(acc, qw_, dsa, mma, dsb, mmb) do { \
+                    acc += (dsa * (float)((qw_) & 0xFu) - mma) * av.x; \
+                    acc += (dsb * (float)(((qw_) >> 4) & 0xFu) - mmb) * cv.x; \
+                    acc += (dsa * (float)(((qw_) >> 8) & 0xFu) - mma) * av.y; \
+                    acc += (dsb * (float)(((qw_) >> 12) & 0xFu) - mmb) * cv.y; \
+                    acc += (dsa * (float)(((qw_) >> 16) & 0xFu) - mma) * av.z; \
+                    acc += (dsb * (float)(((qw_) >> 20) & 0xFu) - mmb) * cv.z; \
+                    acc += (dsa * (float)(((qw_) >> 24) & 0xFu) - mma) * av.w; \
+                    acc += (dsb * (float)((qw_) >> 28) - mmb) * cv.w; \
+                } while (0)
+                Q4R2X(acc0, w0, ds0a, mm0a, ds0b, mm0b);
+                Q4R2X(acc1, w1, ds1a, mm1a, ds1b, mm1b);
+#undef Q4R2X
+            }
+        }
+        for (int k = 16; k > 0; k >>= 1) {
+            acc0 += __shfl_down_sync(0xffffffffu, acc0, k);
+            acc1 += __shfl_down_sync(0xffffffffu, acc1, k);
+        }
+        if (lane == 0) {
+            res[rp * 2] += acc0;
+            res[rp * 2 + 1] += acc1;
+        }
+    }
+}
+
+__global__ void q4k_gemv_res2_b16(const uint8_t *W, const float *x, float *res,
+                              int N, int K)
+{
+    int nb = K / 256;
+    int lane = threadIdx.x & 31;
+    int nw = (gridDim.x * blockDim.x) >> 5;
+    int bl = lane >> 3;
+    int j = lane & 7;
+    int p = j >> 1;
+    int h = j & 1;
+    int npairs = N >> 1;
+    for (int rp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5; rp < npairs;
+         rp += nw) {
+        int r0 = rp * 2;
+        const uint8_t *rowp0 =
+            W + ((size_t)(r0 >> 4) * nb * 16 + (r0 & 15)) * 144;
+        const uint8_t *rowp1 = rowp0 + 144;
+        float acc0 = 0.0f, acc1 = 0.0f;
+        for (int b0 = 0; b0 < nb; b0 += 4) {
+            int bb = b0 + bl;
+            const uint8_t *blk0 = rowp0 + (size_t)bb * 2304;
+            const uint8_t *blk1 = rowp1 + (size_t)bb * 2304;
+            uint4 hd0 = *(const uint4 *)blk0;
+            uint4 hd1 = *(const uint4 *)blk1;
+            float d0 = qk_h2f((uint16_t)(hd0.x & 0xffffu));
+            float dm0 = qk_h2f((uint16_t)(hd0.x >> 16));
+            float d1 = qk_h2f((uint16_t)(hd1.x & 0xffffu));
+            float dm1 = qk_h2f((uint16_t)(hd1.x >> 16));
+            float s0a, m0a, s0b, m0b, s1a, m1a, s1b, m1b;
+            q4k_scale_pair(hd0.y, hd0.z, hd0.w, p, &s0a, &m0a, &s0b, &m0b);
+            q4k_scale_pair(hd1.y, hd1.z, hd1.w, p, &s1a, &m1a, &s1b, &m1b);
+            float ds0a = d0 * s0a, mm0a = dm0 * m0a;
+            float ds0b = d0 * s0b, mm0b = dm0 * m0b;
+            float ds1a = d1 * s1a, mm1a = dm1 * m1a;
+            float ds1b = d1 * s1b, mm1b = dm1 * m1b;
+            const float *xl = x + (size_t)bb * 256 + 64 * p + 16 * h;
+            const float *xh = xl + 32;
+            const uint8_t *qb0 = blk0 + 16 + j * 16;
+            const uint8_t *qb1 = blk1 + 16 + j * 16;
+#pragma unroll
+            for (int o = 0; o < 4; o++) {
+                float4 av = *(const float4 *)(xl + o * 4);
+                float4 cv = *(const float4 *)(xh + o * 4);
+                uint32_t w0 = *(const uint32_t *)(qb0 + o * 4);
+                uint32_t w1 = *(const uint32_t *)(qb1 + o * 4);
+#define Q4R2X(acc, qw_, dsa, mma, dsb, mmb) do { \
+                    acc += (dsa * (float)((qw_) & 0xFu) - mma) * av.x; \
+                    acc += (dsb * (float)(((qw_) >> 4) & 0xFu) - mmb) * cv.x; \
+                    acc += (dsa * (float)(((qw_) >> 8) & 0xFu) - mma) * av.y; \
+                    acc += (dsb * (float)(((qw_) >> 12) & 0xFu) - mmb) * cv.y; \
+                    acc += (dsa * (float)(((qw_) >> 16) & 0xFu) - mma) * av.z; \
+                    acc += (dsb * (float)(((qw_) >> 20) & 0xFu) - mmb) * cv.z; \
+                    acc += (dsa * (float)(((qw_) >> 24) & 0xFu) - mma) * av.w; \
+                    acc += (dsb * (float)((qw_) >> 28) - mmb) * cv.w; \
+                } while (0)
+                Q4R2X(acc0, w0, ds0a, mm0a, ds0b, mm0b);
+                Q4R2X(acc1, w1, ds1a, mm1a, ds1b, mm1b);
+#undef Q4R2X
+            }
+        }
+        for (int k = 16; k > 0; k >>= 1) {
+            acc0 += __shfl_down_sync(0xffffffffu, acc0, k);
+            acc1 += __shfl_down_sync(0xffffffffu, acc1, k);
+        }
+        if (lane == 0) {
+            res[rp * 2] += acc0;
+            res[rp * 2 + 1] += acc1;
+        }
+    }
+}
+
 __global__ void q4k_gemv_res_wide(const uint8_t *W, const float *x, float *res,
                                   int N, int K)
 {
@@ -2232,6 +2440,492 @@ __global__ void q4k_gemv_res_wide(const uint8_t *W, const float *x, float *res,
             acc += __shfl_down_sync(0xffffffffu, acc, k);
         if (lane == 0)
             res[row] += acc;
+    }
+}
+
+/* Half-warp two-block Q4_K residual GEMV (16 lanes per 256-weight block,
+ * 8-byte q loads, direct x reads). */
+__global__ void q4k_gemv_res_hw(const uint8_t *W, const float *x, float *res,
+                                int N, int K)
+{
+    int nb = K / 256;
+    int lane = threadIdx.x & 31;
+    int nw = (gridDim.x * blockDim.x) >> 5;
+    int c = lane >> 4;
+    int k = lane & 15;
+    int p = k >> 2;
+    int hh = (k >> 1) & 1;
+    int xl = 64 * p + 16 * hh + 8 * (k & 1);
+    for (int row = (blockIdx.x * blockDim.x + threadIdx.x) >> 5; row < N;
+         row += nw) {
+        const uint8_t *rowp = W + (size_t)row * nb * 144;
+        float acc = 0.0f;
+        for (int b = 0; b < nb; b += 2) {
+            int bb = b + c;
+            if (bb >= nb) continue;
+            const uint8_t *blk = rowp + (size_t)bb * 144;
+            uint4 hd = *(const uint4 *)blk;
+            uint2 qw = *(const uint2 *)(blk + 16 + k * 8);
+            float d = qk_h2f((uint16_t)(hd.x & 0xffffu));
+            float dm = qk_h2f((uint16_t)(hd.x >> 16));
+            float s0, m0, s1, m1;
+            q4k_scale_pair(hd.y, hd.z, hd.w, p, &s0, &m0, &s1, &m1);
+            float ds0 = d * s0, mm0 = dm * m0;
+            float ds1 = d * s1, mm1 = dm * m1;
+            const float *xb = x + (size_t)bb * 256 + xl;
+            float4 A0 = *(const float4 *)xb;
+            float4 A1 = *(const float4 *)(xb + 4);
+            float4 C0 = *(const float4 *)(xb + 32);
+            float4 C1 = *(const float4 *)(xb + 36);
+#define Q4HW(acc, qw_, av, cv) do { \
+                acc += (ds0 * (float)((qw_) & 0xFu) - mm0) * av.x; \
+                acc += (ds1 * (float)(((qw_) >> 4) & 0xFu) - mm1) * cv.x; \
+                acc += (ds0 * (float)(((qw_) >> 8) & 0xFu) - mm0) * av.y; \
+                acc += (ds1 * (float)(((qw_) >> 12) & 0xFu) - mm1) * cv.y; \
+                acc += (ds0 * (float)(((qw_) >> 16) & 0xFu) - mm0) * av.z; \
+                acc += (ds1 * (float)(((qw_) >> 20) & 0xFu) - mm1) * cv.z; \
+                acc += (ds0 * (float)(((qw_) >> 24) & 0xFu) - mm0) * av.w; \
+                acc += (ds1 * (float)((qw_) >> 28) - mm1) * cv.w; \
+            } while (0)
+            Q4HW(acc, qw.x, A0, C0);
+            Q4HW(acc, qw.y, A1, C1);
+#undef Q4HW
+        }
+        for (int k2 = 16; k2 > 0; k2 >>= 1)
+            acc += __shfl_down_sync(0xffffffffu, acc, k2);
+        if (lane == 0)
+            res[row] += acc;
+    }
+}
+
+/* Half-warp two-row Q4_K residual GEMV (head-style: each half-warp owns a
+ * row, both halves read the same x block so x loads coalesce). */
+__global__ void q4k_gemv_res_hw2(const uint8_t *W, const float *x, float *res,
+                                 int N, int K)
+{
+    int nb = K / 256;
+    int lane = threadIdx.x & 31;
+    int nw = (gridDim.x * blockDim.x) >> 5;
+    int c = lane >> 4;
+    int k = lane & 15;
+    int p = k >> 2;
+    int hh = (k >> 1) & 1;
+    int xl = 64 * p + 16 * hh + 8 * (k & 1);
+    for (int rp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5; rp * 2 < N;
+         rp += nw) {
+        int r0 = rp * 2;
+        int row = (c == 0 || r0 + 1 >= N) ? r0 : r0 + 1;
+        const uint8_t *rowp = W + (size_t)row * nb * 144;
+        float acc = 0.0f;
+        for (int b = 0; b < nb; b++) {
+            const uint8_t *blk = rowp + (size_t)b * 144;
+            uint4 hd = *(const uint4 *)blk;
+            uint2 qw = *(const uint2 *)(blk + 16 + k * 8);
+            float d = qk_h2f((uint16_t)(hd.x & 0xffffu));
+            float dm = qk_h2f((uint16_t)(hd.x >> 16));
+            float s0, m0, s1, m1;
+            q4k_scale_pair(hd.y, hd.z, hd.w, p, &s0, &m0, &s1, &m1);
+            float ds0 = d * s0, mm0 = dm * m0;
+            float ds1 = d * s1, mm1 = dm * m1;
+            const float *xb = x + (size_t)b * 256 + xl;
+            float4 A0 = *(const float4 *)xb;
+            float4 A1 = *(const float4 *)(xb + 4);
+            float4 C0 = *(const float4 *)(xb + 32);
+            float4 C1 = *(const float4 *)(xb + 36);
+#define Q4HW(acc, qw_, av, cv) do { \
+                acc += (ds0 * (float)((qw_) & 0xFu) - mm0) * av.x; \
+                acc += (ds1 * (float)(((qw_) >> 4) & 0xFu) - mm1) * cv.x; \
+                acc += (ds0 * (float)(((qw_) >> 8) & 0xFu) - mm0) * av.y; \
+                acc += (ds1 * (float)(((qw_) >> 12) & 0xFu) - mm1) * cv.y; \
+                acc += (ds0 * (float)(((qw_) >> 16) & 0xFu) - mm0) * av.z; \
+                acc += (ds1 * (float)(((qw_) >> 20) & 0xFu) - mm1) * cv.z; \
+                acc += (ds0 * (float)(((qw_) >> 24) & 0xFu) - mm0) * av.w; \
+                acc += (ds1 * (float)((qw_) >> 28) - mm1) * cv.w; \
+            } while (0)
+            Q4HW(acc, qw.x, A0, C0);
+            Q4HW(acc, qw.y, A1, C1);
+#undef Q4HW
+        }
+        for (int k2 = 8; k2 > 0; k2 >>= 1)
+            acc += __shfl_down_sync(0xffffffffu, acc, k2, 16);
+        if (k == 0)
+            res[row] += acc;
+    }
+}
+
+/* RMSNorm + gate/up Q4_K GEMV + SwiGLU, half-warp two-block layout. */
+__global__ void q4k_gate_silu_norm_hw(const uint8_t *Wg, const uint8_t *Wu,
+                                      float *h, int N, const float *x,
+                                      const float *gamma, int K, float eps)
+{
+    __shared__ float xs[3072];
+    __shared__ float red[32];
+    int tid = threadIdx.x;
+    int lane_t = tid & 31, wid = tid >> 5;
+    const float4 *x4 = (const float4 *)x;
+    const float4 *g4 = (const float4 *)gamma;
+    float4 *s4 = (float4 *)xs;
+    int n4 = K >> 2;
+    int bd = (int)blockDim.x;
+    float ss = 0.0f;
+    for (int j = tid; j < n4; j += bd) {
+        float4 w = x4[j];
+        s4[j] = w;
+        ss += w.x * w.x + w.y * w.y + w.z * w.z + w.w * w.w;
+    }
+    for (int o = 16; o; o >>= 1)
+        ss += __shfl_down_sync(0xffffffffu, ss, o);
+    if (lane_t == 0) red[wid] = ss;
+    __syncthreads();
+    int nw_t = (bd + 31) >> 5;
+    float tot = 0.0f;
+    for (int w = 0; w < nw_t; w++) tot += red[w];
+    float inv = rsqrtf(tot / (float)K + eps);
+    for (int j = tid; j < n4; j += bd) {
+        float4 w = s4[j], g = g4[j];
+        s4[j] = make_float4(w.x * inv * g.x, w.y * inv * g.y,
+                            w.z * inv * g.z, w.w * inv * g.w);
+    }
+    __syncthreads();
+    int nb = K / 256;
+    int lane = tid & 31;
+    int nw = (gridDim.x * blockDim.x) >> 5;
+    int c = lane >> 4;
+    int k = lane & 15;
+    int p = k >> 2;
+    int hh = (k >> 1) & 1;
+    int xl = 64 * p + 16 * hh + 8 * (k & 1);
+    for (int row = (blockIdx.x * blockDim.x + tid) >> 5; row < N; row += nw) {
+        const uint8_t *pg = Wg + (size_t)row * nb * 144;
+        const uint8_t *pu = Wu + (size_t)row * nb * 144;
+        float ag = 0.0f, au = 0.0f;
+        for (int b = 0; b < nb; b += 2) {
+            int bb = b + c;
+            if (bb >= nb) continue;
+            const uint8_t *bg = pg + (size_t)bb * 144;
+            const uint8_t *bu = pu + (size_t)bb * 144;
+            uint4 hg = *(const uint4 *)bg;
+            uint4 hu = *(const uint4 *)bu;
+            uint2 qg = *(const uint2 *)(bg + 16 + k * 8);
+            uint2 qu = *(const uint2 *)(bu + 16 + k * 8);
+            float dg = qk_h2f((uint16_t)(hg.x & 0xffffu));
+            float dmg = qk_h2f((uint16_t)(hg.x >> 16));
+            float du = qk_h2f((uint16_t)(hu.x & 0xffffu));
+            float dmu = qk_h2f((uint16_t)(hu.x >> 16));
+            float sg0, mg0, sg1, mg1, su0, mu0, su1, mu1;
+            q4k_scale_pair(hg.y, hg.z, hg.w, p, &sg0, &mg0, &sg1, &mg1);
+            q4k_scale_pair(hu.y, hu.z, hu.w, p, &su0, &mu0, &su1, &mu1);
+            float dsg0 = dg * sg0, mmg0 = dmg * mg0;
+            float dsg1 = dg * sg1, mmg1 = dmg * mg1;
+            float dsu0 = du * su0, mmu0 = dmu * mu0;
+            float dsu1 = du * su1, mmu1 = dmu * mu1;
+            const float *xb = xs + (size_t)bb * 256 + xl;
+            float4 A0 = *(const float4 *)xb;
+            float4 A1 = *(const float4 *)(xb + 4);
+            float4 C0 = *(const float4 *)(xb + 32);
+            float4 C1 = *(const float4 *)(xb + 36);
+#define Q4HW2(acc, qw_, av, cv, dsa, mma, dsb, mmb) do { \
+                acc += (dsa * (float)((qw_) & 0xFu) - mma) * av.x; \
+                acc += (dsb * (float)(((qw_) >> 4) & 0xFu) - mmb) * cv.x; \
+                acc += (dsa * (float)(((qw_) >> 8) & 0xFu) - mma) * av.y; \
+                acc += (dsb * (float)(((qw_) >> 12) & 0xFu) - mmb) * cv.y; \
+                acc += (dsa * (float)(((qw_) >> 16) & 0xFu) - mma) * av.z; \
+                acc += (dsb * (float)(((qw_) >> 20) & 0xFu) - mmb) * cv.z; \
+                acc += (dsa * (float)(((qw_) >> 24) & 0xFu) - mma) * av.w; \
+                acc += (dsb * (float)((qw_) >> 28) - mmb) * cv.w; \
+            } while (0)
+            Q4HW2(ag, qg.x, A0, C0, dsg0, mmg0, dsg1, mmg1);
+            Q4HW2(ag, qg.y, A1, C1, dsg0, mmg0, dsg1, mmg1);
+            Q4HW2(au, qu.x, A0, C0, dsu0, mmu0, dsu1, mmu1);
+            Q4HW2(au, qu.y, A1, C1, dsu0, mmu0, dsu1, mmu1);
+#undef Q4HW2
+        }
+        for (int k2 = 16; k2 > 0; k2 >>= 1) {
+            ag += __shfl_down_sync(0xffffffffu, ag, k2);
+            au += __shfl_down_sync(0xffffffffu, au, k2);
+        }
+        if (lane == 0) {
+            float v = ag;
+            float dd = 1.0f + expf(-v);
+            h[row] = (dd == INFINITY ? v * 0.0f : v / dd) * au;
+        }
+    }
+}
+
+/* RMSNorm + gate/up Q4_K GEMV + SwiGLU, head-style half-warp two-row. */
+__global__ void q4k_gate_silu_norm_hw2(const uint8_t *Wg, const uint8_t *Wu,
+                                       float *h, int N, const float *x,
+                                       const float *gamma, int K, float eps)
+{
+    __shared__ float xs[3072];
+    __shared__ float red[32];
+    int tid = threadIdx.x;
+    int lane_t = tid & 31, wid = tid >> 5;
+    const float4 *x4 = (const float4 *)x;
+    const float4 *g4 = (const float4 *)gamma;
+    float4 *s4 = (float4 *)xs;
+    int n4 = K >> 2;
+    int bd = (int)blockDim.x;
+    float ss = 0.0f;
+    for (int j = tid; j < n4; j += bd) {
+        float4 w = x4[j];
+        s4[j] = w;
+        ss += w.x * w.x + w.y * w.y + w.z * w.z + w.w * w.w;
+    }
+    for (int o = 16; o; o >>= 1)
+        ss += __shfl_down_sync(0xffffffffu, ss, o);
+    if (lane_t == 0) red[wid] = ss;
+    __syncthreads();
+    int nw_t = (bd + 31) >> 5;
+    float tot = 0.0f;
+    for (int w = 0; w < nw_t; w++) tot += red[w];
+    float inv = rsqrtf(tot / (float)K + eps);
+    for (int j = tid; j < n4; j += bd) {
+        float4 w = s4[j], g = g4[j];
+        s4[j] = make_float4(w.x * inv * g.x, w.y * inv * g.y,
+                            w.z * inv * g.z, w.w * inv * g.w);
+    }
+    __syncthreads();
+    int nb = K / 256;
+    int lane = tid & 31;
+    int nw = (gridDim.x * blockDim.x) >> 5;
+    int c = lane >> 4;
+    int k = lane & 15;
+    int p = k >> 2;
+    int hh = (k >> 1) & 1;
+    int xl = 64 * p + 16 * hh + 8 * (k & 1);
+    for (int rp = (blockIdx.x * blockDim.x + tid) >> 5; rp * 2 < N; rp += nw) {
+        int r0 = rp * 2;
+        int row = (c == 0 || r0 + 1 >= N) ? r0 : r0 + 1;
+        const uint8_t *pg = Wg + (size_t)row * nb * 144;
+        const uint8_t *pu = Wu + (size_t)row * nb * 144;
+        float ag = 0.0f, au = 0.0f;
+        for (int b = 0; b < nb; b++) {
+            const uint8_t *bg = pg + (size_t)b * 144;
+            const uint8_t *bu = pu + (size_t)b * 144;
+            uint4 hg = *(const uint4 *)bg;
+            uint4 hu = *(const uint4 *)bu;
+            uint2 qg = *(const uint2 *)(bg + 16 + k * 8);
+            uint2 qu = *(const uint2 *)(bu + 16 + k * 8);
+            float dg = qk_h2f((uint16_t)(hg.x & 0xffffu));
+            float dmg = qk_h2f((uint16_t)(hg.x >> 16));
+            float du = qk_h2f((uint16_t)(hu.x & 0xffffu));
+            float dmu = qk_h2f((uint16_t)(hu.x >> 16));
+            float sg0, mg0, sg1, mg1, su0, mu0, su1, mu1;
+            q4k_scale_pair(hg.y, hg.z, hg.w, p, &sg0, &mg0, &sg1, &mg1);
+            q4k_scale_pair(hu.y, hu.z, hu.w, p, &su0, &mu0, &su1, &mu1);
+            float dsg0 = dg * sg0, mmg0 = dmg * mg0;
+            float dsg1 = dg * sg1, mmg1 = dmg * mg1;
+            float dsu0 = du * su0, mmu0 = dmu * mu0;
+            float dsu1 = du * su1, mmu1 = dmu * mu1;
+            const float *xb = xs + (size_t)b * 256 + xl;
+            float4 A0 = *(const float4 *)xb;
+            float4 A1 = *(const float4 *)(xb + 4);
+            float4 C0 = *(const float4 *)(xb + 32);
+            float4 C1 = *(const float4 *)(xb + 36);
+#define Q4HW2(acc, qw_, av, cv, dsa, mma, dsb, mmb) do { \
+                acc += (dsa * (float)((qw_) & 0xFu) - mma) * av.x; \
+                acc += (dsb * (float)(((qw_) >> 4) & 0xFu) - mmb) * cv.x; \
+                acc += (dsa * (float)(((qw_) >> 8) & 0xFu) - mma) * av.y; \
+                acc += (dsb * (float)(((qw_) >> 12) & 0xFu) - mmb) * cv.y; \
+                acc += (dsa * (float)(((qw_) >> 16) & 0xFu) - mma) * av.z; \
+                acc += (dsb * (float)(((qw_) >> 20) & 0xFu) - mmb) * cv.z; \
+                acc += (dsa * (float)(((qw_) >> 24) & 0xFu) - mma) * av.w; \
+                acc += (dsb * (float)((qw_) >> 28) - mmb) * cv.w; \
+            } while (0)
+            Q4HW2(ag, qg.x, A0, C0, dsg0, mmg0, dsg1, mmg1);
+            Q4HW2(ag, qg.y, A1, C1, dsg0, mmg0, dsg1, mmg1);
+            Q4HW2(au, qu.x, A0, C0, dsu0, mmu0, dsu1, mmu1);
+            Q4HW2(au, qu.y, A1, C1, dsu0, mmu0, dsu1, mmu1);
+#undef Q4HW2
+        }
+        for (int k2 = 8; k2 > 0; k2 >>= 1) {
+            ag += __shfl_down_sync(0xffffffffu, ag, k2, 16);
+            au += __shfl_down_sync(0xffffffffu, au, k2, 16);
+        }
+        if (k == 0) {
+            float v = ag;
+            float dd = 1.0f + expf(-v);
+            h[row] = (dd == INFINITY ? v * 0.0f : v / dd) * au;
+        }
+    }
+}
+
+/* GPU repack of row-major Q4_K into 16-row blocked layout
+ * [rowgroup][block][row][144]. */
+__global__ void q4k_repack_b16(const uint8_t *src, uint8_t *dst, int rows,
+                               int nb)
+{
+    int rg = (int)blockIdx.x;
+    int tid = (int)threadIdx.x;
+    int r0 = rg * 16;
+    if (r0 >= rows) return;
+    for (int b = 0; b < nb; b++) {
+        uint4 *dg = (uint4 *)(dst + ((size_t)rg * nb + b) * 2304);
+        for (int t = tid; t < 144; t += (int)blockDim.x) {
+            int g = t / 9;
+            int j = t - g * 9;
+            int r = r0 + g;
+            if (r >= rows) r = rows - 1;
+            uint4 v = *(const uint4 *)(src + ((size_t)r * nb + b) * 144 + j * 16);
+            dg[g * 9 + j] = v;
+        }
+    }
+}
+
+/* Blocked-16 Q4_K residual GEMV, head-style half-warp rows. */
+__global__ void q4k_gemv_res_b16h(const uint8_t *W, const float *x,
+                                  float *res, int N, int K)
+{
+    int nb = K / 256;
+    int lane = threadIdx.x & 31;
+    int nw = (gridDim.x * blockDim.x) >> 5;
+    int c = lane >> 4;
+    int k = lane & 15;
+    int p = k >> 2;
+    int hh = (k >> 1) & 1;
+    int xl = 64 * p + 16 * hh + 8 * (k & 1);
+    for (int rp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5; rp * 2 < N;
+         rp += nw) {
+        int r0 = rp * 2;
+        int row = (c == 0 || r0 + 1 >= N) ? r0 : r0 + 1;
+        int rg = row >> 4, ri = row & 15;
+        const uint8_t *rowp = W + ((size_t)rg * nb * 16 + ri) * 144;
+        float acc = 0.0f;
+        for (int b = 0; b < nb; b++) {
+            const uint8_t *blk = rowp + (size_t)b * 2304;
+            uint4 hd = *(const uint4 *)blk;
+            uint2 qw = *(const uint2 *)(blk + 16 + k * 8);
+            float d = qk_h2f((uint16_t)(hd.x & 0xffffu));
+            float dm = qk_h2f((uint16_t)(hd.x >> 16));
+            float s0, m0, s1, m1;
+            q4k_scale_pair(hd.y, hd.z, hd.w, p, &s0, &m0, &s1, &m1);
+            float ds0 = d * s0, mm0 = dm * m0;
+            float ds1 = d * s1, mm1 = dm * m1;
+            const float *xb = x + (size_t)b * 256 + xl;
+            float4 A0 = *(const float4 *)xb;
+            float4 A1 = *(const float4 *)(xb + 4);
+            float4 C0 = *(const float4 *)(xb + 32);
+            float4 C1 = *(const float4 *)(xb + 36);
+#define Q4BH(acc, qw_, av, cv) do { \
+                acc += (ds0 * (float)((qw_) & 0xFu) - mm0) * av.x; \
+                acc += (ds1 * (float)(((qw_) >> 4) & 0xFu) - mm1) * cv.x; \
+                acc += (ds0 * (float)(((qw_) >> 8) & 0xFu) - mm0) * av.y; \
+                acc += (ds1 * (float)(((qw_) >> 12) & 0xFu) - mm1) * cv.y; \
+                acc += (ds0 * (float)(((qw_) >> 16) & 0xFu) - mm0) * av.z; \
+                acc += (ds1 * (float)(((qw_) >> 20) & 0xFu) - mm1) * cv.z; \
+                acc += (ds0 * (float)(((qw_) >> 24) & 0xFu) - mm0) * av.w; \
+                acc += (ds1 * (float)((qw_) >> 28) - mm1) * cv.w; \
+            } while (0)
+            Q4BH(acc, qw.x, A0, C0);
+            Q4BH(acc, qw.y, A1, C1);
+#undef Q4BH
+        }
+        for (int k2 = 8; k2 > 0; k2 >>= 1)
+            acc += __shfl_down_sync(0xffffffffu, acc, k2, 16);
+        if (k == 0)
+            res[row] += acc;
+    }
+}
+
+/* RMSNorm + blocked-16 gate/up half-warp rows + SwiGLU. */
+__global__ void q4k_gate_silu_norm_b16h(const uint8_t *Wg, const uint8_t *Wu,
+                                        float *h, int N, const float *x,
+                                        const float *gamma, int K, float eps)
+{
+    __shared__ float xs[3072];
+    __shared__ float red[32];
+    int tid = threadIdx.x;
+    int lane_t = tid & 31, wid = tid >> 5;
+    const float4 *x4 = (const float4 *)x;
+    const float4 *g4 = (const float4 *)gamma;
+    float4 *s4 = (float4 *)xs;
+    int n4 = K >> 2;
+    int bd = (int)blockDim.x;
+    float ss = 0.0f;
+    for (int j = tid; j < n4; j += bd) {
+        float4 w = x4[j];
+        s4[j] = w;
+        ss += w.x * w.x + w.y * w.y + w.z * w.z + w.w * w.w;
+    }
+    for (int o = 16; o; o >>= 1)
+        ss += __shfl_down_sync(0xffffffffu, ss, o);
+    if (lane_t == 0) red[wid] = ss;
+    __syncthreads();
+    int nw_t = (bd + 31) >> 5;
+    float tot = 0.0f;
+    for (int w = 0; w < nw_t; w++) tot += red[w];
+    float inv = rsqrtf(tot / (float)K + eps);
+    for (int j = tid; j < n4; j += bd) {
+        float4 w = s4[j], g = g4[j];
+        s4[j] = make_float4(w.x * inv * g.x, w.y * inv * g.y,
+                            w.z * inv * g.z, w.w * inv * g.w);
+    }
+    __syncthreads();
+    int nb = K / 256;
+    int lane = tid & 31;
+    int nw = (gridDim.x * blockDim.x) >> 5;
+    int c = lane >> 4;
+    int k = lane & 15;
+    int p = k >> 2;
+    int hh = (k >> 1) & 1;
+    int xl = 64 * p + 16 * hh + 8 * (k & 1);
+    for (int rp = (blockIdx.x * blockDim.x + tid) >> 5; rp * 2 < N; rp += nw) {
+        int r0 = rp * 2;
+        int row = (c == 0 || r0 + 1 >= N) ? r0 : r0 + 1;
+        int rg = row >> 4, ri = row & 15;
+        const uint8_t *pg = Wg + ((size_t)rg * nb * 16 + ri) * 144;
+        const uint8_t *pu = Wu + ((size_t)rg * nb * 16 + ri) * 144;
+        float ag = 0.0f, au = 0.0f;
+        #pragma unroll 2
+        for (int b = 0; b < nb; b++) {
+            const uint8_t *bg = pg + (size_t)b * 2304;
+            const uint8_t *bu = pu + (size_t)b * 2304;
+            uint4 hg = *(const uint4 *)bg;
+            uint4 hu = *(const uint4 *)bu;
+            uint2 qg = *(const uint2 *)(bg + 16 + k * 8);
+            uint2 qu = *(const uint2 *)(bu + 16 + k * 8);
+            float dg = qk_h2f((uint16_t)(hg.x & 0xffffu));
+            float dmg = qk_h2f((uint16_t)(hg.x >> 16));
+            float du = qk_h2f((uint16_t)(hu.x & 0xffffu));
+            float dmu = qk_h2f((uint16_t)(hu.x >> 16));
+            float sg0, mg0, sg1, mg1, su0, mu0, su1, mu1;
+            q4k_scale_pair(hg.y, hg.z, hg.w, p, &sg0, &mg0, &sg1, &mg1);
+            q4k_scale_pair(hu.y, hu.z, hu.w, p, &su0, &mu0, &su1, &mu1);
+            float dsg0 = dg * sg0, mmg0 = dmg * mg0;
+            float dsg1 = dg * sg1, mmg1 = dmg * mg1;
+            float dsu0 = du * su0, mmu0 = dmu * mu0;
+            float dsu1 = du * su1, mmu1 = dmu * mu1;
+            const float *xb = xs + (size_t)b * 256 + xl;
+            float4 A0 = *(const float4 *)xb;
+            float4 A1 = *(const float4 *)(xb + 4);
+            float4 C0 = *(const float4 *)(xb + 32);
+            float4 C1 = *(const float4 *)(xb + 36);
+#define Q4BH2(acc, qw_, av, cv, dsa, mma, dsb, mmb) do { \
+                acc += (dsa * (float)((qw_) & 0xFu) - mma) * av.x; \
+                acc += (dsb * (float)(((qw_) >> 4) & 0xFu) - mmb) * cv.x; \
+                acc += (dsa * (float)(((qw_) >> 8) & 0xFu) - mma) * av.y; \
+                acc += (dsb * (float)(((qw_) >> 12) & 0xFu) - mmb) * cv.y; \
+                acc += (dsa * (float)(((qw_) >> 16) & 0xFu) - mma) * av.z; \
+                acc += (dsb * (float)(((qw_) >> 20) & 0xFu) - mmb) * cv.z; \
+                acc += (dsa * (float)(((qw_) >> 24) & 0xFu) - mma) * av.w; \
+                acc += (dsb * (float)((qw_) >> 28) - mmb) * cv.w; \
+            } while (0)
+            Q4BH2(ag, qg.x, A0, C0, dsg0, mmg0, dsg1, mmg1);
+            Q4BH2(ag, qg.y, A1, C1, dsg0, mmg0, dsg1, mmg1);
+            Q4BH2(au, qu.x, A0, C0, dsu0, mmu0, dsu1, mmu1);
+            Q4BH2(au, qu.y, A1, C1, dsu0, mmu0, dsu1, mmu1);
+#undef Q4BH2
+        }
+        for (int k2 = 8; k2 > 0; k2 >>= 1) {
+            ag += __shfl_down_sync(0xffffffffu, ag, k2, 16);
+            au += __shfl_down_sync(0xffffffffu, au, k2, 16);
+        }
+        if (k == 0) {
+            float v = ag;
+            float dd = 1.0f + expf(-v);
+            h[row] = (dd == INFINITY ? v * 0.0f : v / dd) * au;
+        }
     }
 }
 
@@ -2326,7 +3020,7 @@ __global__ void q4k_gate_silu_norm(const uint8_t *Wg, const uint8_t *Wu,
                                    float *h, int N, const float *x,
                                    const float *gamma, int K, float eps)
 {
-    __shared__ float xs[2048];
+    __shared__ float xs[3072];
     __shared__ float red[32];
     int tid = threadIdx.x;
     int lane_t = tid & 31, wid = tid >> 5;
@@ -2422,12 +3116,722 @@ __global__ void q4k_gate_silu_norm(const uint8_t *Wg, const uint8_t *Wu,
 }
 
 
-/* Wide-load gate/up Q4_K GEMV with fused RMSNorm + SwiGLU. */
-__global__ void q4k_gate_silu_norm_wide(const uint8_t *Wg, const uint8_t *Wu,
-                                        float *h, int N, const float *x,
-                                        const float *gamma, int K, float eps)
+/* Wide-load Q4_K QKV + RMSNorm + RoPE: row pairs share x loads across
+ * four Q4_K blocks per warp iteration (res2-style).  Supports v Q4_K and v
+ * Q6_K. */
+__global__ void q4k_qkv_norm_rope_w(const uint8_t *W0, float *y0, int N0,
+                                    const uint8_t *W1, float *y1, int N1,
+                                    const uint8_t *W2, float *y2, int N2,
+                                    const float *x, const float *gamma,
+                                    float *xn_out, int K, float eps,
+                                    int pos0, float base, const float *ff,
+                                    int hd, int kv_half, const float *ropecs)
 {
-    __shared__ float xs[2048];
+    __shared__ float xs[3264];
+    __shared__ float red[32];
+    __shared__ float ctab[64], stab[64];
+    int tid = (int)threadIdx.x;
+    int lane_t = tid & 31, wid = tid >> 5;
+    const float4 *x4 = (const float4 *)x;
+    const float4 *g4 = (const float4 *)gamma;
+    float4 *s4 = (float4 *)xs;
+    int n4 = K >> 2;
+    int bd = (int)blockDim.x;
+    float ss = 0.0f;
+    for (int j = tid; j < n4; j += bd) {
+        float4 w = x4[j];
+        int b0_ = j >> 6, jj_ = j & 63;
+        s4[b0_ * 68 + (jj_ >> 4) * 17 + (jj_ & 15)] = w;
+        ss += w.x * w.x + w.y * w.y + w.z * w.z + w.w * w.w;
+    }
+    for (int o = 16; o; o >>= 1)
+        ss += __shfl_down_sync(0xffffffffu, ss, o);
+    if (lane_t == 0) red[wid] = ss;
+    __syncthreads();
+    int nw_t = (bd + 31) >> 5;
+    float tot = 0.0f;
+    for (int w = 0; w < nw_t; w++) tot += red[w];
+    float inv = rsqrtf(tot / (float)K + eps);
+    for (int j = tid; j < n4; j += bd) {
+        int b0_ = j >> 6, jj_ = j & 63;
+        int di = b0_ * 68 + (jj_ >> 4) * 17 + (jj_ & 15);
+        float4 w = s4[di], g = g4[j];
+        s4[di] = make_float4(w.x * inv * g.x, w.y * inv * g.y,
+                             w.z * inv * g.z, w.w * inv * g.w);
+    }
+    {
+        int half_t = hd >> 1;
+        if (half_t > 64) half_t = 64;
+        if (tid < half_t) {
+            if (ropecs) {
+                int bo = pos0 * hd;
+                ctab[tid] = ropecs[bo + tid];
+                stab[tid] = ropecs[bo + (hd >> 1) + tid];
+            } else {
+                float freq = powf(base, -(float)(2 * tid) / (float)hd);
+                if (ff) freq /= ff[tid];
+                float ang = (float)pos0 * freq;
+                ctab[tid] = cosf(ang);
+                stab[tid] = sinf(ang);
+            }
+        }
+    }
+    __syncthreads();
+    int nb = K / 256;
+    int lane = tid & 31;
+    int nw = (gridDim.x * blockDim.x) >> 5;
+    int bl = lane >> 3;
+    int j = lane & 7;
+    int p = j >> 1;
+    int hh = j & 1;
+    int P0 = (N0 + 1) / 2, P1 = (N1 + 1) / 2;
+    int P2 = N2 > 0 ? (N2 + 1) / 2 : 0;
+    int q4total = P0 + P1 + P2;
+    int N2a = N2 < 0 ? -N2 : 0;
+    int total = q4total + N2a;
+    int half = hd >> 1;
+    for (int u = (blockIdx.x * blockDim.x + tid) >> 5; u < total; u += nw) {
+        if (u < q4total) {
+            const uint8_t *W;
+            float *Y;
+            int n, r0, local, is_kv = 0;
+            if (u < P0) { W = W0; Y = y0; n = N0; local = u; r0 = u * 2; }
+            else if (u < P0 + P1) {
+                W = W1; Y = y1; n = N1; local = u - P0; r0 = local * 2;
+                is_kv = 1;
+            } else {
+                W = W2; Y = y2; n = N2; local = u - P0 - P1; r0 = local * 2;
+                is_kv = 2;
+            }
+            int r1 = r0 + 1;
+            int has2 = r1 < n;
+            const uint8_t *p0 = W + (size_t)r0 * nb * 144;
+            const uint8_t *p1 = has2 ? W + (size_t)r1 * nb * 144 : p0;
+            float a0 = 0.0f, a1 = 0.0f;
+            for (int b0 = 0; b0 < nb; b0 += 4) {
+                int bb = b0 + bl;
+                if (bb >= nb) continue;
+                const uint8_t *blk0 = p0 + (size_t)bb * 144;
+                const uint8_t *blk1 = p1 + (size_t)bb * 144;
+                uint4 hd0 = *(const uint4 *)blk0;
+                uint4 hd1 = *(const uint4 *)blk1;
+                float d0 = qk_h2f((uint16_t)(hd0.x & 0xffffu));
+                float dm0 = qk_h2f((uint16_t)(hd0.x >> 16));
+                float d1 = qk_h2f((uint16_t)(hd1.x & 0xffffu));
+                float dm1 = qk_h2f((uint16_t)(hd1.x >> 16));
+                float s00, m00, s01, m01, s10, m10, s11, m11;
+                q4k_scale_pair(hd0.y, hd0.z, hd0.w, p, &s00, &m00, &s01, &m01);
+                q4k_scale_pair(hd1.y, hd1.z, hd1.w, p, &s10, &m10, &s11, &m11);
+                float ds00 = d0 * s00, mm00 = dm0 * m00;
+                float ds01 = d0 * s01, mm01 = dm0 * m01;
+                float ds10 = d1 * s10, mm10 = dm1 * m10;
+                float ds11 = d1 * s11, mm11 = dm1 * m11;
+                uint4 Q0 = *(const uint4 *)(blk0 + 16 + j * 16);
+                uint4 Q1 = *(const uint4 *)(blk1 + 16 + j * 16);
+                const float *xb = xs + (size_t)bb * 272 + 68 * p + 16 * hh;
+                {
+                    float4 av = *(const float4 *)xb;
+                    float4 cv = *(const float4 *)(xb + 32);
+                    uint32_t w0 = Q0.x, w1 = Q1.x;
+#define Q4WW(acc, qw_, av_, cv_, dsa, mma, dsb, mmb) do { \
+                        acc += (dsa * (float)((qw_) & 0xFu) - mma) * (av_).x; \
+                        acc += (dsb * (float)(((qw_) >> 4) & 0xFu) - mmb) * (cv_).x; \
+                        acc += (dsa * (float)(((qw_) >> 8) & 0xFu) - mma) * (av_).y; \
+                        acc += (dsb * (float)(((qw_) >> 12) & 0xFu) - mmb) * (cv_).y; \
+                        acc += (dsa * (float)(((qw_) >> 16) & 0xFu) - mma) * (av_).z; \
+                        acc += (dsb * (float)(((qw_) >> 20) & 0xFu) - mmb) * (cv_).z; \
+                        acc += (dsa * (float)(((qw_) >> 24) & 0xFu) - mma) * (av_).w; \
+                        acc += (dsb * (float)((qw_) >> 28) - mmb) * (cv_).w; \
+                    } while (0)
+                    Q4WW(a0, w0, av, cv, ds00, mm00, ds01, mm01);
+                    if (has2) Q4WW(a1, w1, av, cv, ds10, mm10, ds11, mm11);
+                }
+                {
+                    float4 av = *(const float4 *)(xb + 4);
+                    float4 cv = *(const float4 *)(xb + 36);
+                    Q4WW(a0, Q0.y, av, cv, ds00, mm00, ds01, mm01);
+                    if (has2) Q4WW(a1, Q1.y, av, cv, ds10, mm10, ds11, mm11);
+                }
+                {
+                    float4 av = *(const float4 *)(xb + 8);
+                    float4 cv = *(const float4 *)(xb + 40);
+                    Q4WW(a0, Q0.z, av, cv, ds00, mm00, ds01, mm01);
+                    if (has2) Q4WW(a1, Q1.z, av, cv, ds10, mm10, ds11, mm11);
+                }
+                {
+                    float4 av = *(const float4 *)(xb + 12);
+                    float4 cv = *(const float4 *)(xb + 44);
+                    Q4WW(a0, Q0.w, av, cv, ds00, mm00, ds01, mm01);
+                    if (has2) Q4WW(a1, Q1.w, av, cv, ds10, mm10, ds11, mm11);
+                }
+#undef Q4WW
+            }
+            for (int k2 = 16; k2 > 0; k2 >>= 1) {
+                a0 += __shfl_down_sync(0xffffffffu, a0, k2);
+                a1 += __shfl_down_sync(0xffffffffu, a1, k2);
+            }
+            if (lane == 0) {
+                if (has2) {
+                    if (is_kv < 2) {
+                        int jj = local % half;
+                        float c = ctab[jj], s = stab[jj];
+                        float v0 = a0 * c - a1 * s;
+                        float v1 = a0 * s + a1 * c;
+                        if (is_kv == 0) { y0[r0] = v0; y0[r1] = v1; }
+                        else {
+                            qk_store_f16(Y, r0, v0, kv_half);
+                            qk_store_f16(Y, r1, v1, kv_half);
+                        }
+                    } else {
+                        qk_store_f16(Y, r0, a0, kv_half);
+                        qk_store_f16(Y, r1, a1, kv_half);
+                    }
+                } else {
+                    if (is_kv == 0) y0[r0] = a0;
+                    else qk_store_f16(Y, r0, a0, kv_half);
+                }
+            }
+        } else {
+            int row = u - q4total;
+            int c = lane >> 4;
+            int k = lane & 15;
+            int ck = k >> 3;
+            int kk = k & 7;
+            int fo = 2 * (kk >> 2);
+            int is = ck * 8 + (kk >> 1);
+            const uint8_t *rowp = W2 + (size_t)row * nb * 210;
+            float acc = 0.0f;
+            for (int b = 0; b < nb; b += 2) {
+                int bb = b + c;
+                if (bb >= nb) continue;
+                const uint8_t *blk = rowp + (size_t)bb * 210;
+                float d = qk_h2f(qk_rd16(blk + 208));
+                uint64_t q64 = *(const uint64_t *)(blk + k * 8);
+                uint64_t h64 = *(const uint64_t *)(blk + 128 + ck * 32 + ((kk * 8) & 31));
+                uint32_t q0 = (uint32_t)q64, q1 = (uint32_t)(q64 >> 32);
+                uint32_t h0 = (uint32_t)h64, h1 = (uint32_t)(h64 >> 32);
+                float s0 = d * (float)((const int8_t *)blk)[192 + is];
+                float s1 = d * (float)((const int8_t *)blk)[196 + is];
+                const float *xb = xs + (size_t)bb * 272 + (2 * ck) * 68 + kk * 8;
+                float4 x0 = *(const float4 *)xb;
+                float4 x1 = *(const float4 *)(xb + 4);
+                float4 x2 = *(const float4 *)(xb + 68);
+                float4 x3 = *(const float4 *)(xb + 72);
+                float dl = 0.0f, dh = 0.0f;
+                int uu;
+#define QQ4(qw, hw, sh, xv) { uu = (int)(((qw) >> (sh)) & 15u) | \
+                    ((int)(((hw) >> (sh)) & 3u) << 4); dl += (float)(uu - 32) * (xv); }
+                QQ4(q0, h0 >> fo, 0, x0.x)
+                QQ4(q0, h0 >> fo, 8, x0.y)
+                QQ4(q0, h0 >> fo, 16, x0.z)
+                QQ4(q0, h0 >> fo, 24, x0.w)
+                QQ4(q1, h1 >> fo, 0, x1.x)
+                QQ4(q1, h1 >> fo, 8, x1.y)
+                QQ4(q1, h1 >> fo, 16, x1.z)
+                QQ4(q1, h1 >> fo, 24, x1.w)
+#undef QQ4
+#define QQ4H(qw, hw, sh, xv) { uu = (int)(((qw) >> ((sh) + 4)) & 15u) | \
+                    ((int)(((hw) >> ((sh) + 4)) & 3u) << 4); dh += (float)(uu - 32) * (xv); }
+                QQ4H(q0, h0 >> fo, 0, x2.x)
+                QQ4H(q0, h0 >> fo, 8, x2.y)
+                QQ4H(q0, h0 >> fo, 16, x2.z)
+                QQ4H(q0, h0 >> fo, 24, x2.w)
+                QQ4H(q1, h1 >> fo, 0, x3.x)
+                QQ4H(q1, h1 >> fo, 8, x3.y)
+                QQ4H(q1, h1 >> fo, 16, x3.z)
+                QQ4H(q1, h1 >> fo, 24, x3.w)
+#undef QQ4H
+                acc += s0 * dl + s1 * dh;
+            }
+            for (int k2 = 16; k2 > 0; k2 >>= 1)
+                acc += __shfl_down_sync(0xffffffffu, acc, k2);
+            if (lane == 0) qk_store_f16(y2, row, acc, kv_half);
+        }
+    }
+}
+
+__global__ void __attribute__((amdgpu_num_vgpr(64))) q4k_qkv_norm_rope_hw(const uint8_t *W0, float *y0, int N0,
+                                    const uint8_t *W1, float *y1, int N1,
+                                    const uint8_t *W2, float *y2, int N2,
+                                    const float *x, const float *gamma,
+                                    float *xn_out, int K, float eps,
+                                    int pos0, float base, const float *ff,
+                                    int hd, int kv_half, const float *ropecs)
+{
+    __shared__ float xs[3264];
+    __shared__ float red[32];
+    __shared__ float ctab[64], stab[64];
+    int tid = (int)threadIdx.x;
+    int lane_t = tid & 31, wid = tid >> 5;
+    const float4 *x4 = (const float4 *)x;
+    const float4 *g4 = (const float4 *)gamma;
+    float4 *s4 = (float4 *)xs;
+    int n4 = K >> 2;
+    int bd = (int)blockDim.x;
+    float ss = 0.0f;
+    for (int j = tid; j < n4; j += bd) {
+        float4 w = x4[j];
+        int b0_ = j >> 6, jj_ = j & 63;
+        s4[b0_ * 68 + (jj_ >> 4) * 17 + (jj_ & 15)] = w;
+        ss += w.x * w.x + w.y * w.y + w.z * w.z + w.w * w.w;
+    }
+    for (int o = 16; o; o >>= 1)
+        ss += __shfl_down_sync(0xffffffffu, ss, o);
+    if (lane_t == 0) red[wid] = ss;
+    __syncthreads();
+    int nw_t = (bd + 31) >> 5;
+    float tot = 0.0f;
+    for (int w = 0; w < nw_t; w++) tot += red[w];
+    float inv = rsqrtf(tot / (float)K + eps);
+    for (int j = tid; j < n4; j += bd) {
+        int b0_ = j >> 6, jj_ = j & 63;
+        int di = b0_ * 68 + (jj_ >> 4) * 17 + (jj_ & 15);
+        float4 w = s4[di], g = g4[j];
+        s4[di] = make_float4(w.x * inv * g.x, w.y * inv * g.y,
+                             w.z * inv * g.z, w.w * inv * g.w);
+    }
+    {
+        int half_t = hd >> 1;
+        if (half_t > 64) half_t = 64;
+        if (tid < half_t) {
+            if (ropecs) {
+                int bo = pos0 * hd;
+                ctab[tid] = ropecs[bo + tid];
+                stab[tid] = ropecs[bo + (hd >> 1) + tid];
+            } else {
+                float freq = powf(base, -(float)(2 * tid) / (float)hd);
+                if (ff) freq /= ff[tid];
+                float ang = (float)pos0 * freq;
+                ctab[tid] = cosf(ang);
+                stab[tid] = sinf(ang);
+            }
+        }
+    }
+    __syncthreads();
+    int nb = K / 256;
+    int lane = tid & 31;
+    int nw = (gridDim.x * blockDim.x) >> 5;
+    int bl = lane >> 3;
+    int j = lane & 7;
+    int p = j >> 1;
+    int hh = j & 1;
+    int P0 = (N0 + 1) / 2, P1 = (N1 + 1) / 2;
+    int P2 = N2 > 0 ? (N2 + 1) / 2 : 0;
+    int q4total = P0 + P1 + P2;
+    int N2a = N2 < 0 ? -N2 : 0;
+    int total = q4total + N2a;
+    int half = hd >> 1;
+    const int gw_start = (blockIdx.x * blockDim.x + tid) >> 5;
+    int Htot_b = P0 + P1;
+    int Hbase_b = 0, Hextra_b = 0, light_warps = 0, lid = 0, Hn = 0, Ln = 0;
+    if (N2 < 0) {
+        Hbase_b = Htot_b / nw;
+        Hextra_b = Htot_b - Hbase_b * nw;
+        light_warps = nw - Hextra_b;
+        if (gw_start < Hextra_b) {
+            Hn = Hbase_b + 1;
+            Ln = 0;
+        } else {
+            Hn = Hbase_b;
+            lid = gw_start - Hextra_b;
+            Ln = (light_warps > 0) ? (N2a - lid + light_warps - 1) / light_warps : 0;
+        }
+    }
+    for (int it = 0;; it++) {
+        int u;
+        if (N2 < 0) {
+            if (it < Hn) u = gw_start + it * nw;
+            else if (it < Hn + Ln) {
+                int row = lid + (it - Hn) * light_warps;
+                u = q4total + row;
+            } else break;
+        } else {
+            u = gw_start + it * nw;
+            if (u >= total) break;
+        }
+        if (u < q4total) {
+            const uint8_t *W;
+            float *Y;
+            int n, r0, local, is_kv = 0;
+            if (u < P0) { W = W0; Y = y0; n = N0; local = u; r0 = u * 2; }
+            else if (u < P0 + P1) {
+                W = W1; Y = y1; n = N1; local = u - P0; r0 = local * 2;
+                is_kv = 1;
+            } else {
+                W = W2; Y = y2; n = N2; local = u - P0 - P1; r0 = local * 2;
+                is_kv = 2;
+            }
+            int r1 = r0 + 1;
+            int has2 = r1 < n;
+            int c_half = lane >> 4;
+            int kk = lane & 15;
+            int row = (c_half == 0 || !has2) ? r0 : r1;
+            const uint8_t *prow = W + (size_t)row * nb * 144;
+            float acc = 0.0f;
+            int chunk = kk >> 2;
+            int sub = kk & 3;
+#pragma unroll 2
+            for (int b = 0; b < nb; b++) {
+                const uint8_t *blk = prow + (size_t)b * 144;
+                uint4 hd = *(const uint4 *)blk;
+                uint2 q2 = *(const uint2 *)(blk + 16 + kk * 8);
+                float d = qk_h2f((uint16_t)(hd.x & 0xffffu));
+                float dm = qk_h2f((uint16_t)(hd.x >> 16));
+                float s0, m0, s1, m1;
+                q4k_scale_pair(hd.y, hd.z, hd.w, chunk, &s0, &m0, &s1, &m1);
+                float ds0 = d * s0, mm0 = dm * m0;
+                float ds1 = d * s1, mm1 = dm * m1;
+                const float *xl = xs + (size_t)b * 272 + 68 * chunk + 8 * sub;
+                const float *xh = xl + 32;
+                float4 A0 = *(const float4 *)xl;
+                float4 A1 = *(const float4 *)(xl + 4);
+                float4 C0 = *(const float4 *)xh;
+                float4 C1 = *(const float4 *)(xh + 4);
+#define Q4HWB(acc, qw_, av_, cv_, dsa, mma, dsb, mmb) do { \
+                    acc += (dsa * (float)((qw_) & 0xFu) - mma) * (av_).x; \
+                    acc += (dsb * (float)(((qw_) >> 4) & 0xFu) - mmb) * (cv_).x; \
+                    acc += (dsa * (float)(((qw_) >> 8) & 0xFu) - mma) * (av_).y; \
+                    acc += (dsb * (float)(((qw_) >> 12) & 0xFu) - mmb) * (cv_).y; \
+                    acc += (dsa * (float)(((qw_) >> 16) & 0xFu) - mma) * (av_).z; \
+                    acc += (dsb * (float)(((qw_) >> 20) & 0xFu) - mmb) * (cv_).z; \
+                    acc += (dsa * (float)(((qw_) >> 24) & 0xFu) - mma) * (av_).w; \
+                    acc += (dsb * (float)((qw_) >> 28) - mmb) * (cv_).w; \
+                } while (0)
+                Q4HWB(acc, q2.x, A0, C0, ds0, mm0, ds1, mm1);
+                Q4HWB(acc, q2.y, A1, C1, ds0, mm0, ds1, mm1);
+#undef Q4HWB
+            }
+            for (int k2 = 8; k2 > 0; k2 >>= 1)
+                acc += __shfl_down_sync(0xffffffffu, acc, k2, 16);
+            float other = __shfl_xor_sync(0xffffffffu, acc, 16);
+            if (kk == 0) {
+                if (is_kv < 2) {
+                    if (c_half == 0) {
+                        int jj = local % half;
+                        float c = ctab[jj], s = stab[jj];
+                        float v0 = acc * c - other * s;
+                        float v1 = acc * s + other * c;
+                        if (is_kv == 0) { y0[r0] = v0; if (has2) y0[r1] = v1; }
+                        else {
+                            qk_store_f16(Y, r0, v0, kv_half);
+                            if (has2) qk_store_f16(Y, r1, v1, kv_half);
+                        }
+                    }
+                } else {
+                    if (is_kv == 0) y0[row] = acc;
+                    else qk_store_f16(Y, row, acc, kv_half);
+                }
+            }
+
+        } else {
+            int row = u - q4total;
+            int c = lane >> 4;
+            int k = lane & 15;
+            int ck = k >> 3;
+            int kk = k & 7;
+            int fo = 2 * (kk >> 2);
+            int is = ck * 8 + (kk >> 1);
+            const uint8_t *rowp = W2 + (size_t)row * nb * 210;
+            float acc = 0.0f;
+            for (int b = 0; b < nb; b += 2) {
+                int bb = b + c;
+                if (bb >= nb) continue;
+                const uint8_t *blk = rowp + (size_t)bb * 210;
+                float d = qk_h2f(qk_rd16(blk + 208));
+                uint32_t q0 = *(const uint32_t *)(blk + k * 8);
+                uint32_t q1 = *(const uint32_t *)(blk + k * 8 + 4);
+                uint32_t h0 = *(const uint32_t *)(blk + 128 + ck * 32 + ((kk * 8) & 31));
+                uint32_t h1 = *(const uint32_t *)(blk + 128 + ck * 32 + ((kk * 8) & 31) + 4);
+                float s0 = d * (float)((const int8_t *)blk)[192 + is];
+                float s1 = d * (float)((const int8_t *)blk)[196 + is];
+                const float *xb = xs + (size_t)bb * 272 + (2 * ck) * 68 + kk * 8;
+                float4 x0 = *(const float4 *)xb;
+                float4 x1 = *(const float4 *)(xb + 4);
+                float4 x2 = *(const float4 *)(xb + 68);
+                float4 x3 = *(const float4 *)(xb + 72);
+                float dl = 0.0f, dh = 0.0f;
+                int uu;
+#define QQ4(qw, hw, sh, xv) { uu = (int)(((qw) >> (sh)) & 15u) | \
+                    ((int)(((hw) >> (sh)) & 3u) << 4); dl += (float)(uu - 32) * (xv); }
+                QQ4(q0, h0 >> fo, 0, x0.x)
+                QQ4(q0, h0 >> fo, 8, x0.y)
+                QQ4(q0, h0 >> fo, 16, x0.z)
+                QQ4(q0, h0 >> fo, 24, x0.w)
+                QQ4(q1, h1 >> fo, 0, x1.x)
+                QQ4(q1, h1 >> fo, 8, x1.y)
+                QQ4(q1, h1 >> fo, 16, x1.z)
+                QQ4(q1, h1 >> fo, 24, x1.w)
+#undef QQ4
+#define QQ4H(qw, hw, sh, xv) { uu = (int)(((qw) >> ((sh) + 4)) & 15u) | \
+                    ((int)(((hw) >> ((sh) + 4)) & 3u) << 4); dh += (float)(uu - 32) * (xv); }
+                QQ4H(q0, h0 >> fo, 0, x2.x)
+                QQ4H(q0, h0 >> fo, 8, x2.y)
+                QQ4H(q0, h0 >> fo, 16, x2.z)
+                QQ4H(q0, h0 >> fo, 24, x2.w)
+                QQ4H(q1, h1 >> fo, 0, x3.x)
+                QQ4H(q1, h1 >> fo, 8, x3.y)
+                QQ4H(q1, h1 >> fo, 16, x3.z)
+                QQ4H(q1, h1 >> fo, 24, x3.w)
+#undef QQ4H
+                acc += s0 * dl + s1 * dh;
+            }
+            for (int k2 = 16; k2 > 0; k2 >>= 1)
+                acc += __shfl_down_sync(0xffffffffu, acc, k2);
+            if (lane == 0) qk_store_f16(y2, row, acc, kv_half);
+        }
+    }
+}
+
+__global__ void q4k_qkv_norm_rope_w_b16(const uint8_t *W0, float *y0, int N0,
+                                    const uint8_t *W1, float *y1, int N1,
+                                    const uint8_t *W2, float *y2, int N2,
+                                    const float *x, const float *gamma,
+                                    float *xn_out, int K, float eps,
+                                    int pos0, float base, const float *ff,
+                                    int hd, int kv_half, const float *ropecs)
+{
+    __shared__ float xs[3072];
+    __shared__ float red[32];
+    __shared__ float ctab[64], stab[64];
+    int tid = (int)threadIdx.x;
+    int lane_t = tid & 31, wid = tid >> 5;
+    const float4 *x4 = (const float4 *)x;
+    const float4 *g4 = (const float4 *)gamma;
+    float4 *s4 = (float4 *)xs;
+    int n4 = K >> 2;
+    int bd = (int)blockDim.x;
+    float ss = 0.0f;
+    for (int j = tid; j < n4; j += bd) {
+        float4 w = x4[j];
+        s4[j] = w;
+        ss += w.x * w.x + w.y * w.y + w.z * w.z + w.w * w.w;
+    }
+    for (int o = 16; o; o >>= 1)
+        ss += __shfl_down_sync(0xffffffffu, ss, o);
+    if (lane_t == 0) red[wid] = ss;
+    __syncthreads();
+    int nw_t = (bd + 31) >> 5;
+    float tot = 0.0f;
+    for (int w = 0; w < nw_t; w++) tot += red[w];
+    float inv = rsqrtf(tot / (float)K + eps);
+    for (int j = tid; j < n4; j += bd) {
+        float4 w = s4[j], g = g4[j];
+        s4[j] = make_float4(w.x * inv * g.x, w.y * inv * g.y,
+                            w.z * inv * g.z, w.w * inv * g.w);
+    }
+    {
+        int half_t = hd >> 1;
+        if (half_t > 64) half_t = 64;
+        if (tid < half_t) {
+            if (ropecs) {
+                int bo = pos0 * hd;
+                ctab[tid] = ropecs[bo + tid];
+                stab[tid] = ropecs[bo + (hd >> 1) + tid];
+            } else {
+                float freq = powf(base, -(float)(2 * tid) / (float)hd);
+                if (ff) freq /= ff[tid];
+                float ang = (float)pos0 * freq;
+                ctab[tid] = cosf(ang);
+                stab[tid] = sinf(ang);
+            }
+        }
+    }
+    __syncthreads();
+    int nb = K / 256;
+    int lane = tid & 31;
+    int nw = (gridDim.x * blockDim.x) >> 5;
+    int bl = lane >> 3;
+    int j = lane & 7;
+    int p = j >> 1;
+    int hh = j & 1;
+    int P0 = (N0 + 1) / 2, P1 = (N1 + 1) / 2;
+    int P2 = N2 > 0 ? (N2 + 1) / 2 : 0;
+    int q4total = P0 + P1 + P2;
+    int N2a = N2 < 0 ? -N2 : 0;
+    int total = q4total + N2a;
+    int half = hd >> 1;
+    for (int u = (blockIdx.x * blockDim.x + tid) >> 5; u < total; u += nw) {
+        if (u < q4total) {
+            const uint8_t *W;
+            float *Y;
+            int n, r0, local, is_kv = 0;
+            if (u < P0) { W = W0; Y = y0; n = N0; local = u; r0 = u * 2; }
+            else if (u < P0 + P1) {
+                W = W1; Y = y1; n = N1; local = u - P0; r0 = local * 2;
+                is_kv = 1;
+            } else {
+                W = W2; Y = y2; n = N2; local = u - P0 - P1; r0 = local * 2;
+                is_kv = 2;
+            }
+            int r1 = r0 + 1;
+            int has2 = r1 < n;
+            const uint8_t *p0 =
+                W + ((size_t)(r0 >> 4) * nb * 16 + (r0 & 15)) * 144;
+            const uint8_t *p1 = has2 ? p0 + 144 : p0;
+            float a0 = 0.0f, a1 = 0.0f;
+            for (int b0 = 0; b0 < nb; b0 += 4) {
+                int bb = b0 + bl;
+                if (bb >= nb) continue;
+                const uint8_t *blk0 = p0 + (size_t)bb * 2304;
+                const uint8_t *blk1 = p1 + (size_t)bb * 2304;
+                uint4 hd0 = *(const uint4 *)blk0;
+                uint4 hd1 = *(const uint4 *)blk1;
+                float d0 = qk_h2f((uint16_t)(hd0.x & 0xffffu));
+                float dm0 = qk_h2f((uint16_t)(hd0.x >> 16));
+                float d1 = qk_h2f((uint16_t)(hd1.x & 0xffffu));
+                float dm1 = qk_h2f((uint16_t)(hd1.x >> 16));
+                float s00, m00, s01, m01, s10, m10, s11, m11;
+                q4k_scale_pair(hd0.y, hd0.z, hd0.w, p, &s00, &m00, &s01, &m01);
+                q4k_scale_pair(hd1.y, hd1.z, hd1.w, p, &s10, &m10, &s11, &m11);
+                float ds00 = d0 * s00, mm00 = dm0 * m00;
+                float ds01 = d0 * s01, mm01 = dm0 * m01;
+                float ds10 = d1 * s10, mm10 = dm1 * m10;
+                float ds11 = d1 * s11, mm11 = dm1 * m11;
+                const uint8_t *qb0 = blk0 + 16 + j * 16;
+                const uint8_t *qb1 = blk1 + 16 + j * 16;
+                const float *xb = xs + (size_t)bb * 256 + 64 * p + 16 * hh;
+#pragma unroll
+                for (int o = 0; o < 4; o++) {
+                    float4 av = *(const float4 *)(xb + o * 4);
+                    float4 cv = *(const float4 *)(xb + 32 + o * 4);
+                    uint32_t w0 = *(const uint32_t *)(qb0 + o * 4);
+                    uint32_t w1 = *(const uint32_t *)(qb1 + o * 4);
+#define Q4WW(acc, qw_, av_, cv_, dsa, mma, dsb, mmb) do { \
+                        acc += (dsa * (float)((qw_) & 0xFu) - mma) * (av_).x; \
+                        acc += (dsb * (float)(((qw_) >> 4) & 0xFu) - mmb) * (cv_).x; \
+                        acc += (dsa * (float)(((qw_) >> 8) & 0xFu) - mma) * (av_).y; \
+                        acc += (dsb * (float)(((qw_) >> 12) & 0xFu) - mmb) * (cv_).y; \
+                        acc += (dsa * (float)(((qw_) >> 16) & 0xFu) - mma) * (av_).z; \
+                        acc += (dsb * (float)(((qw_) >> 20) & 0xFu) - mmb) * (cv_).z; \
+                        acc += (dsa * (float)(((qw_) >> 24) & 0xFu) - mma) * (av_).w; \
+                        acc += (dsb * (float)((qw_) >> 28) - mmb) * (cv_).w; \
+                    } while (0)
+                    Q4WW(a0, w0, av, cv, ds00, mm00, ds01, mm01);
+                    if (has2) Q4WW(a1, w1, av, cv, ds10, mm10, ds11, mm11);
+#undef Q4WW
+                }
+            }
+            for (int k2 = 16; k2 > 0; k2 >>= 1) {
+                a0 += __shfl_down_sync(0xffffffffu, a0, k2);
+                a1 += __shfl_down_sync(0xffffffffu, a1, k2);
+            }
+            if (lane == 0) {
+                if (has2) {
+                    if (is_kv < 2) {
+                        int jj = local % half;
+                        float c = ctab[jj], s = stab[jj];
+                        float v0 = a0 * c - a1 * s;
+                        float v1 = a0 * s + a1 * c;
+                        if (is_kv == 0) { y0[r0] = v0; y0[r1] = v1; }
+                        else {
+                            qk_store_f16(Y, r0, v0, kv_half);
+                            qk_store_f16(Y, r1, v1, kv_half);
+                        }
+                    } else {
+                        qk_store_f16(Y, r0, a0, kv_half);
+                        qk_store_f16(Y, r1, a1, kv_half);
+                    }
+                } else {
+                    if (is_kv == 0) y0[r0] = a0;
+                    else qk_store_f16(Y, r0, a0, kv_half);
+                }
+            }
+        } else {
+            int row = u - q4total;
+            int c = lane >> 4;
+            int k = lane & 15;
+            int ck = k >> 3;
+            int kk = k & 7;
+            int fo = 2 * (kk >> 2);
+            int is = ck * 8 + (kk >> 1);
+            const uint8_t *rowp =
+                W2 + ((size_t)(row >> 4) * nb * 16 + (row & 15)) * 210;
+            float acc = 0.0f;
+            for (int b = 0; b < nb; b += 2) {
+                int bb = b + c;
+                if (bb >= nb) continue;
+                const uint8_t *blk = rowp + (size_t)bb * 3360;
+                float d = qk_h2f(qk_rd16(blk + 208));
+                uint32_t q0 = *(const uint32_t *)(blk + k * 8);
+                uint32_t q1 = *(const uint32_t *)(blk + k * 8 + 4);
+                uint32_t h0 = *(const uint32_t *)(blk + 128 + ck * 32 + ((kk * 8) & 31));
+                uint32_t h1 = *(const uint32_t *)(blk + 128 + ck * 32 + ((kk * 8) & 31) + 4);
+                float s0 = d * (float)((const int8_t *)blk)[192 + is];
+                float s1 = d * (float)((const int8_t *)blk)[196 + is];
+                const float *xb = xs + (size_t)bb * 256 + ck * 128 + kk * 8;
+                float4 x0 = *(const float4 *)xb;
+                float4 x1 = *(const float4 *)(xb + 4);
+                float4 x2 = *(const float4 *)(xb + 64);
+                float4 x3 = *(const float4 *)(xb + 68);
+                float dl = 0.0f, dh = 0.0f;
+                int uu;
+#define QQ4(qw, hw, sh, xv) { uu = (int)(((qw) >> (sh)) & 15u) | \
+                    ((int)(((hw) >> (sh)) & 3u) << 4); dl += (float)(uu - 32) * (xv); }
+                QQ4(q0, h0 >> fo, 0, x0.x)
+                QQ4(q0, h0 >> fo, 8, x0.y)
+                QQ4(q0, h0 >> fo, 16, x0.z)
+                QQ4(q0, h0 >> fo, 24, x0.w)
+                QQ4(q1, h1 >> fo, 0, x1.x)
+                QQ4(q1, h1 >> fo, 8, x1.y)
+                QQ4(q1, h1 >> fo, 16, x1.z)
+                QQ4(q1, h1 >> fo, 24, x1.w)
+#undef QQ4
+#define QQ4H(qw, hw, sh, xv) { uu = (int)(((qw) >> ((sh) + 4)) & 15u) | \
+                    ((int)(((hw) >> ((sh) + 4)) & 3u) << 4); dh += (float)(uu - 32) * (xv); }
+                QQ4H(q0, h0 >> fo, 0, x2.x)
+                QQ4H(q0, h0 >> fo, 8, x2.y)
+                QQ4H(q0, h0 >> fo, 16, x2.z)
+                QQ4H(q0, h0 >> fo, 24, x2.w)
+                QQ4H(q1, h1 >> fo, 0, x3.x)
+                QQ4H(q1, h1 >> fo, 8, x3.y)
+                QQ4H(q1, h1 >> fo, 16, x3.z)
+                QQ4H(q1, h1 >> fo, 24, x3.w)
+#undef QQ4H
+                acc += s0 * dl + s1 * dh;
+            }
+            for (int k2 = 16; k2 > 0; k2 >>= 1)
+                acc += __shfl_down_sync(0xffffffffu, acc, k2);
+            if (lane == 0) qk_store_f16(y2, row, acc, kv_half);
+        }
+    }
+}
+
+typedef _Float16 k_h2 __attribute__((ext_vector_type(2)));
+static inline __device__ k_h2 k_dot2_lo(uint32_t w, uint32_t hi)
+{
+    uint32_t u = hi | ((w) & 0xFu) | (((w) & 0x00000F00u) << 8);
+    k_h2 h;
+    __builtin_memcpy(&h, &u, 4);
+    return h;
+}
+static inline __device__ k_h2 k_dot2_hi(uint32_t w, uint32_t hi)
+{
+    uint32_t u = hi | (((w) >> 16) & 0xFu) | (((w) >> 8) & 0x000F0000u);
+    k_h2 h;
+    __builtin_memcpy(&h, &u, 4);
+    return h;
+}
+static inline __device__ k_h2 k_h2sub1(k_h2 a)
+{
+    const uint32_t mu = 0x64006400u;
+    k_h2 m;
+    __builtin_memcpy(&m, &mu, 4);
+    return a - m;
+}
+static inline __device__ float k_fdot2(float acc, k_h2 a, k_h2 b)
+{
+    return __builtin_amdgcn_fdot2(a, b, acc, false);
+}
+
+/* fp16 dot2 gate/up Q4_K GEMV: x in fp16, nibble pairs expanded to half via
+ * the 1024-mantissa trick (exact integers), fp32 accumulation. */
+__global__ void q4k_gate_silu_norm_d2(const uint8_t *Wg, const uint8_t *Wu,
+                                      float *h, int N, const float *x,
+                                      const float *gamma, int K, float eps)
+{
+    __shared__ float xs[3072];
+    __shared__ __align__(16) _Float16 xh[3072];
+    __shared__ float xsum[192];
     __shared__ float red[32];
     int tid = threadIdx.x;
     int lane_t = tid & 31, wid = tid >> 5;
@@ -2437,44 +3841,402 @@ __global__ void q4k_gate_silu_norm_wide(const uint8_t *Wg, const uint8_t *Wu,
     int n4 = K >> 2;
     int bd = (int)blockDim.x;
     float ss = 0.0f;
-    if (n4 <= 4 * bd) {
-        float4 w0, w1, w2, w3;
-        int h0 = tid < n4, h1 = tid + bd < n4;
-        int h2 = tid + 2 * bd < n4, h3 = tid + 3 * bd < n4;
-        if (h0) { w0 = x4[tid]; ss += w0.x*w0.x + w0.y*w0.y + w0.z*w0.z + w0.w*w0.w; }
-        if (h1) { w1 = x4[tid+bd]; ss += w1.x*w1.x + w1.y*w1.y + w1.z*w1.z + w1.w*w1.w; }
-        if (h2) { w2 = x4[tid+2*bd]; ss += w2.x*w2.x + w2.y*w2.y + w2.z*w2.z + w2.w*w2.w; }
-        if (h3) { w3 = x4[tid+3*bd]; ss += w3.x*w3.x + w3.y*w3.y + w3.z*w3.z + w3.w*w3.w; }
-        for (int o = 16; o; o >>= 1)
-            ss += __shfl_down_sync(0xffffffffu, ss, o);
-        if (lane_t == 0) red[wid] = ss;
-        __syncthreads();
-        int nw_t = (bd + 31) >> 5;
-        float tot = 0.0f;
-        for (int w = 0; w < nw_t; w++) tot += red[w];
-        float inv = rsqrtf(tot / (float)K + eps);
-        if (h0) { int j = tid; float4 g = g4[j]; s4[j] = make_float4(w0.x*inv*g.x,w0.y*inv*g.y,w0.z*inv*g.z,w0.w*inv*g.w); }
-        if (h1) { int j = tid+bd; float4 g = g4[j]; s4[j] = make_float4(w1.x*inv*g.x,w1.y*inv*g.y,w1.z*inv*g.z,w1.w*inv*g.w); }
-        if (h2) { int j = tid+2*bd; float4 g = g4[j]; s4[j] = make_float4(w2.x*inv*g.x,w2.y*inv*g.y,w2.z*inv*g.z,w2.w*inv*g.w); }
-        if (h3) { int j = tid+3*bd; float4 g = g4[j]; s4[j] = make_float4(w3.x*inv*g.x,w3.y*inv*g.y,w3.z*inv*g.z,w3.w*inv*g.w); }
-    } else {
-        for (int j = tid; j < n4; j += bd) {
-            float4 w = x4[j];
-            s4[j] = w;
-            ss += w.x * w.x + w.y * w.y + w.z * w.z + w.w * w.w;
+    for (int j = tid; j < n4; j += bd) {
+        float4 w = x4[j];
+        s4[j] = w;
+        ss += w.x * w.x + w.y * w.y + w.z * w.z + w.w * w.w;
+    }
+    for (int o = 16; o; o >>= 1)
+        ss += __shfl_down_sync(0xffffffffu, ss, o);
+    if (lane_t == 0) red[wid] = ss;
+    __syncthreads();
+    int nw_t = (bd + 31) >> 5;
+    float tot = 0.0f;
+    for (int w = 0; w < nw_t; w++) tot += red[w];
+    float inv = rsqrtf(tot / (float)K + eps);
+    for (int j = tid; j < n4; j += bd) {
+        float4 w = s4[j], g = g4[j];
+        s4[j] = make_float4(w.x * inv * g.x, w.y * inv * g.y,
+                            w.z * inv * g.z, w.w * inv * g.w);
+    }
+    __syncthreads();
+    for (int m = tid; m < 192; m += bd) {
+        const float *xp = xs + m * 16;
+        k_h2 *hp = (k_h2 *)(xh + m * 16);
+        float sm = 0.0f;
+        for (int i = 0; i < 8; ++i) {
+            k_h2 v;
+            v.x = (_Float16)xp[2 * i];
+            v.y = (_Float16)xp[2 * i + 1];
+            hp[i] = v;
+            sm += (float)v.x + (float)v.y;
         }
-        for (int o = 16; o; o >>= 1)
-            ss += __shfl_down_sync(0xffffffffu, ss, o);
-        if (lane_t == 0) red[wid] = ss;
-        __syncthreads();
-        int nw_t = (bd + 31) >> 5;
-        float tot = 0.0f;
-        for (int w = 0; w < nw_t; w++) tot += red[w];
-        float inv = rsqrtf(tot / (float)K + eps);
-        for (int j = tid; j < n4; j += bd) {
-            float4 w = s4[j], g = g4[j];
-            s4[j] = make_float4(w.x*inv*g.x, w.y*inv*g.y, w.z*inv*g.z, w.w*inv*g.w);
+        xsum[m] = sm;
+    }
+    __syncthreads();
+    int nb = K / 256;
+    int lane = tid & 31;
+    int nw = (gridDim.x * blockDim.x) >> 5;
+    int bl = lane >> 3;
+    int j = lane & 7;
+    int p = j >> 1;
+    int hf = j & 1;
+    for (int row = (blockIdx.x * blockDim.x + tid) >> 5; row < N; row += nw) {
+        const uint8_t *pg = Wg + (size_t)row * nb * 144;
+        const uint8_t *pu = Wu + (size_t)row * nb * 144;
+        float ag = 0.0f, au = 0.0f;
+        for (int b0 = 0; b0 < nb; b0 += 4) {
+            int bb = b0 + bl;
+            const uint8_t *bg = pg + (size_t)bb * 144;
+            const uint8_t *bu = pu + (size_t)bb * 144;
+            uint4 hg = *(const uint4 *)bg;
+            uint4 hu = *(const uint4 *)bu;
+            uint4 qg = *(const uint4 *)(bg + 16 + j * 16);
+            uint4 qu = *(const uint4 *)(bu + 16 + j * 16);
+            float dgL = 0.0f, dgH = 0.0f, duL = 0.0f, duH = 0.0f;
+            int xb = bb * 256 + 64 * p + 16 * hf;
+#define KD2W(wg, wu, OFF) do { \
+                k_h2 xl0 = *(const k_h2 *)(xh + xb + (OFF)); \
+                k_h2 xl1 = *(const k_h2 *)(xh + xb + (OFF) + 2); \
+                k_h2 xh0 = *(const k_h2 *)(xh + xb + 32 + (OFF)); \
+                k_h2 xh1 = *(const k_h2 *)(xh + xb + 32 + (OFF) + 2); \
+                k_h2 gl0 = k_h2sub1(k_dot2_lo(wg, 0x64006400u)); \
+                k_h2 gl1 = k_h2sub1(k_dot2_hi(wg, 0x64006400u)); \
+                uint32_t wgh = (wg) >> 4; \
+                k_h2 gh0 = k_h2sub1(k_dot2_lo(wgh, 0x64006400u)); \
+                k_h2 gh1 = k_h2sub1(k_dot2_hi(wgh, 0x64006400u)); \
+                k_h2 ul0 = k_h2sub1(k_dot2_lo(wu, 0x64006400u)); \
+                k_h2 ul1 = k_h2sub1(k_dot2_hi(wu, 0x64006400u)); \
+                uint32_t wuh = (wu) >> 4; \
+                k_h2 uh0 = k_h2sub1(k_dot2_lo(wuh, 0x64006400u)); \
+                k_h2 uh1 = k_h2sub1(k_dot2_hi(wuh, 0x64006400u)); \
+                dgL = k_fdot2(dgL, gl0, xl0); dgL = k_fdot2(dgL, gl1, xl1); \
+                dgH = k_fdot2(dgH, gh0, xh0); dgH = k_fdot2(dgH, gh1, xh1); \
+                duL = k_fdot2(duL, ul0, xl0); duL = k_fdot2(duL, ul1, xl1); \
+                duH = k_fdot2(duH, uh0, xh0); duH = k_fdot2(duH, uh1, xh1); \
+            } while (0)
+            KD2W(qg.x, qu.x, 0);
+            KD2W(qg.y, qu.y, 4);
+            KD2W(qg.z, qu.z, 8);
+            KD2W(qg.w, qu.w, 12);
+#undef KD2W
+            int ml = bb * 16 + 4 * p + hf;
+            float sL = xsum[ml], sH = xsum[ml + 2];
+            float dg = qk_h2f((uint16_t)(hg.x & 0xffffu));
+            float dmg = qk_h2f((uint16_t)(hg.x >> 16));
+            float du = qk_h2f((uint16_t)(hu.x & 0xffffu));
+            float dmu = qk_h2f((uint16_t)(hu.x >> 16));
+            float sg0, mg0, sg1, mg1, su0, mu0, su1, mu1;
+            q4k_scale_pair(hg.y, hg.z, hg.w, p, &sg0, &mg0, &sg1, &mg1);
+            q4k_scale_pair(hu.y, hu.z, hu.w, p, &su0, &mu0, &su1, &mu1);
+            float dsg0 = dg * sg0, mmg0 = dmg * mg0;
+            float dsg1 = dg * sg1, mmg1 = dmg * mg1;
+            float dsu0 = du * su0, mmu0 = dmu * mu0;
+            float dsu1 = du * su1, mmu1 = dmu * mu1;
+            ag += dsg0 * dgL - mmg0 * sL + dsg1 * dgH - mmg1 * sH;
+            au += dsu0 * duL - mmu0 * sL + dsu1 * duH - mmu1 * sH;
         }
+        for (int k2 = 16; k2 > 0; k2 >>= 1) {
+            ag += __shfl_down_sync(0xffffffffu, ag, k2);
+            au += __shfl_down_sync(0xffffffffu, au, k2);
+        }
+        if (lane == 0) {
+            float v = ag;
+            float dd = 1.0f + expf(-v);
+            h[row] = (dd == INFINITY ? v * 0.0f : v / dd) * au;
+        }
+    }
+}
+
+/* Wide-load gate/up Q4_K GEMV with fused RMSNorm + SwiGLU. */
+__device__ __forceinline__ int kllm_sdot4(uint32_t a, uint32_t b)
+{
+    int r = 0;
+    asm volatile("v_dot4_i32_i8 %0, %1, %2, %0" : "+v"(r) : "v"(a), "v"(b));
+    return r;
+}
+
+/* Integer-dot (int8 activations, v_dot4_i32_i8) gate/up Q4_K GEMV. */
+__global__ void q4k_gate_silu_norm_i8(const uint8_t *Wg, const uint8_t *Wu,
+                                      float *h, int N, const float *x,
+                                      const float *gamma, int K, float eps)
+{
+    __shared__ float xs[3072];
+    __shared__ float red[32];
+    __shared__ __align__(16) signed char qxs[3072];
+    __shared__ float sx32[96];
+    __shared__ int sum16[192];
+    int tid = threadIdx.x;
+    int lane_t = tid & 31, wid = tid >> 5;
+    const float4 *x4 = (const float4 *)x;
+    const float4 *g4 = (const float4 *)gamma;
+    float4 *s4 = (float4 *)xs;
+    int n4 = K >> 2;
+    int bd = (int)blockDim.x;
+    float ss = 0.0f;
+    for (int j = tid; j < n4; j += bd) {
+        float4 w = x4[j];
+        s4[j] = w;
+        ss += w.x * w.x + w.y * w.y + w.z * w.z + w.w * w.w;
+    }
+    for (int o = 16; o; o >>= 1)
+        ss += __shfl_down_sync(0xffffffffu, ss, o);
+    if (lane_t == 0) red[wid] = ss;
+    __syncthreads();
+    int nw_t = (bd + 31) >> 5;
+    float tot = 0.0f;
+    for (int w = 0; w < nw_t; w++) tot += red[w];
+    float inv = rsqrtf(tot / (float)K + eps);
+    for (int j = tid; j < n4; j += bd) {
+        float4 w = s4[j], g = g4[j];
+        s4[j] = make_float4(w.x * inv * g.x, w.y * inv * g.y,
+                            w.z * inv * g.z, w.w * inv * g.w);
+    }
+    __syncthreads();
+    int nsub = K >> 5;
+    for (int s = tid; s < nsub; s += bd) {
+        const float *xp = xs + s * 32;
+        float amax = 0.0f;
+        for (int i = 0; i < 32; i += 4) {
+            float4 v = *(const float4 *)(xp + i);
+            float a = fabsf(v.x); if (a > amax) amax = a;
+            a = fabsf(v.y); if (a > amax) amax = a;
+            a = fabsf(v.z); if (a > amax) amax = a;
+            a = fabsf(v.w); if (a > amax) amax = a;
+        }
+        float sx = amax / 127.0f;
+        float rq = amax > 0.0f ? 127.0f / amax : 0.0f;
+        sx32[s] = sx;
+        int s0 = 0, s1 = 0;
+        signed char *qp = qxs + s * 32;
+        for (int i = 0; i < 32; i += 4) {
+            float4 v = *(const float4 *)(xp + i);
+            int q0 = (int)(v.x * rq + (v.x >= 0.0f ? 0.5f : -0.5f));
+            int q1 = (int)(v.y * rq + (v.y >= 0.0f ? 0.5f : -0.5f));
+            int q2 = (int)(v.z * rq + (v.z >= 0.0f ? 0.5f : -0.5f));
+            int q3 = (int)(v.w * rq + (v.w >= 0.0f ? 0.5f : -0.5f));
+            if (q0 > 127) q0 = 127; if (q0 < -127) q0 = -127;
+            if (q1 > 127) q1 = 127; if (q1 < -127) q1 = -127;
+            if (q2 > 127) q2 = 127; if (q2 < -127) q2 = -127;
+            if (q3 > 127) q3 = 127; if (q3 < -127) q3 = -127;
+            qp[i] = (signed char)q0; qp[i + 1] = (signed char)q1;
+            qp[i + 2] = (signed char)q2; qp[i + 3] = (signed char)q3;
+            if (i < 16) { s0 += q0 + q1 + q2 + q3; }
+            else { s1 += q0 + q1 + q2 + q3; }
+        }
+        sum16[s * 2] = s0;
+        sum16[s * 2 + 1] = s1;
+    }
+    __syncthreads();
+    int nb = K / 256;
+    int lane = tid & 31;
+    int nw = (gridDim.x * blockDim.x) >> 5;
+    int bl = lane >> 3;
+    int j = lane & 7;
+    int p = j >> 1;
+    int hf = j & 1;
+    for (int row = (blockIdx.x * blockDim.x + tid) >> 5; row < N; row += nw) {
+        const uint8_t *pg = Wg + (size_t)row * nb * 144;
+        const uint8_t *pu = Wu + (size_t)row * nb * 144;
+        float ag = 0.0f, au = 0.0f;
+        for (int b0 = 0; b0 < nb; b0 += 4) {
+            int bb = b0 + bl;
+            int s_lo = bb * 8 + 2 * p;
+            float sxlo = sx32[s_lo], sxhi = sx32[s_lo + 1];
+            int m_lo = bb * 16 + 4 * p + hf;
+            int ql16 = sum16[m_lo], qh16 = sum16[m_lo + 2];
+            int xbase = bb * 256 + 64 * p + 16 * hf;
+            const uint8_t *bg = pg + (size_t)bb * 144;
+            const uint8_t *bu = pu + (size_t)bb * 144;
+            uint4 hg = *(const uint4 *)bg;
+            uint4 hu = *(const uint4 *)bu;
+            uint4 qg = *(const uint4 *)(bg + 16 + j * 16);
+            uint4 qu = *(const uint4 *)(bu + 16 + j * 16);
+            int dgL = 0, dgH = 0, duL = 0, duH = 0;
+#define Q4I8_WORD(qw_g, qw_u, OFF) do { \
+                uint32_t xL = *(const uint32_t *)(qxs + xbase + (OFF)); \
+                uint32_t xH = *(const uint32_t *)(qxs + xbase + 32 + (OFF)); \
+                dgL += kllm_sdot4((qw_g) & 0x0F0F0F0Fu, xL); \
+                dgH += kllm_sdot4(((qw_g) >> 4) & 0x0F0F0F0Fu, xH); \
+                duL += kllm_sdot4((qw_u) & 0x0F0F0F0Fu, xL); \
+                duH += kllm_sdot4(((qw_u) >> 4) & 0x0F0F0F0Fu, xH); \
+            } while (0)
+            Q4I8_WORD(qg.x, qu.x, 0);
+            Q4I8_WORD(qg.y, qu.y, 4);
+            Q4I8_WORD(qg.z, qu.z, 8);
+            Q4I8_WORD(qg.w, qu.w, 12);
+#undef Q4I8_WORD
+            float dg = qk_h2f((uint16_t)(hg.x & 0xffffu));
+            float dmg = qk_h2f((uint16_t)(hg.x >> 16));
+            float du = qk_h2f((uint16_t)(hu.x & 0xffffu));
+            float dmu = qk_h2f((uint16_t)(hu.x >> 16));
+            float sg0, mg0, sg1, mg1, su0, mu0, su1, mu1;
+            q4k_scale_pair(hg.y, hg.z, hg.w, p, &sg0, &mg0, &sg1, &mg1);
+            q4k_scale_pair(hu.y, hu.z, hu.w, p, &su0, &mu0, &su1, &mu1);
+            ag += sxlo * ((dg * sg0) * (float)dgL - (dmg * mg0) * (float)ql16)
+                + sxhi * ((dg * sg1) * (float)dgH - (dmg * mg1) * (float)qh16);
+            au += sxlo * ((du * su0) * (float)duL - (dmu * mu0) * (float)ql16)
+                + sxhi * ((du * su1) * (float)duH - (dmu * mu1) * (float)qh16);
+        }
+        for (int k2 = 16; k2 > 0; k2 >>= 1) {
+            ag += __shfl_down_sync(0xffffffffu, ag, k2);
+            au += __shfl_down_sync(0xffffffffu, au, k2);
+        }
+        if (lane == 0) {
+            float v = ag;
+            float dd = 1.0f + expf(-v);
+            h[row] = (dd == INFINITY ? v * 0.0f : v / dd) * au;
+        }
+    }
+}
+
+/* Wide-load gate/up with per-matrix sequential accumulation to cut VGPRs. */
+__global__ void __attribute__((amdgpu_num_vgpr(72))) q4k_gate_silu_norm_w2(const uint8_t *Wg, const uint8_t *Wu,
+                                      float *h, int N, const float *x,
+                                      const float *gamma, int K, float eps)
+{
+    __shared__ float xs[3072];
+    __shared__ float red[32];
+    int tid = threadIdx.x;
+    int lane_t = tid & 31, wid = tid >> 5;
+    const float4 *x4 = (const float4 *)x;
+    const float4 *g4 = (const float4 *)gamma;
+    float4 *s4 = (float4 *)xs;
+    int n4 = K >> 2;
+    int bd = (int)blockDim.x;
+    float ss = 0.0f;
+    for (int j = tid; j < n4; j += bd) {
+        float4 w = x4[j];
+        s4[j] = w;
+        ss += w.x * w.x + w.y * w.y + w.z * w.z + w.w * w.w;
+    }
+    for (int o = 16; o; o >>= 1)
+        ss += __shfl_down_sync(0xffffffffu, ss, o);
+    if (lane_t == 0) red[wid] = ss;
+    __syncthreads();
+    int nw_t = (bd + 31) >> 5;
+    float tot = 0.0f;
+    for (int w = 0; w < nw_t; w++) tot += red[w];
+    float inv = rsqrtf(tot / (float)K + eps);
+    for (int j = tid; j < n4; j += bd) {
+        float4 w = s4[j], g = g4[j];
+        s4[j] = make_float4(w.x * inv * g.x, w.y * inv * g.y,
+                            w.z * inv * g.z, w.w * inv * g.w);
+    }
+    __syncthreads();
+    int nb = K / 256;
+    int lane = tid & 31;
+    int nw = (gridDim.x * blockDim.x) >> 5;
+    int bl = lane >> 3;
+    int j = lane & 7;
+    int p = j >> 1;
+    int hf = j & 1;
+    for (int row = (blockIdx.x * blockDim.x + tid) >> 5; row < N; row += nw) {
+        const uint8_t *pg = Wg + (size_t)row * nb * 144;
+        const uint8_t *pu = Wu + (size_t)row * nb * 144;
+        float ag = 0.0f, au = 0.0f;
+        for (int b0 = 0; b0 < nb; b0 += 4) {
+            int bb = b0 + bl;
+            const float *xl = xs + (size_t)bb * 256 + 64 * p + 16 * hf;
+            const float *xh = xl + 32;
+#define Q4W1(acc, qw_, av, cv, dsa, mma, dsb, mmb) do { \
+                acc += (dsa * (float)((qw_) & 0xFu) - mma) * (av).x; \
+                acc += (dsb * (float)(((qw_) >> 4) & 0xFu) - mmb) * (cv).x; \
+                acc += (dsa * (float)(((qw_) >> 8) & 0xFu) - mma) * (av).y; \
+                acc += (dsb * (float)(((qw_) >> 12) & 0xFu) - mmb) * (cv).y; \
+                acc += (dsa * (float)(((qw_) >> 16) & 0xFu) - mma) * (av).z; \
+                acc += (dsb * (float)(((qw_) >> 20) & 0xFu) - mmb) * (cv).z; \
+                acc += (dsa * (float)(((qw_) >> 24) & 0xFu) - mma) * (av).w; \
+                acc += (dsb * (float)((qw_) >> 28) - mmb) * (cv).w; \
+            } while (0)
+            {
+                const uint8_t *bg = pg + (size_t)bb * 144;
+                uint4 hg = *(const uint4 *)bg;
+                uint4 qg = *(const uint4 *)(bg + 16 + j * 16);
+                float dg = qk_h2f((uint16_t)(hg.x & 0xffffu));
+                float dmg = qk_h2f((uint16_t)(hg.x >> 16));
+                float s0, m0, s1, m1;
+                q4k_scale_pair(hg.y, hg.z, hg.w, p, &s0, &m0, &s1, &m1);
+                float ds0 = dg * s0, mm0 = dmg * m0;
+                float ds1 = dg * s1, mm1 = dmg * m1;
+                float4 av = *(const float4 *)xl;
+                float4 cv = *(const float4 *)xh;
+                Q4W1(ag, qg.x, av, cv, ds0, mm0, ds1, mm1);
+                av = *(const float4 *)(xl + 4); cv = *(const float4 *)(xh + 4);
+                Q4W1(ag, qg.y, av, cv, ds0, mm0, ds1, mm1);
+                av = *(const float4 *)(xl + 8); cv = *(const float4 *)(xh + 8);
+                Q4W1(ag, qg.z, av, cv, ds0, mm0, ds1, mm1);
+                av = *(const float4 *)(xl + 12); cv = *(const float4 *)(xh + 12);
+                Q4W1(ag, qg.w, av, cv, ds0, mm0, ds1, mm1);
+            }
+            {
+                const uint8_t *bu = pu + (size_t)bb * 144;
+                uint4 hu = *(const uint4 *)bu;
+                uint4 qu = *(const uint4 *)(bu + 16 + j * 16);
+                float du = qk_h2f((uint16_t)(hu.x & 0xffffu));
+                float dmu = qk_h2f((uint16_t)(hu.x >> 16));
+                float s0, m0, s1, m1;
+                q4k_scale_pair(hu.y, hu.z, hu.w, p, &s0, &m0, &s1, &m1);
+                float ds0 = du * s0, mm0 = dmu * m0;
+                float ds1 = du * s1, mm1 = dmu * m1;
+                float4 av = *(const float4 *)xl;
+                float4 cv = *(const float4 *)xh;
+                Q4W1(au, qu.x, av, cv, ds0, mm0, ds1, mm1);
+                av = *(const float4 *)(xl + 4); cv = *(const float4 *)(xh + 4);
+                Q4W1(au, qu.y, av, cv, ds0, mm0, ds1, mm1);
+                av = *(const float4 *)(xl + 8); cv = *(const float4 *)(xh + 8);
+                Q4W1(au, qu.z, av, cv, ds0, mm0, ds1, mm1);
+                av = *(const float4 *)(xl + 12); cv = *(const float4 *)(xh + 12);
+                Q4W1(au, qu.w, av, cv, ds0, mm0, ds1, mm1);
+            }
+#undef Q4W1
+        }
+        for (int k2 = 16; k2 > 0; k2 >>= 1) {
+            ag += __shfl_down_sync(0xffffffffu, ag, k2);
+            au += __shfl_down_sync(0xffffffffu, au, k2);
+        }
+        if (lane == 0) {
+            float v = ag;
+            float dd = 1.0f + expf(-v);
+            h[row] = (dd == INFINITY ? v * 0.0f : v / dd) * au;
+        }
+    }
+}
+
+
+__global__ void __attribute__((amdgpu_num_vgpr(72))) q4k_gate_silu_norm_wide(const uint8_t *Wg, const uint8_t *Wu,
+                                        float *h, int N, const float *x,
+                                        const float *gamma, int K, float eps)
+{
+    __shared__ float xs[3264];
+    __shared__ float red[32];
+    int tid = threadIdx.x;
+    int lane_t = tid & 31, wid = tid >> 5;
+    const float4 *x4 = (const float4 *)x;
+    const float4 *g4 = (const float4 *)gamma;
+    float4 *s4 = (float4 *)xs;
+    int n4 = K >> 2;
+    int bd = (int)blockDim.x;
+    float ss = 0.0f;
+    for (int j = tid; j < n4; j += bd) {
+        float4 w = x4[j];
+        int b0_ = j >> 6, jj_ = j & 63;
+        s4[b0_ * 68 + (jj_ >> 4) * 17 + (jj_ & 15)] = w;
+        ss += w.x * w.x + w.y * w.y + w.z * w.z + w.w * w.w;
+    }
+    for (int o = 16; o; o >>= 1)
+        ss += __shfl_down_sync(0xffffffffu, ss, o);
+    if (lane_t == 0) red[wid] = ss;
+    __syncthreads();
+    int nw_t = (bd + 31) >> 5;
+    float tot = 0.0f;
+    for (int w = 0; w < nw_t; w++) tot += red[w];
+    float inv = rsqrtf(tot / (float)K + eps);
+    for (int j = tid; j < n4; j += bd) {
+        int b0_ = j >> 6, jj_ = j & 63;
+        int di = b0_ * 68 + (jj_ >> 4) * 17 + (jj_ & 15);
+        float4 w = s4[di], g = g4[j];
+        s4[di] = make_float4(w.x*inv*g.x, w.y*inv*g.y, w.z*inv*g.z, w.w*inv*g.w);
     }
     __syncthreads();
 
@@ -2508,7 +4270,7 @@ __global__ void q4k_gate_silu_norm_wide(const uint8_t *Wg, const uint8_t *Wu,
             float dsg1 = dg * sg1, mmg1 = dming * mg1;
             float dsu0 = du * su0, mmu0 = dminu * mu0;
             float dsu1 = du * su1, mmu1 = dminu * mu1;
-            const float *xl = xs + (size_t)bb * 256 + 64 * p + 16 * hf;
+            const float *xl = xs + (size_t)bb * 272 + 68 * p + 16 * hf;
             const float *xh = xl + 32;
 #define Q4GW2(qx, qy, off) do { \
                 const float *xp = xl + (off); \
@@ -3008,6 +4770,7 @@ __global__ void q4k_gemv_res_shx(const uint8_t *W, const float *x, float *res,
 /* RMSNorm (shared) + sequential gate/up Q4_K GEMV + SwiGLU.  Each warp
  * streams its gate row completely, then its up row, so only one matrix is
  * in flight per warp and no gate/up intermediate buffers are touched. */
+
 __global__ void q4k_gate_seq_norm(const uint8_t *Wg, const uint8_t *Wu,
                                   float *h, int N, const float *x,
                                   const float *gamma, int K, float eps)

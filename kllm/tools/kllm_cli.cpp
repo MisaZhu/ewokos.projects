@@ -510,6 +510,48 @@ int run_qwen4(const std::vector<std::string>& shards, const Tokenizer& tk,
   std::vector<uint32_t> history;
   history.reserve(ids.size() + static_cast<size_t>(max_tokens));
 
+  const char* mtp_env = std::getenv("KLLM_MTP_K");
+  const int mtp_k = mtp_env ? std::atoi(mtp_env) : 0;
+  std::vector<uint32_t> mtp_seq;
+  std::vector<std::vector<float>> mtp_hid;
+  std::vector<std::vector<uint32_t>> mtp_top5;
+  if (mtp_k > 0) {
+    engine.enable_mtp();
+    if (!engine.mtp()) {
+      std::fprintf(stderr, "kllm: KLLM_MTP_K set but model has no nextn block\n");
+      return 2;
+    }
+  }
+  auto mtp_record = [&](uint32_t tok, std::vector<uint32_t> top5) {
+    if (mtp_k <= 0) return;
+    mtp_seq.push_back(tok);
+    const std::vector<float>& r = engine.residual();
+    mtp_hid.emplace_back(r.begin(), r.end());
+    mtp_top5.push_back(std::move(top5));
+  };
+  auto top5_of = [&](const float* lg) {
+    std::vector<uint32_t> t5;
+    if (mtp_k <= 0) return t5;
+    const uint32_t nv = engine.n_vocab();
+    uint32_t idx[5] = {0, 0, 0, 0, 0};
+    float val[5] = {-1e30f, -1e30f, -1e30f, -1e30f, -1e30f};
+    for (uint32_t i = 0; i < nv; ++i) {
+      const float v = lg[i];
+      if (v > val[4]) {
+        uint32_t p = 4;
+        while (p > 0 && v > val[p - 1]) {
+          val[p] = val[p - 1];
+          idx[p] = idx[p - 1];
+          --p;
+        }
+        val[p] = v;
+        idx[p] = i;
+      }
+    }
+    for (int i = 0; i < 5; ++i) t5.push_back(idx[i]);
+    return t5;
+  };
+
   const bool v3_early = ids.size() == 1 && be->supports_routed_q4_gateup() &&
                         std::getenv("KLLM_NO_Q4_HYBRID") == nullptr;
   if (v3_early) engine.enable_routed_q4_gpu(*be);
@@ -521,6 +563,7 @@ int run_qwen4(const std::vector<std::string>& shards, const Tokenizer& tk,
     if (last && greedy) next = engine.decode_argmax(*be, ids[i]);
     else engine.decode(*be, ids[i], last ? logits.data() : nullptr);
     history.push_back(ids[i]);
+    mtp_record(ids[i], {});
   }
   engine.set_head_enabled(true);
   if (!greedy) next = sampler.sample(logits.data(), engine.n_vocab(), history);
@@ -532,13 +575,178 @@ int run_qwen4(const std::vector<std::string>& shards, const Tokenizer& tk,
   if (!be->musa_v3_ready() && be->supports_routed_q4_gateup() &&
       std::getenv("KLLM_NO_Q4_HYBRID") == nullptr)
     engine.enable_routed_q4_gpu(*be);
+  engine.setup_mtp_v3(*be);
 
   be->warmup_gpu();
   const EngineStats st_pre = engine.stats();
   const bool tok_times = std::getenv("KLLM_TOK_TIMES") != nullptr;
   std::vector<double> tok_step_ms, tok_elapsed_ms;
   std::vector<uint32_t> out_ids;
+  const bool mtp_spec = std::getenv("KLLM_MTP_SPEC") != nullptr && mtp_k > 0 && engine.mtp();
   const double t_dec0 = now_ms();
+  if (mtp_spec) {
+    MtpBlock* mtp = engine.mtp();
+    const uint32_t K = static_cast<uint32_t>(mtp_k);
+    const uint32_t hc_dim = engine.hc() * engine.n_embd();
+    std::vector<float> h_prev(hc_dim, 0.0f), h_cur(hc_dim), h_next(hc_dim);
+    std::vector<std::vector<float>> h_acc;  // trunk hidden after each accepted token this step
+    std::vector<uint32_t> draft(K);
+    mtp->reset();
+    // Catch the MTP block up over the prompt using the recorded trunk hidden.
+    for (size_t i = 0; i < ids.size(); ++i) {
+      const float* hp = (i == 0) ? h_prev.data() : mtp_hid[i - 1].data();
+      mtp->step(*be, ids[i], hp, static_cast<uint32_t>(i), h_next.data());
+    }
+    { const auto& r = engine.residual(); std::copy(r.begin(), r.end(), h_prev.begin()); }
+    uint64_t n_draft = 0, n_accept = 0, n_steps = 0;
+    static const bool mtp_batch = std::getenv("KLLM_MTP_BATCH") != nullptr;
+    static const bool mtiming = std::getenv("KLLM_MTP_TIMING") != nullptr;
+    double tm_dec = 0, tm_draft = 0, tm_save = 0, tm_verify = 0, tm_accept = 0,
+           tm_restore = 0, tm_replay = 0, tm_catchup = 0;
+    auto add_t = [](double& acc, double t0) { acc += now_ms() - t0; };
+    while (static_cast<int>(out_ids.size()) < max_tokens) {
+      if (!ignore_eos && is_stop(next, stops)) break;
+      if (engine.pos() + (mtp_batch ? 4u : 1u) >= engine.n_ctx()) break;
+      out_ids.push_back(next);
+      history.push_back(next);
+      if (!quiet) { std::vector<uint32_t> one{next}; std::fputs(tk.decode(one).c_str(), stdout); std::fflush(stdout); }
+      // In batched mode `next` is folded into the verify batch [next, d0..d(KD-1)]
+      // so no separate single-token decode(next) runs per step.
+      const uint32_t KD = mtp_batch ? (K > 3u ? 3u : K) : K;
+      double t_ph = now_ms();
+      uint32_t ref = 0;
+      if (!mtp_batch) {
+        engine.decode(*be, next, logits.data());
+        if (mtiming) add_t(tm_dec, t_ph);
+        ref = top5_of(logits.data())[0];
+        const auto& r = engine.residual(); std::copy(r.begin(), r.end(), h_cur.begin());
+      }
+      // Draft KD tokens chained from the MTP block.
+      const uint32_t p = mtp_batch ? engine.pos() : (engine.pos() - 1);
+      t_ph = now_ms();
+      draft[0] = mtp->step(*be, next, h_prev.data(), p, h_next.data());
+      const uint32_t base = mtp->n_kv();  // real catch-up point, before chaining
+      std::vector<float> mh = h_next;
+      for (uint32_t i = 1; i < KD; ++i) {
+        if (p + i >= engine.n_ctx()) { draft[i] = mtp_batch ? next : ref; break; }
+        draft[i] = mtp->step(*be, draft[i - 1], mh.data(), p + i, h_next.data());
+        mh = h_next;
+      }
+      if (mtiming) add_t(tm_draft, t_ph);
+      n_draft += KD;
+      if (std::getenv("KLLM_VFY_SELFTEST") && p <= 2) {
+        Engine::VerifySnapshot st1;
+        engine.save_verify_state(st1);
+        std::vector<float> l1(engine.n_vocab()), l2(engine.n_vocab());
+        engine.decode(*be, draft[0], l1.data());
+        engine.restore_verify_state(st1);
+        engine.decode(*be, draft[0], l2.data());
+        double md = 0.0; int neq = 0;
+        for (uint32_t j = 0; j < engine.n_vocab(); ++j) {
+          double d = std::fabs((double)l1[j] - (double)l2[j]);
+          if (d > md) md = d;
+          if (l1[j] != l2[j]) neq++;
+        }
+        std::fprintf(stderr, "VFYST p=%u maxdiff=%g neq=%d am1=%u am2=%u\n", p, md, neq,
+                     top5_of(l1.data())[0], top5_of(l2.data())[0]);
+        engine.restore_verify_state(st1);
+      }
+      // Verify: accept the longest prefix of drafts matching the trunk argmax.
+      h_acc.clear();
+      uint32_t accepted = 0;
+      uint32_t bonus = ref;
+      if (mtp_batch) {
+        // Single batched verify over [next, d0..d(KD-1)]: one weight-shared
+        // forward pass replaces decode(next) + drafts verification.
+        const uint32_t nv = engine.n_vocab();
+        const uint32_t nb = KD + 1u;
+        std::vector<uint32_t> toks(nb);
+        toks[0] = next;
+        for (uint32_t i = 0; i < KD; ++i) toks[i + 1u] = draft[i];
+        std::vector<float> lb(static_cast<size_t>(nb) * nv);
+        std::vector<float> hb(static_cast<size_t>(nb) * hc_dim);
+        t_ph = now_ms();
+        engine.decode_batch(*be, toks.data(), nb, lb.data(), true, hb.data());
+        if (mtiming) add_t(tm_verify, t_ph);
+        uint32_t exp = top5_of(lb.data())[0];
+        bonus = exp;
+        for (uint32_t i = 0; i < KD; ++i) {
+          if (draft[i] != exp) break;
+          accepted++;
+          exp = top5_of(lb.data() + static_cast<size_t>(i + 1u) * nv)[0];
+          bonus = exp;
+        }
+        if (std::getenv("KLLM_MTP_BATCH_DBG")) {
+          std::fprintf(stderr, "BDBG p=%u ref=%u dr=", p, top5_of(lb.data())[0]);
+          for (uint32_t i = 0; i < KD; ++i) std::fprintf(stderr, "%u", draft[i]);
+          std::fprintf(stderr, " lb=");
+          for (uint32_t i = 0; i < nb; ++i) std::fprintf(stderr, "%u", top5_of(lb.data() + (size_t)i * nv)[0]);
+          std::fprintf(stderr, " acc=%u\n", accepted);
+        }
+        // h_acc[0..accepted] = hidden after next / each accepted draft.
+        for (uint32_t i = 0; i <= accepted; ++i)
+          h_acc.emplace_back(hb.begin() + static_cast<size_t>(i) * hc_dim,
+                             hb.begin() + static_cast<size_t>(i + 1) * hc_dim);
+        // Zero-copy commit: pick the dn state slots / attn KV length / PLE state
+        // at next+accepted and fix the engine position (no snapshot copies, no replay).
+        t_ph = now_ms();
+        engine.commit_batch_verify(accepted);
+        if (mtiming) add_t(tm_restore, t_ph);
+        for (uint32_t i = 0; i < accepted; ++i) {
+          if (static_cast<int>(out_ids.size()) >= max_tokens) break;
+          out_ids.push_back(draft[i]);
+          history.push_back(draft[i]);
+          if (!quiet) { std::vector<uint32_t> one{draft[i]}; std::fputs(tk.decode(one).c_str(), stdout); std::fflush(stdout); }
+        }
+      } else {
+        h_acc.push_back(h_cur);  // H_p after decoding `next`
+        const uint32_t ref0 = ref;
+        std::vector<uint32_t> sqrefs;
+        for (uint32_t i = 0; i < K; ++i) {
+          if (draft[i] != ref) break;
+          if (engine.pos() + 1 >= engine.n_ctx()) break;
+          accepted++;
+          out_ids.push_back(draft[i]);
+          history.push_back(draft[i]);
+          if (!quiet) { std::vector<uint32_t> one{draft[i]}; std::fputs(tk.decode(one).c_str(), stdout); std::fflush(stdout); }
+          engine.decode(*be, draft[i], logits.data());
+          ref = top5_of(logits.data())[0];
+          sqrefs.push_back(ref);
+          { const auto& r = engine.residual(); std::copy(r.begin(), r.end(), h_cur.begin()); }
+          h_acc.push_back(h_cur);
+          bonus = ref;
+          if (static_cast<int>(out_ids.size()) >= max_tokens) break;
+        }
+        if (std::getenv("KLLM_MTP_BATCH_DBG")) {
+          std::fprintf(stderr, "SDBG p=%u ref=%u dr=", p, ref0);
+          for (uint32_t i = 0; i < K; ++i) std::fprintf(stderr, "%u", draft[i]);
+          std::fprintf(stderr, " sq=");
+          for (uint32_t i = 0; i < sqrefs.size(); ++i) std::fprintf(stderr, "%u", sqrefs[i]);
+          std::fprintf(stderr, " acc=%u\n", accepted);
+        }
+      }
+      n_accept += accepted;
+      n_steps++;
+      // Roll the MTP cache back to the real catch-up point, then re-catch-up over
+      // the accepted tokens + bonus using the trunk hidden (not the draft hidden).
+      t_ph = now_ms();
+      mtp->truncate(base);
+      for (uint32_t i = 0; i < accepted; ++i)
+        mtp->step(*be, draft[i], h_acc[i].data(), p + 1 + i, h_next.data());
+      if (mtiming) add_t(tm_catchup, t_ph);
+      h_prev = h_acc[accepted];
+      next = bonus;
+      if (next >= engine.n_vocab()) { std::fprintf(stderr, "kllm: invalid spec token\n"); return 1; }
+    }
+    std::fprintf(stderr, "mtp spec: steps=%llu drafts=%llu accepted=%llu accept/draft=%.3f gained/step=%.3f\n",
+                 (unsigned long long)n_steps, (unsigned long long)n_draft,
+                 (unsigned long long)n_accept,
+                 n_draft ? (double)n_accept / (double)n_draft : 0.0,
+                 n_steps ? (double)(n_accept + n_steps) / (double)n_steps : 0.0);
+
+    if (mtiming)
+      std::fprintf(stderr, "MTIM dec_next=%.0f draft=%.0f save=%.0f verify=%.0f restore=%.0f replay=%.0f catchup=%.0f (ms total)\n",
+                   tm_dec, tm_draft, tm_save, tm_verify, tm_restore, tm_replay, tm_catchup);  } else
   for (int step = 0; step < max_tokens; ++step) {
     if (!ignore_eos && is_stop(next, stops)) break;
     out_ids.push_back(next);
@@ -553,12 +761,22 @@ int run_qwen4(const std::vector<std::string>& shards, const Tokenizer& tk,
     if (step + 1 >= max_tokens) break;
     if (engine.pos() + 1 >= engine.n_ctx()) break;
     const double t_step0 = now_ms();
+    const uint32_t decoded = next;
+    std::vector<uint32_t> t5;
     if (greedy) {
-      next = engine.decode_argmax(*be, next);
+      if (mtp_k > 0) {
+        engine.decode(*be, next, logits.data());
+        t5 = top5_of(logits.data());
+        next = t5[0];
+      } else {
+        next = engine.decode_argmax(*be, next);
+      }
     } else {
       engine.decode(*be, next, logits.data());
       next = sampler.sample(logits.data(), engine.n_vocab(), history);
+      t5 = top5_of(logits.data());
     }
+    mtp_record(decoded, std::move(t5));
     if (tok_times) {
       const double tn = now_ms();
       tok_step_ms.push_back(tn - t_step0);
@@ -591,6 +809,34 @@ int run_qwen4(const std::vector<std::string>& shards, const Tokenizer& tk,
   std::printf("prefill: %zu tokens in %.1f ms (%.2f tok/s)\n", ids.size(), prefill_ms, pre_tps);
   std::printf("decode: %zu tokens in %.1f ms (%.2f tok/s, %.2f ms/token)\n", dec_tokens,
               decode_ms, dec_tps, dec_tokens == 0 ? 0.0 : decode_ms / dec_tokens);
+  if (mtp_k > 0 && engine.mtp() && !mtp_spec) {
+    std::vector<uint32_t> seq = mtp_seq;
+    seq.push_back(next);
+    const uint32_t hc_dim = engine.hc() * engine.n_embd();
+    const auto res = mtp_measure(*be, *engine.mtp(), seq, mtp_hid, mtp_top5,
+                                 static_cast<uint32_t>(ids.size()), static_cast<uint32_t>(mtp_k),
+                                 hc_dim);
+    for (const auto& a : res) {
+      const uint64_t all_steps = a.draft_steps + a.positions;
+      std::printf("mtp k=%u: pos=%llu accept=%.3f gained=%.3f top5=%.3f draft_ms=%.1f prefix=[", a.k,
+                  (unsigned long long)a.positions, a.mean_accepted, a.mean_gained, a.top5_overlap,
+                  all_steps ? a.draft_seconds * 1000.0 / static_cast<double>(all_steps) : 0.0);
+      for (size_t j = 0; j < a.prefix_match.size(); ++j)
+        std::printf("%s%llu", j ? "," : "", (unsigned long long)a.prefix_match[j]);
+      std::printf("]\n");
+    }
+    if (std::getenv("KLLM_MTP_ISOLATE")) {
+      const char* names[] = {"full", "no_attn", "no_moe", "identity"};
+      for (uint32_t sm = 0; sm < 4; ++sm) {
+        engine.mtp()->skip_mask = sm;
+        const auto r1 = mtp_measure(*be, *engine.mtp(), seq, mtp_hid, mtp_top5,
+                                    static_cast<uint32_t>(ids.size()), 1u, hc_dim);
+        std::printf("mtp isolate %s: accept=%.3f top5=%.3f\n", names[sm], r1[0].mean_accepted,
+                    r1[0].top5_overlap);
+      }
+      engine.mtp()->skip_mask = 0;
+    }
+  }
   const EngineStats st = engine.stats();
   const MemoryReport m = engine.memory();
   std::printf("mem: res %.3f pool %.3f/%.3f kv %.3f rec %.3f work %.3f uploaded %.3f GiB | "
@@ -1191,8 +1437,158 @@ int main(int argc, char** argv) {
       return 1;
     }
   }
+  if (argc >= 2 && std::string(argv[1]) == "devbench") {
+    bool devbench_sync = false;
+    const char* cubin = argc > 2 ? argv[2] : "/models/kllm_ops.cubin";
+    const std::string ty = argc > 3 ? argv[3] : "q4";
+    const uint64_t rows = argc > 4 ? std::strtoull(argv[4], nullptr, 10) : 8192;
+    const uint64_t cols = argc > 5 ? std::strtoull(argv[5], nullptr, 10) : 2048;
+    const int reps = argc > 6 ? std::max(1, std::atoi(argv[6])) : 5;
+    for (int i = 2; i < argc; ++i) {
+      const std::string a = argv[i];
+      if (a == "--q8-1") setenv("KLLM_Q8_1", "1", 1);
+      else if (a == "--q4k-r8s1") setenv("KLLM_Q4K_R8S1", "1", 1);
+      else if (a == "--fused3") setenv("KLLM_FUSED3", "1", 1);
+      else if (a == "--no-fused3") setenv("KLLM_NO_FUSED3", "1", 1);
+      else if (a == "--sync") devbench_sync = true;
+    }
+    try {
+      std::unique_ptr<Backend> be = make_kuda_backend(cubin);
+      if (!be) { std::printf("devbench: FAIL no kuda backend\n"); return 1; }
+      if (ty == "q4f3" || ty == "q6f3") {
+        const GGMLType ft = ty == "q4f3" ? GGMLType::Q4_K : GGMLType::Q6_K;
+        const uint64_t fbpe = ft == GGMLType::Q4_K ? 144 : 210;
+        const uint64_t frb = (cols / 256) * fbpe;
+        std::vector<uint8_t> fw(rows * frb, 0x11);
+        std::vector<float> fx(cols, 0.01f);
+        std::unique_ptr<Buffer> w0 = be->alloc(fw.size()), w1 = be->alloc(fw.size());
+        std::unique_ptr<Buffer> y0 = be->alloc(rows * sizeof(float));
+        std::unique_ptr<Buffer> y1 = be->alloc(rows * sizeof(float));
+        std::unique_ptr<Buffer> xd = be->alloc(cols * sizeof(float));
+        be->copy_to_device(*w0, fw.data(), fw.size());
+        be->copy_to_device(*w1, fw.data(), fw.size());
+        be->copy_to_device(*xd, fx.data(), fx.size());
+        const bool ok = be->matvec_fused3(ft, w0->data(), y0->data(), rows,
+                                          w1->data(), y1->data(), rows,
+                                          nullptr, nullptr, 0, xd->data(), cols);
+        if (!ok) { std::printf("devbench: FAIL fused3 declined\n"); return 1; }
+        be->synchronize();
+        const double t0 = now_ms();
+        for (int r = 0; r < reps; ++r) {
+          be->matvec_fused3(ft, w0->data(), y0->data(), rows,
+                            w1->data(), y1->data(), rows,
+                            nullptr, nullptr, 0, xd->data(), cols);
+          if (devbench_sync) be->synchronize();
+        }
+        const double dt = now_ms() - t0;
+        const double gb = 2.0 * static_cast<double>(fw.size()) * reps / 1e9;
+        std::printf("devbench %s 2x%llux%llu x%d: %.2f ms, %.2f GB/s\n",
+                    ty.c_str(), (unsigned long long)rows, (unsigned long long)cols,
+                    reps, dt, gb * 1000.0 / dt);
+        return 0;
+      }
+      GGMLType qt = GGMLType::Q4_K;
+      uint64_t bpe = 144;
+      if (ty == "q6") { qt = GGMLType::Q6_K; bpe = 210; }
+      else if (ty == "f32") { qt = GGMLType::F32; bpe = 4; }
+      uint64_t nbk = qt == GGMLType::F32 ? cols : cols / 256;
+      uint64_t row_bytes = bpe == 4 ? cols * 4 : nbk * bpe;
+      std::vector<uint8_t> wb(rows * row_bytes, 0x11);
+      std::vector<float> xv(cols, 0.01f);
+      std::unique_ptr<Buffer> wdp = be->alloc(wb.size());
+      std::unique_ptr<Buffer> ydp = be->alloc(rows * sizeof(float));
+      be->copy_to_device(*wdp, wb.data(), wb.size());
+      be->matvec(qt, *wdp, xv.data(), *ydp, rows, cols);
+      be->synchronize();
+      const double t0 = now_ms();
+      for (int r = 0; r < reps; ++r) {
+        be->matvec(qt, *wdp, xv.data(), *ydp, rows, cols);
+        if (devbench_sync) be->synchronize();
+      }
+      const double dt = now_ms() - t0;
+      const double gb = static_cast<double>(wb.size()) * reps / 1e9;
+      std::printf("devbench %s %llux%llu x%d: %.2f ms, %.2f GB/s\n",
+                  ty.c_str(), (unsigned long long)rows, (unsigned long long)cols,
+                  reps, dt, gb * 1000.0 / dt);
+      return 0;
+    } catch (const std::exception& e) {
+      std::printf("devbench: FAIL %s\n", e.what());
+      return 1;
+    }
+  }
+  if (argc >= 2 && std::string(argv[1]) == "gatesilutest") {
+    const char* cubin = argc > 2 ? argv[2] : "/models/kllm_ops.cubin";
+    try {
+      std::unique_ptr<Backend> be = make_kuda_backend(cubin);
+      if (!be) { std::printf("kllm gatesilutest: FAIL no kuda backend\n"); return 1; }
+      const uint64_t nr = 48, nc = 512, nb = nr * (nc / 256);
+      auto make_q4 = [&](uint64_t seed) {
+        std::vector<uint8_t> wb(nb * 144, 0);
+        for (uint64_t b = 0; b < nb; ++b) {
+          uint8_t* blk = &wb[b * 144];
+          const uint16_t d = fp32_to_fp16(0.01f + 0.003f * (float)((b + seed) % 5));
+          const uint16_t mn = fp32_to_fp16(0.02f + 0.002f * (float)((b + seed) % 3));
+          blk[0] = (uint8_t)(d & 0xff); blk[1] = (uint8_t)(d >> 8);
+          blk[2] = (uint8_t)(mn & 0xff); blk[3] = (uint8_t)(mn >> 8);
+          for (int i = 0; i < 12; ++i)
+            blk[4 + i] = (uint8_t)(((b + seed) * 37 + i * 29 + 7) & 0x3f);
+          for (int i = 0; i < 128; ++i)
+            blk[16 + i] = (uint8_t)((((b + seed) * 7 + i * 5) & 0x0f) |
+                                    ((((b + seed) * 3 + i * 11 + 2) & 0x0f) << 4));
+        }
+        return wb;
+      };
+      const std::vector<uint8_t> wgb = make_q4(0), wub = make_q4(3);
+      std::vector<float> wgf(nr * nc), wuf(nr * nc);
+      dequantize(GGMLType::Q4_K, wgb.data(), wgf.data(), nr * nc);
+      dequantize(GGMLType::Q4_K, wub.data(), wuf.data(), nr * nc);
+      std::vector<float> xv(nc);
+      for (uint64_t k = 0; k < nc; ++k) xv[k] = (float)((int)(k % 13) - 6) * 0.125f;
+      std::unique_ptr<Buffer> wg = be->alloc(wgb.size()), wu = be->alloc(wub.size());
+      std::unique_ptr<Buffer> xb = be->alloc(nc * sizeof(float));
+      std::unique_ptr<Buffer> hb = be->alloc(nr * sizeof(float));
+      be->copy_to_device(*wg, wgb.data(), wgb.size());
+      be->copy_to_device(*wu, wub.data(), wub.size());
+      be->copy_to_device(*xb, xv.data(), xv.size() * sizeof(float));
+      std::vector<float> ref(nr), got(nr);
+      for (uint64_t r = 0; r < nr; ++r) {
+        float g = 0.0f, u = 0.0f;
+        for (uint64_t k = 0; k < nc; ++k) {
+          g += wgf[r * nc + k] * xv[k];
+          u += wuf[r * nc + k] * xv[k];
+        }
+        ref[r] = (g / (1.0f + std::exp(-g))) * u;
+      }
+      if (!be->matvec_gate_silu(GGMLType::Q4_K, wg->data(), wu->data(), hb->data(),
+                                nr, xb->data(), nc)) {
+        std::printf("kllm gatesilutest: FAIL kernel declined\n");
+        return 1;
+      }
+      be->copy_to_host(got.data(), *hb, nr * sizeof(float));
+      float md = 0.0f, mx = 1e-9f;
+      for (uint64_t r = 0; r < nr; ++r) {
+        const float d = std::fabs(got[r] - ref[r]);
+        if (d > md) md = d;
+        if (std::fabs(ref[r]) > mx) mx = std::fabs(ref[r]);
+      }
+      const bool ok = md <= 2e-3f * mx + 1e-4f;
+      std::printf("kllm gatesilutest: gate_silu max_diff=%.3e rel=%.3e %s\n", md,
+                  md / mx, ok ? "PASS" : "FAIL");
+      return ok ? 0 : 1;
+    } catch (const std::exception& e) {
+      std::printf("kllm gatesilutest: FAIL %s\n", e.what());
+      return 1;
+    }
+  }
   if (argc >= 2 && std::string(argv[1]) == "backendtest") {
     const char* cubin = argc > 2 ? argv[2] : "/models/kllm_ops.cubin";
+    for (int i = 3; i < argc; ++i) {
+      const std::string a = argv[i];
+      if (a == "q8" || a == "--q8-1") setenv("KLLM_Q8_1", "1", 1);
+      else if (a == "--q4k-r8s1") setenv("KLLM_Q4K_R8S1", "1", 1);
+      else if (a == "--fused3") setenv("KLLM_FUSED3", "1", 1);
+      else if (a == "--no-fused3") setenv("KLLM_NO_FUSED3", "1", 1);
+    }
     try {
       std::unique_ptr<Backend> be = make_kuda_backend(cubin);
       if (!be) {
@@ -1222,7 +1618,120 @@ int main(int argc, char** argv) {
       std::printf("kllm backendtest: f32 gemv max_diff=%.3e %s\n", maxdiff,
                   maxdiff <= 1e-4f ? "PASS" : "FAIL");
       if (maxdiff > 1e-4f) return 1;
-      {
+      for (int qi = 0; qi < 2; ++qi) {
+        const GGMLType qt = qi == 0 ? GGMLType::Q4_K : GGMLType::Q6_K;
+        const uint64_t nr = 12, nc = 512;
+        const uint64_t blk_bytes = qt == GGMLType::Q4_K ? 144 : 210;
+        const uint64_t nb = nr * (nc / 256);
+        std::vector<uint8_t> wb(nb * blk_bytes, 0);
+        for (uint64_t b = 0; b < nb; ++b) {
+          uint8_t* blk = &wb[b * blk_bytes];
+          if (qt == GGMLType::Q4_K) {
+            const uint16_t d = fp32_to_fp16(0.01f + 0.003f * (float)(b % 5));
+            const uint16_t mn = fp32_to_fp16(0.02f + 0.002f * (float)(b % 3));
+            blk[0] = (uint8_t)(d & 0xff); blk[1] = (uint8_t)(d >> 8);
+            blk[2] = (uint8_t)(mn & 0xff); blk[3] = (uint8_t)(mn >> 8);
+            for (int i = 0; i < 12; ++i)
+              blk[4 + i] = (uint8_t)((b * 37 + i * 29 + 7) & 0x3f);
+            for (int i = 0; i < 128; ++i)
+              blk[16 + i] = (uint8_t)(((b * 7 + i * 5) & 0x0f) |
+                  ((((b * 3 + i * 11 + 2) & 0x0f)) << 4));
+          } else {
+            const uint16_t d = fp32_to_fp16(0.01f + 0.002f * (float)(b % 7));
+            for (int i = 0; i < 192; ++i)
+              blk[i] = (uint8_t)((b * 13 + i * 17 + 3) & 0xff);
+            for (int i = 0; i < 16; ++i)
+              blk[192 + i] = (uint8_t)((int)((b + i) % 9) - 4);
+            blk[208] = (uint8_t)(d & 0xff); blk[209] = (uint8_t)(d >> 8);
+          }
+        }
+        std::vector<float> xv(nc), yv(nr, 0.0f), yref(nr, 0.0f), wf(nr * nc);
+        std::vector<float> xq(nc);
+        for (uint64_t k = 0; k < nc; ++k)
+          xv[k] = (float)((int)(k % 13) - 6) * 0.125f;
+        for (uint64_t b = 0; b < nc / 32; ++b) {
+          float amax = 0.0f;
+          for (int i = 0; i < 32; ++i) {
+            float a = std::fabs(xv[b * 32 + i]);
+            if (a > amax) amax = a;
+          }
+          const float d = amax / 127.0f;
+          const float inv = amax > 0.0f ? 127.0f / amax : 0.0f;
+          for (int i = 0; i < 32; ++i) {
+            float sx = xv[b * 32 + i] * inv;
+            int q = sx >= 0.0f ? (int)(sx + 0.5f) : (int)(sx - 0.5f);
+            if (q > 127) q = 127;
+            if (q < -127) q = -127;
+            xq[b * 32 + i] = d * (float)q;
+          }
+        }
+        const bool use_q8 = std::getenv("KLLM_Q8_1") != nullptr;
+        const std::vector<float>& xr = use_q8 ? xq : xv;
+        dequantize(qt, wb.data(), wf.data(), nr * nc);
+        for (uint64_t r = 0; r < nr; ++r)
+          for (uint64_t k = 0; k < nc; ++k)
+            yref[r] += wf[r * nc + k] * xr[k];
+        std::unique_ptr<Buffer> wqb = be->alloc(wb.size());
+        std::unique_ptr<Buffer> yqb = be->alloc(yv.size() * sizeof(float));
+        be->copy_to_device(*wqb, wb.data(), wb.size());
+        be->matvec(qt, *wqb, xv.data(), *yqb, nr, nc);
+        be->copy_to_host(yv.data(), *yqb, yv.size() * sizeof(float));
+        float qdiff = 0.0f, qmax = 1e-9f;
+        for (uint64_t r = 0; r < nr; ++r) {
+          const float d = std::fabs(yv[r] - yref[r]);
+          if (d > qdiff) qdiff = d;
+          if (std::fabs(yref[r]) > qmax) qmax = std::fabs(yref[r]);
+        }
+        const bool qok = qdiff <= 2e-3f * qmax + 1e-4f;
+        std::printf("kllm backendtest: %s gemv max_diff=%.3e rel=%.3e %s\n",
+                    qi == 0 ? "q4_k" : "q6_k", qdiff, qdiff / qmax,
+                    qok ? "PASS" : "FAIL");
+        if (!qok) return 1;
+      }
+      for (int ii = 0; ii < 4; ++ii) {
+        const GGMLType it = ii == 0 ? GGMLType::IQ4_XS :
+                            ii == 1 ? GGMLType::IQ2_XS :
+                            ii == 2 ? GGMLType::IQ2_XXS : GGMLType::IQ3_XXS;
+        const uint64_t blk_bytes = ii == 0 ? 136 : ii == 1 ? 74 : ii == 2 ? 66 : 98;
+        const uint64_t nr = 8, nc = 512;
+        const uint64_t nb = nr * (nc / 256);
+        std::vector<uint8_t> wb(nb * blk_bytes, 0);
+        for (uint64_t b = 0; b < nb; ++b) {
+          uint8_t* blk = &wb[b * blk_bytes];
+          const uint16_t d = fp32_to_fp16(0.01f + 0.002f * (float)(b % 7));
+          blk[0] = (uint8_t)(d & 0xff); blk[1] = (uint8_t)(d >> 8);
+          for (uint64_t i = 2; i < blk_bytes; ++i)
+            blk[i] = (uint8_t)((b * 29 + i * 13 + 5) & 0xff);
+          if (ii == 0) {
+            for (int i = 0; i < 8; ++i) blk[4 + i] = (uint8_t)((b + i) & 0xff);
+          }
+        }
+        std::vector<float> xv(nc), yv(nr, 0.0f), yref(nr, 0.0f), wf(nr * nc);
+        for (uint64_t k = 0; k < nc; ++k)
+          xv[k] = (float)((int)(k % 13) - 6) * 0.125f;
+        dequantize(it, wb.data(), wf.data(), nr * nc);
+        for (uint64_t r = 0; r < nr; ++r)
+          for (uint64_t k = 0; k < nc; ++k)
+            yref[r] += wf[r * nc + k] * xv[k];
+        std::unique_ptr<Buffer> wqb = be->alloc(wb.size());
+        std::unique_ptr<Buffer> yqb = be->alloc(yv.size() * sizeof(float));
+        be->copy_to_device(*wqb, wb.data(), wb.size());
+        be->matvec(it, *wqb, xv.data(), *yqb, nr, nc);
+        be->copy_to_host(yv.data(), *yqb, yv.size() * sizeof(float));
+        float idiff = 0.0f, imax = 1e-9f;
+        for (uint64_t r = 0; r < nr; ++r) {
+          float dd = std::fabs(yv[r] - yref[r]);
+          if (dd > idiff) idiff = dd;
+          if (std::fabs(yref[r]) > imax) imax = std::fabs(yref[r]);
+        }
+        const bool iok = idiff <= 5e-3f * imax + 1e-4f;
+        const char* iname = ii == 0 ? "iq4_xs" : ii == 1 ? "iq2_xs" :
+                            ii == 2 ? "iq2_xxs" : "iq3_xxs";
+        std::printf("kllm backendtest: %s gemv max_diff=%.3e rel=%.3e %s\n",
+                    iname, idiff, idiff / imax, iok ? "PASS" : "FAIL");
+        if (!iok) return 1;
+      }
+      if (be->has_matvec(GGMLType::NVFP4)) {
         const uint64_t nr = 8, nc = 256;
         const uint64_t nb = nr * (nc / 64);
         std::vector<uint8_t> wb(nb * 36);
@@ -1359,6 +1868,15 @@ int main(int argc, char** argv) {
     else if (a == "--profile" || a == "-P") { profile = true; set_cpu_matvec_profile(true); }
     else if (a == "--host-route") host_route = true;
     else if (a == "--raw") raw = true;
+    else if (a == "--q8-1") setenv("KLLM_Q8_1", "1", 1);
+    else if (a == "--q4k-r8s1") setenv("KLLM_Q4K_R8S1", "1", 1);
+    else if (a == "--fused3") setenv("KLLM_FUSED3", "1", 1);
+    else if (a == "--setenv") {
+      const char* name = next();
+      const char* value = next();
+      setenv(name, value, 1);
+    }
+    else if (a == "--no-fused3") setenv("KLLM_NO_FUSED3", "1", 1);
     else if (a == "--ignore-eos") ignore_eos = true;
     else if (a == "--show-tokens") show_tokens = true;
     else if (a == "--quiet") quiet = true;
@@ -1680,7 +2198,11 @@ int main(int argc, char** argv) {
       batched = true;
     } else {
       std::vector<uint32_t> chain(remain);
-      if (engine.decode_argmax_batch(*be, next, remain, chain.data())) {
+      bool ql = std::getenv("KLLM_LOOKUP") &&
+                engine.decode_argmax_lookup(*be, next, remain, chain.data(),
+                                            ids.data(),
+                                            static_cast<uint32_t>(ids.size()));
+      if (ql || engine.decode_argmax_batch(*be, next, remain, chain.data())) {
         for (uint32_t id : chain) {
           out_ids.push_back(id);
           history.push_back(id);
@@ -1733,6 +2255,50 @@ int main(int argc, char** argv) {
     std::printf("tokens:");
     for (uint32_t id : out_ids) std::printf(" %u", id);
     std::printf("\n");
+  }
+  if (const char* abenv = std::getenv("KLLM_AB_ENV")) {
+    /* both arms inside one process: every module load costs Adreno program
+       slots, so the A/B must not pay for a second backend.  KLLM_AB_ENV names
+       the variable that switches the path off, KLLM_AB_SEG the token count. */
+    const char* abn = std::getenv("KLLM_AB_SEG");
+    const int seg = abn && std::atoi(abn) > 0 ? std::atoi(abn) : 64;
+    /* explicit values for the two arms ("-" = unset), so an enable-switch and
+       a disable-switch variable are both unambiguous */
+    const char* ab_on = std::getenv("KLLM_AB_ON");
+    const char* ab_off = std::getenv("KLLM_AB_OFF");
+    double sum_on = 0.0, sum_off = 0.0;
+    int n_on = 0, n_off = 0;
+    for (int phase = 0; phase < 6; ++phase) {
+      const bool on = (phase % 2) == 0;
+      const char* v = on ? (ab_on ? ab_on : "-") : (ab_off ? ab_off : "-");
+      if (std::strcmp(v, "-") == 0) unsetenv(abenv);
+      else setenv(abenv, v, 1);
+      engine.reset();
+      uint32_t t = 0;
+      for (size_t i = 0; i < ids.size(); ++i) {
+        const bool last = i + 1 == ids.size();
+        if (last) t = engine.decode_argmax(*be, ids[i]);
+        else engine.decode(*be, ids[i], nullptr);
+      }
+      const double t0 = now_ms();
+      uint32_t h = 2166136261u;
+      for (int s = 0; s < seg; ++s) {
+        t = engine.decode_argmax(*be, t);
+        h = (h ^ t) * 16777619u;
+      }
+      const double dt = now_ms() - t0;
+      std::printf("ab[%s] %s: %d tokens in %.1f ms (%.2f tok/s, %.2f ms/token) "
+                  "tokenhash=%08x\n", abenv,
+                  on ? "on " : "off", seg, dt, seg * 1000.0 / dt, dt / seg, h);
+      std::fflush(stdout);
+      if (phase >= 2) {
+        if (on) { sum_on += dt; ++n_on; } else { sum_off += dt; ++n_off; }
+      }
+    }
+    unsetenv(abenv);
+    std::printf("ab[%s] mean on %.2f ms/token, off %.2f ms/token\n", abenv,
+                n_on ? sum_on / n_on / seg : 0.0, n_off ? sum_off / n_off / seg : 0.0);
+    std::fflush(stdout);
   }
   cpu_matvec_print_profile();
   return 0;

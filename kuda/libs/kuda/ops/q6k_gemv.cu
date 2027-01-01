@@ -1482,6 +1482,76 @@ __global__ void q6k_gemv(const uint8_t *W, const float *x, float *y,
     }
 }
 
+/* Two rows per warp: the lane's activation float4s (x0..x3) are loaded once
+ * and dotted against both rows' quant words of its super-block. */
+__device__ static inline float q6k_blk_dot2r(const uint8_t *blk,
+        float4 x0, float4 x1, float4 x2, float4 x3,
+        int k, int ck, int kk, int fo, int is)
+{
+    float d = qk_h2f(qk_rd16(blk + 208));
+    uint64_t q = *(const uint64_t *)(blk + k * 8);
+    uint64_t h = *(const uint64_t *)(blk + 128 + ck * 32 + ((kk * 8) & 31));
+    float s0 = d * (float)((const int8_t *)blk)[192 + is];
+    float s1 = d * (float)((const int8_t *)blk)[196 + is];
+    float dl = 0.0f, xl = 0.0f, dh = 0.0f, xh = 0.0f;
+#define Q6LR(i, xv) { int u_ = (int)((q >> (8 * (i))) & 0xF) | \
+                        ((int)((h >> (8 * (i) + fo)) & 3) << 4); \
+                      dl += (float)u_ * (xv); xl += (xv); }
+#define Q6HR(i, xv) { int u_ = (int)((q >> (8 * (i) + 4)) & 0xF) | \
+                        ((int)((h >> (8 * (i) + fo + 4)) & 3) << 4); \
+                      dh += (float)u_ * (xv); xh += (xv); }
+    Q6LR(0, x0.x) Q6LR(1, x0.y) Q6LR(2, x0.z) Q6LR(3, x0.w)
+    Q6LR(4, x1.x) Q6LR(5, x1.y) Q6LR(6, x1.z) Q6LR(7, x1.w)
+    Q6HR(0, x2.x) Q6HR(1, x2.y) Q6HR(2, x2.z) Q6HR(3, x2.w)
+    Q6HR(4, x3.x) Q6HR(5, x3.y) Q6HR(6, x3.z) Q6HR(7, x3.w)
+#undef Q6LR
+#undef Q6HR
+    return s0 * (dl - 32.0f * xl) + s1 * (dh - 32.0f * xh);
+}
+
+__global__ void q6k_gemv2r(const uint8_t *W, const float *x, float *y,
+                           int N, int K)
+{
+    int nb = K / 256;
+    int lane = threadIdx.x & 31;
+    int nw = (gridDim.x * blockDim.x) >> 5;
+    int c = lane >> 4;
+    int k = lane & 15;
+    int ck = k >> 3;
+    int kk = k & 7;
+    int fo = 2 * (kk >> 2);
+    int is = ck * 8 + (kk >> 1);
+    int npairs = N >> 1;
+    for (int rp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5; rp < npairs;
+         rp += nw) {
+        const uint8_t *rp0 = W + (size_t)(rp * 2) * nb * 210;
+        const uint8_t *rp1 = rp0 + (size_t)nb * 210;
+        float acc0 = 0.0f, acc1 = 0.0f;
+        for (int b = 0; b < nb; b += 2) {
+            int bb = b + c;
+            if (bb >= nb)
+                continue;
+            const float *xb = x + (size_t)bb * 256 + ck * 128 + kk * 8;
+            float4 x0 = *(const float4 *)xb;
+            float4 x1 = *(const float4 *)(xb + 4);
+            float4 x2 = *(const float4 *)(xb + 64);
+            float4 x3 = *(const float4 *)(xb + 68);
+            acc0 += q6k_blk_dot2r(rp0 + (size_t)bb * 210, x0, x1, x2, x3,
+                                  k, ck, kk, fo, is);
+            acc1 += q6k_blk_dot2r(rp1 + (size_t)bb * 210, x0, x1, x2, x3,
+                                  k, ck, kk, fo, is);
+        }
+        for (int k2 = 16; k2 > 0; k2 >>= 1) {
+            acc0 += __shfl_down_sync(0xffffffffu, acc0, k2);
+            acc1 += __shfl_down_sync(0xffffffffu, acc1, k2);
+        }
+        if (lane == 0) {
+            y[rp * 2] = acc0;
+            y[rp * 2 + 1] = acc1;
+        }
+    }
+}
+
 /* Q6_K GEMV with the -32 bias folded into each product (drops the two
  * x-sum accumulators).  Same probe/layout as q6k_gemv. */
 
@@ -1491,6 +1561,96 @@ __global__ void q6k_gemv(const uint8_t *W, const float *x, float *y,
 
 
 /* Residual Q6_K GEMV with 32-bit nibble extraction and acc32 geometry. */
+
+__global__ void q6k_repack_b16(const uint8_t *src, uint8_t *dst, int rows,
+                               int nb)
+{
+    int rg = (int)blockIdx.x;
+    int tid = (int)threadIdx.x;
+    int r0 = rg * 16;
+    if (r0 >= rows) return;
+    const uint16_t *s16 = (const uint16_t *)src;
+    uint16_t *d16 = (uint16_t *)dst;
+    for (int b = 0; b < nb; b++) {
+        size_t gbase = ((size_t)rg * nb + b) * 1680;
+        for (int t = tid; t < 1680; t += (int)blockDim.x) {
+            int g = t / 105;
+            int j = t - g * 105;
+            int r = r0 + g;
+            if (r >= rows) r = rows - 1;
+            d16[gbase + g * 105 + j] =
+                s16[((size_t)r * nb + b) * 105 + j];
+        }
+    }
+}
+
+/* Blocked-16 Q6_K residual GEMV (head-style half-warp rows). */
+__global__ void q6k_gemv_res_b16h(const uint8_t *W, const float *x,
+                                  float *res, int N, int K)
+{
+    int nb = K / 256;
+    int lane = threadIdx.x & 31;
+    int nw = (gridDim.x * blockDim.x) >> 5;
+    int c = lane >> 4;
+    int k = lane & 15;
+    int ck = k >> 3;
+    int kk = k & 7;
+    int fo = 2 * (kk >> 2);
+    int is = ck * 8 + (kk >> 1);
+    for (int rp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5; rp * 2 < N;
+         rp += nw) {
+        int r0 = rp * 2;
+        int row = (c == 0 || r0 + 1 >= N) ? r0 : r0 + 1;
+        int rg = row >> 4, ri = row & 15;
+        const uint8_t *rowp = W + ((size_t)rg * nb * 16 + ri) * 210;
+        float acc = 0.0f;
+        for (int b = 0; b < nb; b++) {
+            const uint8_t *blk = rowp + (size_t)b * 16 * 210;
+            float d = qk_h2f(qk_rd16(blk + 208));
+            uint64_t q64 = *(const uint64_t *)(blk + k * 8);
+            uint64_t h64 =
+                *(const uint64_t *)(blk + 128 + ck * 32 + ((kk * 8) & 31));
+            uint32_t q0 = (uint32_t)q64, q1 = (uint32_t)(q64 >> 32);
+            uint32_t h0 = (uint32_t)h64, h1 = (uint32_t)(h64 >> 32);
+            float s0 = d * (float)((const int8_t *)blk)[192 + is];
+            float s1 = d * (float)((const int8_t *)blk)[196 + is];
+            const float *xb = x + (size_t)b * 256 + ck * 128 + kk * 8;
+            float4 x0 = *(const float4 *)xb;
+            float4 x1 = *(const float4 *)(xb + 4);
+            float4 x2 = *(const float4 *)(xb + 64);
+            float4 x3 = *(const float4 *)(xb + 68);
+            float dl = 0.0f, dh = 0.0f;
+            int u;
+#define Q6BH(qw, hw, sh, xv) { u = (int)(((qw) >> (sh)) & 15u) | \
+                ((int)(((hw) >> (sh)) & 3u) << 4); dl += (float)(u - 32) * (xv); }
+            Q6BH(q0, h0 >> fo, 0, x0.x)
+            Q6BH(q0, h0 >> fo, 8, x0.y)
+            Q6BH(q0, h0 >> fo, 16, x0.z)
+            Q6BH(q0, h0 >> fo, 24, x0.w)
+            Q6BH(q1, h1 >> fo, 0, x1.x)
+            Q6BH(q1, h1 >> fo, 8, x1.y)
+            Q6BH(q1, h1 >> fo, 16, x1.z)
+            Q6BH(q1, h1 >> fo, 24, x1.w)
+#undef Q6BH
+#define Q6BHH(qw, hw, sh, xv) { u = (int)(((qw) >> ((sh) + 4)) & 15u) | \
+                ((int)(((hw) >> ((sh) + 4)) & 3u) << 4); dh += (float)(u - 32) * (xv); }
+            Q6BHH(q0, h0 >> fo, 0, x2.x)
+            Q6BHH(q0, h0 >> fo, 8, x2.y)
+            Q6BHH(q0, h0 >> fo, 16, x2.z)
+            Q6BHH(q0, h0 >> fo, 24, x2.w)
+            Q6BHH(q1, h1 >> fo, 0, x3.x)
+            Q6BHH(q1, h1 >> fo, 8, x3.y)
+            Q6BHH(q1, h1 >> fo, 16, x3.z)
+            Q6BHH(q1, h1 >> fo, 24, x3.w)
+#undef Q6BHH
+            acc += s0 * dl + s1 * dh;
+        }
+        for (int k2 = 8; k2 > 0; k2 >>= 1)
+            acc += __shfl_down_sync(0xffffffffu, acc, k2, 16);
+        if (k == 0)
+            res[row] += acc;
+    }
+}
 
 __global__ void q6k_gemv_res_w32(const uint8_t *W, const float *x, float *res,
                                  int N, int K)
@@ -1513,6 +1673,73 @@ __global__ void q6k_gemv_res_w32(const uint8_t *W, const float *x, float *res,
             if (bb >= nb)
                 continue;
             const uint8_t *blk = rowp + (size_t)bb * 210;
+            float d = qk_h2f(qk_rd16(blk + 208));
+            uint64_t q64 = *(const uint64_t *)(blk + k * 8);
+            uint64_t h64 = *(const uint64_t *)(blk + 128 + ck * 32 + ((kk * 8) & 31));
+            uint32_t q0 = (uint32_t)q64, q1 = (uint32_t)(q64 >> 32);
+            uint32_t h0 = (uint32_t)h64, h1 = (uint32_t)(h64 >> 32);
+            float s0 = d * (float)((const int8_t *)blk)[192 + is];
+            float s1 = d * (float)((const int8_t *)blk)[196 + is];
+            const float *xb = x + (size_t)bb * 256 + ck * 128 + kk * 8;
+            float4 x0 = *(const float4 *)xb;
+            float4 x1 = *(const float4 *)(xb + 4);
+            float4 x2 = *(const float4 *)(xb + 64);
+            float4 x3 = *(const float4 *)(xb + 68);
+            float dl = 0.0f, dh = 0.0f;
+            int u;
+#define Q6R4(qw, hw, sh, xv) { u = (int)(((qw) >> (sh)) & 15u) | \
+                ((int)(((hw) >> (sh)) & 3u) << 4); dl += (float)(u - 32) * (xv); }
+            Q6R4(q0, h0 >> fo, 0, x0.x)
+            Q6R4(q0, h0 >> fo, 8, x0.y)
+            Q6R4(q0, h0 >> fo, 16, x0.z)
+            Q6R4(q0, h0 >> fo, 24, x0.w)
+            Q6R4(q1, h1 >> fo, 0, x1.x)
+            Q6R4(q1, h1 >> fo, 8, x1.y)
+            Q6R4(q1, h1 >> fo, 16, x1.z)
+            Q6R4(q1, h1 >> fo, 24, x1.w)
+#undef Q6R4
+#define Q6R4H(qw, hw, sh, xv) { u = (int)(((qw) >> ((sh) + 4)) & 15u) | \
+                ((int)(((hw) >> ((sh) + 4)) & 3u) << 4); dh += (float)(u - 32) * (xv); }
+            Q6R4H(q0, h0 >> fo, 0, x2.x)
+            Q6R4H(q0, h0 >> fo, 8, x2.y)
+            Q6R4H(q0, h0 >> fo, 16, x2.z)
+            Q6R4H(q0, h0 >> fo, 24, x2.w)
+            Q6R4H(q1, h1 >> fo, 0, x3.x)
+            Q6R4H(q1, h1 >> fo, 8, x3.y)
+            Q6R4H(q1, h1 >> fo, 16, x3.z)
+            Q6R4H(q1, h1 >> fo, 24, x3.w)
+#undef Q6R4H
+            acc += s0 * dl + s1 * dh;
+        }
+        for (int k2 = 16; k2 > 0; k2 >>= 1)
+            acc += __shfl_down_sync(0xffffffffu, acc, k2);
+        if (lane == 0)
+            res[row] += acc;
+    }
+}
+
+__global__ void q6k_gemv_res_w32_b16(const uint8_t *W, const float *x, float *res,
+                                 int N, int K)
+{
+    int nb = K / 256;
+    int lane = threadIdx.x & 31;
+    int nw = (gridDim.x * blockDim.x) >> 5;
+    int c = lane >> 4;
+    int k = lane & 15;
+    int ck = k >> 3;
+    int kk = k & 7;
+    int fo = 2 * (kk >> 2);
+    int is = ck * 8 + (kk >> 1);
+    for (int row = (blockIdx.x * blockDim.x + threadIdx.x) >> 5; row < N;
+         row += nw) {
+        const uint8_t *rowp =
+            W + ((size_t)(row >> 4) * nb * 16 + (row & 15)) * 210;
+        float acc = 0.0f;
+        for (int b = 0; b < nb; b += 2) {
+            int bb = b + c;
+            if (bb >= nb)
+                continue;
+            const uint8_t *blk = rowp + (size_t)bb * 3360;
             float d = qk_h2f(qk_rd16(blk + 208));
             uint64_t q64 = *(const uint64_t *)(blk + k * 8);
             uint64_t h64 = *(const uint64_t *)(blk + 128 + ck * 32 + ((kk * 8) & 31));
@@ -1640,7 +1867,7 @@ __global__ void q6k_gemv_v2_i16_w32(const uint8_t *W, const float *x, float *y,
 __global__ void q6k_gemv_v2_i16_w32_sx_u2(const uint8_t *W, const float *x, float *y,
                                 int N, int K)
 {
-    __shared__ float xs[2048];
+    __shared__ float xs[3072];
     int tid = threadIdx.x;
     int nb = K / 256;
     {
@@ -1672,10 +1899,10 @@ __global__ void q6k_gemv_v2_i16_w32_sx_u2(const uint8_t *W, const float *x, floa
         for (int b = 0; b < nb; b++) {
             const uint8_t *blk = rowp + (size_t)b * 16 * 210;
             float d = qk_h2f(qk_rd16(blk + 208));
-            uint32_t q0 = *(const uint32_t *)(blk + k * 8);
-            uint32_t q1 = *(const uint32_t *)(blk + k * 8 + 4);
-            uint32_t h0 = *(const uint32_t *)(blk + 128 + ck * 32 + ((kk * 8) & 31));
-            uint32_t h1 = *(const uint32_t *)(blk + 128 + ck * 32 + ((kk * 8) & 31) + 4);
+            uint64_t q64 = *(const uint64_t *)(blk + k * 8);
+            uint64_t h64 = *(const uint64_t *)(blk + 128 + ck * 32 + ((kk * 8) & 31));
+            uint32_t q0 = (uint32_t)q64, q1 = (uint32_t)(q64 >> 32);
+            uint32_t h0 = (uint32_t)h64, h1 = (uint32_t)(h64 >> 32);
             float s0 = d * (float)((const int8_t *)blk)[192 + is];
             float s1 = d * (float)((const int8_t *)blk)[196 + is];
             const float *xb = xs + (size_t)b * 256 + ck * 128 + kk * 8;
@@ -1719,7 +1946,7 @@ __global__ void q6k_gemv_v2_i16_w32_sx_u2_norm(const uint8_t *W,
         const float *x, float *y, int N, int K,
         const float *gamma, float eps)
 {
-    __shared__ float xs[2048];
+    __shared__ float xs[3072];
     __shared__ float red[32];
     int tid = threadIdx.x;
     int bd = (int)blockDim.x;
@@ -1863,7 +2090,7 @@ __global__ void q6k_gemv_v2_i16_w32_sx_u2_norm_arg(const uint8_t *W,
         const float *x, int N, int K,
         const float *gamma, float eps, float *pv, int *pi)
 {
-    __shared__ float xs[2048];
+    __shared__ float xs[3072];
     __shared__ float red[32];
     __shared__ float sv[32];
     __shared__ int si[32];
@@ -2014,6 +2241,214 @@ __global__ void q6k_gemv_v2_i16_w32_sx_u2_norm_arg(const uint8_t *W,
 
 
 
+
+
+__global__ void head_fused_argmax_q6k16(const uint8_t *W,
+        const float *x, int N, int K,
+        const float *gamma, float eps, const uint8_t *embW,
+        float *x_next, int *tok_out, float *pv, int *pi, int *bar, int gen)
+{
+    __shared__ float xs[3072];
+    __shared__ float red[32];
+    __shared__ float sv[32];
+    __shared__ int si[32];
+    __shared__ int st_tok;
+    int tid = threadIdx.x;
+    int bd = (int)blockDim.x;
+    int lane_t = tid & 31, wid_t = tid >> 5;
+    const float4 *x4 = (const float4 *)x;
+    const float4 *g4 = (const float4 *)gamma;
+    float4 *s4 = (float4 *)xs;
+    int n4 = K >> 2;
+    float ss = 0.0f;
+    if (n4 <= 2 * bd) {
+        int h0 = tid < n4, h1 = tid + bd < n4;
+        float4 w0, w1;
+        if (h0) { w0 = x4[tid]; ss += w0.x*w0.x + w0.y*w0.y + w0.z*w0.z + w0.w*w0.w; }
+        if (h1) { w1 = x4[tid + bd]; ss += w1.x*w1.x + w1.y*w1.y + w1.z*w1.z + w1.w*w1.w; }
+        __syncthreads();
+        for (int o = 16; o; o >>= 1)
+            ss += __shfl_down_sync(0xffffffffu, ss, o);
+        if (lane_t == 0) red[wid_t] = ss;
+        __syncthreads();
+        int nw_t = (bd + 31) >> 5;
+        if (wid_t == 0) {
+            float v = (lane_t < nw_t) ? red[lane_t] : 0.0f;
+            for (int o = 16; o; o >>= 1)
+                v += __shfl_down_sync(0xffffffffu, v, o);
+            if (lane_t == 0) red[0] = v;
+        }
+        __syncthreads();
+        float inv = rsqrtf(red[0] / (float)K + eps);
+        if (h0) { int j = tid; float4 g = g4[j];
+            s4[j] = make_float4(w0.x*inv*g.x, w0.y*inv*g.y, w0.z*inv*g.z, w0.w*inv*g.w); }
+        if (h1) { int j = tid + bd; float4 g = g4[j];
+            s4[j] = make_float4(w1.x*inv*g.x, w1.y*inv*g.y, w1.z*inv*g.z, w1.w*inv*g.w); }
+    } else {
+        for (int j = tid; j < n4; j += bd) {
+            float4 w = x4[j];
+            s4[j] = w;
+            ss += w.x*w.x + w.y*w.y + w.z*w.z + w.w*w.w;
+        }
+        __syncthreads();
+        for (int o = 16; o; o >>= 1)
+            ss += __shfl_down_sync(0xffffffffu, ss, o);
+        if (lane_t == 0) red[wid_t] = ss;
+        __syncthreads();
+        int nw_t = (bd + 31) >> 5;
+        if (wid_t == 0) {
+            float v = (lane_t < nw_t) ? red[lane_t] : 0.0f;
+            for (int o = 16; o; o >>= 1)
+                v += __shfl_down_sync(0xffffffffu, v, o);
+            if (lane_t == 0) red[0] = v;
+        }
+        __syncthreads();
+        float inv = rsqrtf(red[0] / (float)K + eps);
+        for (int j = tid; j < n4; j += bd) {
+            float4 w = s4[j], g = g4[j];
+            s4[j] = make_float4(w.x*inv*g.x, w.y*inv*g.y, w.z*inv*g.z, w.w*inv*g.w);
+        }
+    }
+    __syncthreads();
+    int lane = lane_t;
+    int nb = K / 256;
+    int nwarp = (gridDim.x * blockDim.x) >> 5;
+    float bv = -3.402823466e38f;
+    int bi = 0x7fffffff;
+    int c = lane >> 4;
+    int k = lane & 15;
+    int ck = k >> 3;
+    int kk = k & 7;
+    int fo = 2 * (kk >> 2);
+    int is = ck * 8 + (kk >> 1);
+    for (int rp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5; rp * 2 < N;
+         rp += nwarp) {
+        int r0 = rp * 2;
+        int r1 = r0 + 1;
+        int row = (c == 0 || r1 >= N) ? r0 : r1;
+        int rg = row >> 4;
+        int ri = row & 15;
+        const uint8_t *rowp = W + ((size_t)rg * nb * 16 + ri) * 210;
+        float acc = 0.0f;
+#pragma unroll 2
+        for (int b = 0; b < nb; b++) {
+            const uint8_t *blk = rowp + (size_t)b * 16 * 210;
+            float d = qk_h2f(qk_rd16(blk + 208));
+            uint64_t q64 = *(const uint64_t *)(blk + k * 8);
+            uint64_t h64 = *(const uint64_t *)(blk + 128 + ck * 32 + ((kk * 8) & 31));
+            uint32_t q0 = (uint32_t)q64, q1 = (uint32_t)(q64 >> 32);
+            uint32_t h0 = (uint32_t)h64, h1 = (uint32_t)(h64 >> 32);
+            float s0 = d * (float)((const int8_t *)blk)[192 + is];
+            float s1 = d * (float)((const int8_t *)blk)[196 + is];
+            const float *xb = xs + (size_t)b * 256 + ck * 128 + kk * 8;
+            float4 x0 = *(const float4 *)xb;
+            float4 x1 = *(const float4 *)(xb + 4);
+            float4 x2 = *(const float4 *)(xb + 64);
+            float4 x3 = *(const float4 *)(xb + 68);
+            float dl = 0.0f, dh = 0.0f;
+            int uu;
+#define Q6NW(qw, hw, sh, xv) { uu = (int)(((qw) >> (sh)) & 15u) | \
+                        ((int)(((hw) >> (sh)) & 3u) << 4); dl += (float)(uu - 32) * (xv); }
+            Q6NW(q0, h0 >> fo, 0, x0.x)
+            Q6NW(q0, h0 >> fo, 8, x0.y)
+            Q6NW(q0, h0 >> fo, 16, x0.z)
+            Q6NW(q0, h0 >> fo, 24, x0.w)
+            Q6NW(q1, h1 >> fo, 0, x1.x)
+            Q6NW(q1, h1 >> fo, 8, x1.y)
+            Q6NW(q1, h1 >> fo, 16, x1.z)
+            Q6NW(q1, h1 >> fo, 24, x1.w)
+#undef Q6NW
+#define Q6NWH(qw, hw, sh, xv) { uu = (int)(((qw) >> ((sh) + 4)) & 15u) | \
+                        ((int)(((hw) >> ((sh) + 4)) & 3u) << 4); dh += (float)(uu - 32) * (xv); }
+            Q6NWH(q0, h0 >> fo, 0, x2.x)
+            Q6NWH(q0, h0 >> fo, 8, x2.y)
+            Q6NWH(q0, h0 >> fo, 16, x2.z)
+            Q6NWH(q0, h0 >> fo, 24, x2.w)
+            Q6NWH(q1, h1 >> fo, 0, x3.x)
+            Q6NWH(q1, h1 >> fo, 8, x3.y)
+            Q6NWH(q1, h1 >> fo, 16, x3.z)
+            Q6NWH(q1, h1 >> fo, 24, x3.w)
+#undef Q6NWH
+            acc += s0 * dl + s1 * dh;
+        }
+        for (int k2 = 8; k2 > 0; k2 >>= 1)
+            acc += __shfl_down_sync(0xffffffffu, acc, k2, 16);
+        if (k == 0) {
+            if (acc > bv || (acc == bv && row < bi)) { bv = acc; bi = row; }
+        }
+    }
+    for (int o = 16; o > 0; o >>= 1) {
+        float ov = __shfl_down_sync(0xffffffffu, bv, o);
+        int oi = __shfl_down_sync(0xffffffffu, bi, o);
+        if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+    }
+    int wid_b = tid >> 5;
+    if (lane == 0) { sv[wid_b] = bv; si[wid_b] = bi; }
+    __syncthreads();
+    if (wid_b == 0) {
+        int nbw = bd >> 5;
+        float rv = (lane < nbw) ? sv[lane] : -3.402823466e38f;
+        int ri = (lane < nbw) ? si[lane] : 0x7fffffff;
+        for (int o = 16; o > 0; o >>= 1) {
+            float ov = __shfl_down_sync(0xffffffffu, rv, o);
+            int oi = __shfl_down_sync(0xffffffffu, ri, o);
+            if (ov > rv || (ov == rv && oi < ri)) { rv = ov; ri = oi; }
+        }
+        if (lane == 0) { sv[0] = rv; si[0] = ri; }
+    }
+    __syncthreads();
+    if (tid == 0) {
+        pv[blockIdx.x] = sv[0];
+        pi[blockIdx.x] = si[0];
+        __threadfence();
+        ((volatile int *)(bar + (int)blockIdx.x * 32))[0] = gen;
+    }
+    if (blockIdx.x != 0) return;
+    if (tid == 0) {
+        ((volatile int *)(bar))[0] = gen;
+    }
+    for (int i = tid; i < (int)gridDim.x; i += bd) {
+        if (i == 0) continue;
+        volatile int *fl = (volatile int *)(bar + i * 32);
+        long spins = 0;
+        while (*fl < gen && spins < 4000000L) { asm volatile("s_sleep 64;"); spins++; }
+    }
+    __syncthreads();
+    if (tid == 0) {
+        __threadfence();
+        float bv2 = -3.402823466e38f;
+        int bi2 = 0x7fffffff;
+        for (int i = 0; i < (int)gridDim.x; i++) {
+            float v = pv[i]; int ix = pi[i];
+            if (v > bv2 || (v == bv2 && ix < bi2)) { bv2 = v; bi2 = ix; }
+        }
+        st_tok = (bi2 == 0x7fffffff) ? 0 : bi2;
+        *tok_out = st_tok;
+    }
+    __syncthreads();
+    {
+        int tok = st_tok;
+        int nbb = K / 256;
+        for (int out = tid; out < K; out += bd) {
+            int b = out / 256;
+            int oo = out & 255;
+            int half = oo >> 7;
+            int o = oo & 127;
+            int slot = o >> 5;
+            int l = o & 31;
+            int isb = l >> 4;
+            const uint8_t *blk = embW + (((size_t)(tok >> 4) * nbb + b) * 16 + (tok & 15)) * 210;
+            float d = qk_h2f(qk_rd16(blk + 208));
+            const uint8_t *ql = blk + half * 64;
+            const uint8_t *qh = blk + 128 + half * 32;
+            const int8_t *sc = (const int8_t *)(blk + 192) + half * 8;
+            uint8_t byte = ql[l + (slot & 1) * 32];
+            int v = (slot >> 1) ? (byte >> 4) : (byte & 15);
+            v |= ((qh[l] >> (2 * slot)) & 3) << 4;
+            x_next[out] = d * (float)sc[isb + 2 * slot] * (float)(v - 32);
+        }
+    }
+}
 
 
 /* q6k_gemv_v2 with the activation cached in shared memory per block (K<=2048):

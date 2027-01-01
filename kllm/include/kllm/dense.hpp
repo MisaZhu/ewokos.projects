@@ -4,6 +4,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "kllm/backend.hpp"
@@ -84,6 +85,8 @@ class DenseEngine {
   // device without copying the full logits vector back to the host.
   uint32_t decode_argmax(Backend& be, uint32_t token);
   bool decode_argmax_batch(Backend& be, uint32_t token, uint32_t count, uint32_t* out);
+  bool decode_argmax_lookup(Backend& be, uint32_t token, uint32_t count,
+                            uint32_t* out, const uint32_t* hist, uint32_t hist_len);
   // Batched prompt prefill: processes all tokens through the layers and
   // returns the greedy next token / host logits of the last prompt token.
   bool prefill_argmax(Backend& be, const uint32_t* tokens, uint32_t n_tokens,
@@ -163,7 +166,8 @@ class DenseEngine {
   bool is_special(const TensorInfo& t) const;
   bool is_packed(const Backend& be, const TensorInfo& t) const;
   std::vector<uint8_t> read_tensor_bytes(const TensorInfo& t) const;
-  void repack_upload_tiled(Backend& be, const TensorInfo& t, Buffer& out);
+  void repack_upload_tiled(Backend& be, const TensorInfo& t, Buffer& out,
+                           bool force16 = false);
   float read_scalar_f32(const TensorInfo& t) const;
 
   GGUFSet set_;
@@ -202,8 +206,10 @@ class DenseEngine {
   uint32_t persist_epoch_ = 0;
   bool fused_checked_ = false;
   bool fused_ok_ = false;
+  bool fused3_ok_ = false;
   bool pack16_ = false;
   bool kv_half_ = false;
+  std::unordered_map<const TensorInfo*, const void*> b16_;
 };
 
 }  // namespace kllm
