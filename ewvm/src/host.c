@@ -37,7 +37,10 @@ typedef struct {
 	uint32_t       fb_w;
 	uint32_t       fb_h;
 	int            fb_dirty;
-	int            fb_nonblank;
+	int            fb_nonblank;    /* presented frame has meaningful content */
+	int            fb_shown;       /* auto view has switched to the display */
+	uint64_t       fb_nonblank_ns; /* last time a presented frame had content */
+	uint64_t       fb_content_ns;  /* start of the current content streak */
 	uint32_t       serial_bytes;
 	uint32_t       serial_limit; /* 0: unlimited */
 	/* optional live tap of every serial byte (GUI terminal view) */
@@ -158,20 +161,32 @@ static void cb_display_present(void* priv, const uint8_t* fb,
 		c->fb_h = h;
 	}
 	memcpy(c->fb, fb, (size_t)w * h * 4);
-	/* fbcon on a just-probed DRM device can present an all-black frame;
-	   remember whether the guest drew anything so the UI does not swap
-	   the serial console for a black rectangle. */
+	/* fbcon on a just-probed DRM device can present an all-black frame,
+	   and a lone blinking cursor on black is not a usable display either.
+	   Count non-black pixels and only call the frame "content" once a
+	   meaningful amount is drawn, so the UI keeps the serial console
+	   until the guest display actually shows something. */
 	{
 		const uint32_t* px = (const uint32_t*)c->fb;
 		uint64_t npix = (uint64_t)w * h;
-		int nonblank = 0;
-		for(uint64_t i = 0; i < npix; i++) {
-			if((px[i] & 0x00ffffffu) != 0) {
-				nonblank = 1;
-				break;
-			}
+		uint64_t need = npix / 2048;
+		if(need < 512)
+			need = 512;
+		uint64_t cnt = 0;
+		for(uint64_t i = 0; i < npix && cnt <= need; i++) {
+			if((px[i] & 0x00ffffffu) != 0)
+				cnt++;
 		}
+		int nonblank = cnt > need;
+		uint64_t now = cb_mono_ns(NULL);
 		c->fb_nonblank = nonblank;
+		if(nonblank) {
+			if(c->fb_content_ns == 0)
+				c->fb_content_ns = now;
+			c->fb_nonblank_ns = now;
+		} else {
+			c->fb_content_ns = 0;
+		}
 	}
 	c->fb_dirty = 1;
 }
@@ -1142,8 +1157,23 @@ static int running_term_mode(void) {
 		return 1;
 	if(g_front.view_pref == 2)
 		return 0;
-	/* auto: switch to the guest display once it actually has content */
-	return c->fb_nonblank ? 0 : 1;
+	/* auto: default to the serial console. Switch to the guest display
+	   only once it shows real content (not a lone cursor on black) and
+	   keeps it for a moment. After that, hold the display through
+	   transient all-black frames (boot modesets/screen clears) so the
+	   view does not ping-pong; fall back to the console only if the
+	   guest stays blank for a while. */
+	uint64_t now = cb_mono_ns(NULL);
+	if(c->fb_nonblank && c->fb_content_ns != 0 &&
+			now - c->fb_content_ns >= 1000000000ULL) {
+		c->fb_shown = 1;
+		return 0;
+	}
+	if(c->fb_shown && c->fb_nonblank_ns != 0 &&
+			now - c->fb_nonblank_ns < 2000000000ULL)
+		return 0;
+	c->fb_shown = 0;
+	return 1;
 }
 
 static void running_view_rect(grect_t* r) {
@@ -1306,6 +1336,9 @@ static void start_vm(int mode) {
 		ctx->fb_h = 0;
 		ctx->fb_dirty = 0;
 		ctx->fb_nonblank = 0;
+		ctx->fb_shown = 0;
+		ctx->fb_nonblank_ns = 0;
+		ctx->fb_content_ns = 0;
 		ctx->serial_total = 0;
 		ctx->serial_last_ns = 0;
 		ctx->serial_bytes = 0;
