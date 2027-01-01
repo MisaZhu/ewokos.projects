@@ -466,6 +466,31 @@ static g2d_canvas_t z_canvas(void)
 	return cv;
 }
 
+/* The daemon's first-frame clear is an A2D fill and needs a 64-byte row
+   pitch; a window drag-resize produces arbitrary widths where that clear
+   would decline the ENTIRE first geometry draw (NOT_SUPPORTED) and
+   sticky-latch the program to its CPU rasterizer. The raster kernels
+   themselves only need a 4-byte pitch, so at an unaligned width clear
+   colour+depth here (packed CPU stores, same as the very-first-frame path)
+   and consume the flag so the draw goes out with first_frame=0. */
+static void clear_frame_unaligned(void)
+{
+	uint32_t n, i, c, px;
+	if (!_first_frame || ((uint32_t)_w * 4u & 63u) == 0)
+		return;
+	c = _clear_rgba;
+	px = (c & 0xFF000000u) | ((c & 0x000000FFu) << 16) |
+	     (c & 0x0000FF00u) | ((c & 0x00FF0000u) >> 16);
+	n = (uint32_t)_w * (uint32_t)_h;
+	if (_fb != NULL)
+		for (i = 0; i < n; i++)
+			_fb[i] = px;
+	if (_z != NULL)
+		for (i = 0; i < n; i++)
+			_z[i] = 0xFFFFFFFFu;   /* 24-bit unorm far */
+	_first_frame = 0;
+}
+
 /* Reduced-resolution scratch target for the fullscreen-compute render-scale path
    (see pgl_g3d_set_render_scale).  Grow-only like alloc_target: an in-capacity
    resize reuses the run, so a window drag does not thrash the shm allocator. */
@@ -634,6 +659,8 @@ void pgl_g3d_flush(void)
 	             !pgl_g3d_shader_is_geom(_batch_prog));
 	dstcv = rs_active ? rs_canvas(_rs_w, _rs_h) : fb_canvas();
 	dst_stride = rs_active ? (uint32_t)_rs_w * 4u : (uint32_t)_w * 4u;
+	if (!rs_active)
+		clear_frame_unaligned();
 	g2d_pgl_draw_req_init(&req, dstcv, pos, col,
 	                      _batch_mode, _nverts,
 	                      G2D_PGL_FMT_RGBA8, dst_stride,
@@ -1936,7 +1963,8 @@ static int draw_mesh_compiled_slot(pgl_g3d_prog prog, pgl_g3d_mesh_slot_t* m,
 		if (span > unif_n)
 			unif_n = span;
 
-		if (_first_frame && _fb != NULL && !_geom_fill_live) {
+		if (_first_frame && _fb != NULL && !_geom_fill_live &&
+		    ((uint32_t)_w * 4u & 63u) == 0) {
 			uint32_t c = _clear_rgba;
 			uint32_t px = (c & 0xFF000000u) |
 			              ((c & 0x000000FFu) << 16) |
@@ -1950,6 +1978,11 @@ static int draw_mesh_compiled_slot(pgl_g3d_prog prog, pgl_g3d_mesh_slot_t* m,
 					_z[i] = 0xFFFFFFFFu;   /* 24-bit unorm far */
 		}
 	}
+
+	/* Unaligned row pitch (drag-resized window): clear here and drop the
+	   first-frame flag so the daemon's 64B-pitch A2D clear gate cannot
+	   decline this draw and latch the program to the CPU. */
+	clear_frame_unaligned();
 
 	g2d_pgl_draw_req_init(&req, fb_canvas(), pos, col,
 	                      PGL_G3D_MODE_TRIANGLES, count,
