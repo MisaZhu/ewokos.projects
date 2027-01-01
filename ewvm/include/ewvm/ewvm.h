@@ -110,6 +110,10 @@ void ewvm_input_key(ewvm_vm_t* vm, uint32_t linux_key, int pressed);
 void ewvm_input_rel(ewvm_vm_t* vm, int32_t dx, int32_t dy, uint32_t buttons);
 uint32_t ewvm_linux_key_from_ewokos(uint32_t ewokos_key);
 
+/* Host serial-console input injection: bytes enter the guest PL011 RX
+ * FIFO (used by the GUI terminal view to type at a serial console). */
+void ewvm_serial_rx(ewvm_vm_t* vm, const char* data, uint32_t len);
+
 #ifdef __cplusplus
 }
 #endif

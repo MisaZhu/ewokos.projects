@@ -37,6 +37,14 @@ static int gic_deliverable(const struct gic_state* g) {
 		return 0;
 	if(g->pmr == 0)
 		return 0;
+	/* Fast reject: no enabled pending inactive line at all.  This runs on
+	 * every IRQ poll of the interpreter, so avoid the per-line priority
+	 * scan while the GIC is idle. */
+	uint32_t any = 0;
+	for(int w = 0; w < W32; w++)
+		any |= g->enabled[w] & g->pending[w] & ~g->active[w];
+	if(any == 0)
+		return 0;
 	for(uint32_t i = 0; i < MAX_IRQ; i++) {
 		if(!test_bit(g->enabled, i) || !test_bit(g->pending, i))
 			continue;
@@ -159,9 +167,15 @@ static void gicd_write(struct gic_state* g, uint64_t off, uint64_t val,
 		return;
 	}
 	if(off == 0xf00) {
-		/* SGIR: single-core, ignore software generated interrupts except
-		 * allow guest self-IPI (target list).  Nothing to deliver to
-		 * another core; leave pending clear. */
+		/* SGIR: software generated interrupt. Single core, so only
+		 * self-targeted SGIs matter (Linux uses them for irq_work
+		 * self-IPIs and reschedule IPIs). Filter 0 = target list,
+		 * 1 = all other CPUs (nobody here), 2 = requester only. */
+		uint32_t intid = v & 0xfu;
+		uint32_t filter = (v >> 24) & 3u;
+		uint32_t targets = (v >> 16) & 0xffu;
+		if(filter == 2 || (filter == 0 && (targets & 1u)))
+			set_bit(g->pending, intid);
 		return;
 	}
 }

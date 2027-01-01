@@ -72,12 +72,8 @@ uint64_t mem_read(ewvm_vm_t* vm, uint64_t pa, unsigned size) {
 	return 0;
 }
 
-uint64_t ewvm_dbg_mmio_w[EWVM_MAX_MMIO]; /* TEMP diag */
-uint64_t ewvm_dbg_ram_w;                 /* TEMP diag */
-
 void mem_write(ewvm_vm_t* vm, uint64_t pa, uint64_t val, unsigned size) {
 	if(in_ram(vm, pa, size)) {
-		ewvm_dbg_ram_w++; /* TEMP diag */
 		uint8_t* p = vm->ram + (pa - vm->ram_base);
 		switch(size) {
 			case 1: p[0] = (uint8_t)val; return;
@@ -89,29 +85,9 @@ void mem_write(ewvm_vm_t* vm, uint64_t pa, uint64_t val, unsigned size) {
 	for(int i = 0; i < vm->nmmio; i++) {
 		ewvm_mmio_region_t* r = &vm->mmio[i];
 		if(pa >= r->base && pa + size <= r->base + r->size) {
-			{ /* TEMP diag: count writes per region */
-				static uint64_t cnt[EWVM_MAX_MMIO];
-				static int rep;
-				cnt[i]++;
-				if((++rep & 0xfffff) == 0) {
-					fprintf(stderr, "[mmio-w]");
-					for(int j = 0; j < vm->nmmio; j++)
-						fprintf(stderr, " %s=%llu", vm->mmio[j].name,
-								(unsigned long long)cnt[j]);
-					fprintf(stderr, "\n");
-				}
-			}
 			if(r->ops->write != NULL)
 				r->ops->write(r->ctx, pa - r->base, val, size);
 			return;
-		}
-	}
-	{ /* TEMP diag: log first unmapped writes */
-		static int n;
-		if(n < 30) {
-			fprintf(stderr, "[mmio-w] unmapped pa=%llx val=%llx size=%u\n",
-					(unsigned long long)pa, (unsigned long long)val, size);
-			n++;
 		}
 	}
 	vm->unmapped_accesses++;

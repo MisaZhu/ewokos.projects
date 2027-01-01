@@ -23,7 +23,12 @@
 
 #define GPU_QUEUE_MAX 128
 #define GPU_MAX_RES 8
-#define GPU_MAX_BACKING 64
+#define GPU_MAX_REQ (1024u * 1024u)
+
+typedef struct {
+	uint64_t addr;
+	uint32_t len;
+} gpu_backing_t;
 
 typedef struct {
 	uint32_t id;
@@ -31,10 +36,8 @@ typedef struct {
 	uint32_t width;
 	uint32_t height;
 	int      backing_count;
-	struct {
-		uint64_t addr;
-		uint32_t len;
-	} backing[GPU_MAX_BACKING];
+	int      backing_cap;
+	gpu_backing_t* backing;
 } gpu_res_t;
 
 struct virtio_gpu_state {
@@ -47,6 +50,8 @@ struct virtio_gpu_state {
 	int      scanout_enabled;
 	uint8_t* scratch;
 	uint32_t scratch_size;
+	uint8_t* reqbuf;
+	uint8_t* respbuf;
 };
 
 static gpu_res_t* res_find(struct virtio_gpu_state* s, uint32_t id) {
@@ -68,6 +73,7 @@ static gpu_res_t* res_alloc(struct virtio_gpu_state* s) {
 }
 
 static void gpu_free_res(gpu_res_t* r) {
+	free(r->backing);
 	memset(r, 0, sizeof(*r));
 }
 
@@ -158,17 +164,25 @@ static uint32_t gpu_ctrl(struct virtio_gpu_state* s, const uint8_t* req,
 			if(rlen > resp_cap)
 				rlen = resp_cap;
 			memset(resp + 24, 0, rlen - 24);
+			/* Before the driver creates a scanout, report the emulator's
+			   default mode as enabled; otherwise recent virtio-gpu KMS
+			   drivers find no crtc/mode and never create fb0. */
+			uint32_t w = s->width;
+			uint32_t h = s->height;
+			int enabled = 1;
 			gpu_res_t* r = s->scanout_enabled ?
 				res_find(s, s->scanout_res) : NULL;
 			if(r != NULL) {
-				uint8_t* pm = resp + 24;
-				wr_le32(pm + 0, 0);        /* x */
-				wr_le32(pm + 4, 0);        /* y */
-				wr_le32(pm + 8, r->width); /* width */
-				wr_le32(pm + 12, r->height);
-				wr_le32(pm + 16, 1);       /* enabled */
-				wr_le32(pm + 20, 0);
+				w = r->width;
+				h = r->height;
 			}
+			uint8_t* pm = resp + 24;
+			wr_le32(pm + 0, 0);        /* x */
+			wr_le32(pm + 4, 0);        /* y */
+			wr_le32(pm + 8, w);        /* width */
+			wr_le32(pm + 12, h);
+			wr_le32(pm + 16, (uint32_t)enabled);
+			wr_le32(pm + 20, 0);
 			break;
 		}
 		case GPU_CMD_RESOURCE_CREATE_2D: {
@@ -186,13 +200,14 @@ static uint32_t gpu_ctrl(struct virtio_gpu_state* s, const uint8_t* req,
 				break;
 			}
 			gpu_res_t* r = res_find(s, rid);
-			if(r == NULL)
+			if(r != NULL)
+				gpu_free_res(r);
+			else
 				r = res_alloc(s);
 			if(r == NULL) {
 				rtype = GPU_RESP_ERR_UNSPEC;
 				break;
 			}
-			memset(r, 0, sizeof(*r));
 			r->id = rid;
 			r->format = fmt;
 			r->width = w;
@@ -219,8 +234,10 @@ static uint32_t gpu_ctrl(struct virtio_gpu_state* s, const uint8_t* req,
 				rtype = GPU_RESP_ERR_UNSPEC;
 				break;
 			}
-			uint32_t rid = rd_le32(req + 40);
-			uint32_t sid = rd_le32(req + 44);
+			/* struct virtio_gpu_set_scanout: rect(16) at 24,
+			   scanout_id at 40, resource_id at 44 */
+			uint32_t sid = rd_le32(req + 40);
+			uint32_t rid = rd_le32(req + 44);
 			if(sid == 0 && rid != 0 && res_find(s, rid) != NULL) {
 				s->scanout_res = rid;
 				s->scanout_enabled = 1;
@@ -260,10 +277,22 @@ static uint32_t gpu_ctrl(struct virtio_gpu_state* s, const uint8_t* req,
 			}
 			r->backing_count = 0;
 			uint32_t off = 32;
-			for(uint32_t i = 0; i < entries &&
-					r->backing_count < GPU_MAX_BACKING; i++) {
+			for(uint32_t i = 0; i < entries; i++) {
 				if(off + 16 > req_len)
 					break;
+				if(r->backing_count >= r->backing_cap) {
+					int ncap = r->backing_cap == 0 ?
+						128 : r->backing_cap * 2;
+					if(ncap > 65536)
+						break;
+					gpu_backing_t* nb = (gpu_backing_t*)realloc(
+						r->backing,
+						(size_t)ncap * sizeof(*nb));
+					if(nb == NULL)
+						break;
+					r->backing = nb;
+					r->backing_cap = ncap;
+				}
 				uint64_t addr = 0;
 				memcpy(&addr, req + off, 8);
 				uint32_t len = rd_le32(req + off + 8);
@@ -330,13 +359,19 @@ static void gpu_notify(void* priv, uint32_t queue) {
 	}
 	if(queue != 0)
 		return;
+	if(s->reqbuf == NULL)
+		s->reqbuf = (uint8_t*)malloc(GPU_MAX_REQ);
+	if(s->respbuf == NULL)
+		s->respbuf = (uint8_t*)malloc(4096);
 	uint16_t head = 0;
 	int processed = 0;
 	while(vq_pop(dev, 0, &head)) {
-		vq_desc_t chain[16];
+		vq_desc_t chain[64];
 		int n = 0;
-		if(vq_chain(dev, 0, head, chain, 16, &n) == 0 && n >= 1) {
-			uint8_t req[16384];
+		if(vq_chain(dev, 0, head, chain, 64, &n) == 0 && n >= 1 &&
+				s->reqbuf != NULL && s->respbuf != NULL) {
+			uint8_t* req = s->reqbuf;
+			uint32_t req_cap = GPU_MAX_REQ;
 			uint32_t req_len = 0;
 			int wi = -1;
 			for(int i = 0; i < n; i++) {
@@ -346,8 +381,8 @@ static void gpu_notify(void* priv, uint32_t queue) {
 					continue;
 				}
 				uint32_t len = chain[i].len;
-				if(len > sizeof(req) - req_len)
-					len = sizeof(req) - req_len;
+				if(len > req_cap - req_len)
+					len = req_cap - req_len;
 				if(len > 0) {
 					uint8_t* hp = vq_gpa_host(dev,
 						chain[i].addr, len);
@@ -365,7 +400,7 @@ static void gpu_notify(void* priv, uint32_t queue) {
 				uint32_t rcap = chain[wi].len;
 				if(rcap > 4096)
 					rcap = 4096;
-				uint8_t resp[4096];
+				uint8_t* resp = s->respbuf;
 				written = gpu_ctrl(s, req, req_len, resp, rcap);
 				if(written > 0) {
 					uint8_t* hp = vq_gpa_host(dev,
@@ -424,7 +459,11 @@ static void gpu_destroy(void* priv) {
 	struct virtio_gpu_state* s = (struct virtio_gpu_state*)priv;
 	if(s == NULL)
 		return;
+	for(int i = 0; i < GPU_MAX_RES; i++)
+		gpu_free_res(&s->res[i]);
 	free(s->scratch);
+	free(s->reqbuf);
+	free(s->respbuf);
 	free(s);
 }
 

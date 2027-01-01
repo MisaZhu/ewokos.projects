@@ -567,13 +567,6 @@ static int boot_from_sources(ewvm_vm_t* vm, load_src_t* ksrc,
 	vm->dtb_buf = dtb_mem;
 	vm->dtb_pa = dtb_pa;
 	vm->dtb_size = (uint64_t)fdt_size;
-	{ /* TEMP diag: dump the generated FDT for offline inspection */
-		FILE* df = fopen("/tmp/ewvm_dbg.dtb", "wb");
-		if(df != NULL) {
-			fwrite(dtb_mem, 1, (size_t)fdt_size, df);
-			fclose(df);
-		}
-	}
 	vm->initrd_pa = initrd_pa;
 	vm->initrd_size = initrd_size;
 	vm->boot_pc = KERNEL_LOAD_PA;
@@ -915,6 +908,17 @@ int machine_init(ewvm_vm_t* vm, char* err, size_t errlen) {
 					cl + 31 < sizeof(cmdline))
 				snprintf(cmdline + cl, sizeof(cmdline) - cl,
 						" earlycon=pl011,0x09000000");
+		}
+		/* OpenRC's modloop service sha1-hashes the whole modloop-lts
+		 * (hundreds of MB) through generic C code when the guest sees
+		 * no ARMv8 crypto extensions; under interpretation that single
+		 * signature check takes tens of seconds. Skip it for ISO boots
+		 * unless the user asked for a specific policy. */
+		if(ksrc.from_iso && strstr(cmdline, "modloop_verify=") == NULL) {
+			size_t cl = strlen(cmdline);
+			if(cl + 19 < sizeof(cmdline))
+				snprintf(cmdline + cl, sizeof(cmdline) - cl,
+						" modloop_verify=no");
 		}
 		ret = boot_from_sources(vm, &ksrc,
 				have_isrc ? &isrc : NULL, cmdline, err, errlen);

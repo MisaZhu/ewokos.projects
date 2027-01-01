@@ -2,6 +2,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdbool.h>
 #include <fcntl.h>
 #include <unistd.h>
 #include <errno.h>
@@ -13,9 +14,12 @@
 #include <ewoksys/keydef.h>
 #include <ewoksys/fsinfo.h>
 #include <ewoksys/session.h>
+#include <sys/time.h>
+#include <ntpc/ntpc.h>
 #include <mouse/mouse.h>
 #include <graph/graph.h>
 #include <font/font.h>
+#include <gterminal/gterminal.h>
 #include <x/x.h>
 #include <x/xwin.h>
 #include <dirent.h>
@@ -33,8 +37,14 @@ typedef struct {
 	uint32_t       fb_w;
 	uint32_t       fb_h;
 	int            fb_dirty;
+	int            fb_nonblank;
 	uint32_t       serial_bytes;
 	uint32_t       serial_limit; /* 0: unlimited */
+	/* optional live tap of every serial byte (GUI terminal view) */
+	void           (*serial_sink)(void* priv, const char* buf, uint32_t len);
+	void*          serial_sink_priv;
+	uint64_t       serial_total;
+	uint64_t       serial_last_ns;
 } host_ctx_t;
 
 /* ---- host service callbacks ----------------------------------------- */
@@ -53,13 +63,39 @@ static uint64_t cb_mono_ns(void* priv) {
 #endif
 }
 
+#ifdef __ewokos__
+/* Wall-clock anchor obtained directly via NTP, used while timed has not
+ * synced /dev/time yet (libgloss then reports raw uptime).  Kept as an
+ * offset from the monotonic clock so it advances between queries. */
+static uint64_t rtc_wall_ns = 0;
+static uint64_t rtc_wall_mono_ns = 0;
+
+static void rtc_try_ntp(void) {
+	time_t t = ntpc_get_time("203.107.6.88", 123);
+	if(t <= 1700000000)
+		t = ntpc_get_time("162.159.200.1", 123);
+	if(t > 1700000000) {
+		rtc_wall_ns = (uint64_t)t * 1000000000ULL;
+		rtc_wall_mono_ns = cb_mono_ns(NULL);
+	}
+}
+#endif
+
 static uint64_t cb_real_ns(void* priv) {
 	(void)priv;
 #ifdef __ewokos__
-	uint32_t sec = 0;
-	uint64_t usec = 0;
-	if(kernel_tic(&sec, &usec) == 0)
-		return (uint64_t)sec * 1000000000ULL + usec * 1000ULL;
+	/* kernel_tic() is uptime, not wall time (and its usec out is the
+	 * full timestamp, not the sub-second remainder).  The RTC must
+	 * report the epoch-anchored clock or guests date themselves to
+	 * 1970 and reject every TLS certificate as not-yet-valid.
+	 * gettimeofday() syncs against /dev/time and does the anchoring;
+	 * until timed is ready, fall back to our own NTP anchor. */
+	struct timeval tv;
+	if(gettimeofday(&tv, NULL) == 0 && tv.tv_sec > 1700000000)
+		return (uint64_t)tv.tv_sec * 1000000000ULL +
+			(uint64_t)tv.tv_usec * 1000ULL;
+	if(rtc_wall_ns != 0)
+		return rtc_wall_ns + (cb_mono_ns(NULL) - rtc_wall_mono_ns);
 	return 0;
 #else
 	struct timespec ts;
@@ -82,6 +118,10 @@ static uint32_t cb_random(void* priv) {
 
 static void cb_serial_write(void* priv, const char* buf, uint32_t len) {
 	host_ctx_t* c = (host_ctx_t*)priv;
+	c->serial_total += len;
+	c->serial_last_ns = cb_mono_ns(NULL);
+	if(c->serial_sink != NULL)
+		c->serial_sink(c->serial_sink_priv, buf, len);
 	if(c->serial_limit > 0) {
 		if(c->serial_bytes >= c->serial_limit)
 			return;
@@ -118,6 +158,21 @@ static void cb_display_present(void* priv, const uint8_t* fb,
 		c->fb_h = h;
 	}
 	memcpy(c->fb, fb, (size_t)w * h * 4);
+	/* fbcon on a just-probed DRM device can present an all-black frame;
+	   remember whether the guest drew anything so the UI does not swap
+	   the serial console for a black rectangle. */
+	{
+		const uint32_t* px = (const uint32_t*)c->fb;
+		uint64_t npix = (uint64_t)w * h;
+		int nonblank = 0;
+		for(uint64_t i = 0; i < npix; i++) {
+			if((px[i] & 0x00ffffffu) != 0) {
+				nonblank = 1;
+				break;
+			}
+		}
+		c->fb_nonblank = nonblank;
+	}
 	c->fb_dirty = 1;
 }
 
@@ -153,7 +208,6 @@ static void on_sigint(int sig) {
 #endif
 
 static int host_run_headless(const ewvm_config_t* cfg, host_ctx_t* ctx) {
-	setvbuf(stderr, NULL, _IONBF, 0); /* TEMP diag */
 	ewvm_host_t h;
 	memset(&h, 0, sizeof(h));
 	h.priv = ctx;
@@ -223,6 +277,7 @@ typedef struct {
 	int manager;
 	int state;
 	uint32_t buttons;
+	float mouse_acc_x, mouse_acc_y;
 	int last_fb_w, last_fb_h;
 	int win_w, win_h;
 
@@ -237,24 +292,391 @@ typedef struct {
 	char status[320];
 	int status_err;
 	int stop_arm;
+
+	/* running view: in-window serial terminal + progress */
+	gterminal_t term;
+	int term_inited;
+	int term_dirty;
+	int term_w, term_h;
+	int live_mode;
+	int view_pref; /* 0 = auto (guest fb when it has content), 1 = console, 2 = display */
+	int boot_phase;
+	char serial_tail[256];
+	int serial_tail_len;
+	char serial_detail[96];
+	int esc7_pending;
+	int saved_curs_x, saved_curs_y, curs_saved;
+	uint64_t run_start_ns;
+	uint64_t last_repaint_ns;
+	/* live speed readout for the status bar */
+	uint64_t stat_last_ns;
+	uint64_t stat_last_ic;
+	uint32_t stat_mips;
 } x_front_t;
 
 static x_front_t g_front;
 
-static void x_blit(graph_t* g, const uint8_t* fb, int sw, int sh) {
-	if(g == NULL || fb == NULL || sw <= 0 || sh <= 0)
+/* HiDPI: UI metrics in this file are authored in logical pixels while the
+ * x window graph is in device pixels, so fixed sizes go through ui_s(). */
+static float ui_ratio(void) {
+	float r = x_hidpi_ratio();
+	if(r < 1.0f)
+		r = 1.0f;
+	return r;
+}
+
+static int ui_s(int v) {
+	int out = (int)((float)v * ui_ratio() + 0.5f);
+	return out < 1 ? 1 : out;
+}
+
+/* Guest display is upscaled by the HiDPI ratio in the window, so relative
+ * pointer motion in device pixels converts back to guest pixels here. */
+static int32_t scale_mouse_delta(float* acc, int32_t d) {
+	float r = ui_ratio();
+	if(r <= 1.0f)
+		return d;
+	*acc += (float)d / r;
+	int32_t out = (int32_t)(*acc >= 0 ? *acc + 0.5f : *acc - 0.5f);
+	*acc -= (float)out;
+	return out;
+}
+
+static void x_blit_area(graph_t* g, const uint8_t* fb, int sw, int sh,
+		int dx, int dy, int dw, int dh) {
+	if(g == NULL || fb == NULL || sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0)
 		return;
 	const uint32_t* src = (const uint32_t*)fb;
-	int dw = g->w, dh = g->h;
 	for(int y = 0; y < dh; y++) {
+		int gy = dy + y;
+		if(gy < 0 || gy >= g->h)
+			continue;
 		int sy = (int)((int64_t)y * sh / dh);
 		const uint32_t* srow = src + (int64_t)sy * sw;
-		uint32_t* drow = g->buffer + (int64_t)y * dw;
+		uint32_t* drow = g->buffer + (int64_t)gy * g->w;
 		for(int x = 0; x < dw; x++) {
+			int gx = dx + x;
+			if(gx < 0 || gx >= g->w)
+				continue;
 			int sx = (int)((int64_t)x * sw / dw);
-			drow[x] = 0xff000000u | (srow[sx] & 0x00ffffffu);
+			drow[gx] = 0xff000000u | (srow[sx] & 0x00ffffffu);
 		}
 	}
+}
+
+/* ---- in-window serial terminal (gterminal-backed) -------------------- */
+
+static void term_init(void) {
+	if(g_front.term_inited)
+		return;
+	gterminal_init(&g_front.term);
+	g_front.term.font = font_new(DEFAULT_SYSTEM_FONT, true);
+	g_front.term.font_size = ui_s(13);
+	g_front.term.char_space = -1;
+	g_front.term.line_space = 0;
+	g_front.term.fg_color = 0xffe6edf3;
+	g_front.term.bg_color = 0xff0d1117;
+	g_front.term.transparent = 0xff;
+	gterminal_set_max_rows(&g_front.term, 2048);
+	g_front.term_w = 0;
+	g_front.term_h = 0;
+	g_front.term_dirty = 0;
+	g_front.term_inited = 1;
+}
+
+static void term_close(void) {
+	if(g_front.term_inited) {
+		gterminal_close(&g_front.term);
+		g_front.term_inited = 0;
+	}
+}
+
+static void term_reset(void) {
+	term_close();
+	term_init();
+	g_front.esc7_pending = 0;
+	g_front.curs_saved = 0;
+}
+
+/* Extract a readable "last action" fragment from the raw serial tail: take
+ * the most recent line (split on CR/LF), strip ANSI escapes and control
+ * bytes, trim whitespace. */
+static void serial_update_detail(const char* tail) {
+	char line[96];
+	int n = 0;
+	int end = (int)strlen(tail);
+	while(end > 0 && (tail[end - 1] == '\n' || tail[end - 1] == '\r'))
+		end--;
+	int start = 0;
+	for(int i = end - 1; i >= 0; i--) {
+		if(tail[i] == '\n' || tail[i] == '\r') {
+			start = i + 1;
+			break;
+		}
+	}
+	for(const char* p = tail + start; p < tail + end && n < (int)sizeof(line) - 1;) {
+		if(*p == 27) { /* skip escape sequences */
+			p++;
+			if(p < tail + end && *p == '[') {
+				p++;
+				while(p < tail + end && (*p < '@' || *p > '~'))
+					p++;
+				if(p < tail + end)
+					p++;
+			} else if(p < tail + end) {
+				p++;
+			}
+			continue;
+		}
+		unsigned char c = (unsigned char)*p++;
+		if(c < 32 || c == 127)
+			continue;
+		line[n++] = (char)c;
+	}
+	line[n] = '\0';
+	/* trim */
+	int s = 0;
+	while(s < n && line[s] == ' ')
+		s++;
+	while(n > s && line[n - 1] == ' ')
+		n--;
+	if(n <= s) {
+		/* empty line: keep the previous detail rather than blanking it */
+		return;
+	}
+	if(n - s > (int)sizeof(g_front.serial_detail) - 1)
+		n = s + (int)sizeof(g_front.serial_detail) - 1;
+	memcpy(g_front.serial_detail, line + s, (size_t)(n - s));
+	g_front.serial_detail[n - s] = '\0';
+}
+
+static void gui_note_serial(const char* buf, uint32_t len) {
+	char* tail = g_front.serial_tail;
+	int cap = (int)sizeof(g_front.serial_tail) - 1;
+	if((int)len >= cap) {
+		memcpy(tail, buf + (len - (uint32_t)cap), (size_t)cap);
+		g_front.serial_tail_len = cap;
+	} else {
+		int tl = g_front.serial_tail_len;
+		if(tl + (int)len > cap) {
+			int drop = tl + (int)len - cap;
+			memmove(tail, tail + drop, (size_t)(tl - drop));
+			tl -= drop;
+		}
+		memcpy(tail + tl, buf, len);
+		tl += (int)len;
+		g_front.serial_tail_len = tl;
+	}
+	tail[g_front.serial_tail_len] = '\0';
+	serial_update_detail(tail);
+	if(g_front.boot_phase < 1 && strstr(tail, "Linux version") != NULL)
+		g_front.boot_phase = 1;
+	if(g_front.boot_phase < 2 &&
+			(strstr(tail, "Welcome to Alpine") != NULL ||
+			 strstr(tail, "OpenRC") != NULL))
+		g_front.boot_phase = 2;
+	if(g_front.boot_phase < 3 && strstr(tail, "login:") != NULL)
+		g_front.boot_phase = 3;
+	if(g_front.boot_phase < 4 &&
+			(strstr(tail, ":~#") != NULL || strstr(tail, ":~ $") != NULL ||
+			 strstr(tail, "localhost:~") != NULL))
+		g_front.boot_phase = 4;
+}
+
+/* DEC save/restore cursor (ESC 7 / ESC 8). gterminal does not implement the
+ * single-character forms, so intercept them here and move the textgrid cursor
+ * directly; otherwise it waits for a letter and swallows the stream. */
+static void term_cursor_save(void) {
+	textgrid_t* tg = g_front.term.textgrid;
+	if(tg == NULL)
+		return;
+	g_front.saved_curs_x = tg->curs_x;
+	g_front.saved_curs_y = tg->curs_y;
+	g_front.curs_saved = 1;
+}
+
+static void term_cursor_restore(void) {
+	textgrid_t* tg = g_front.term.textgrid;
+	if(tg == NULL || !g_front.curs_saved)
+		return;
+	textgrid_move_to(tg, g_front.saved_curs_x, g_front.saved_curs_y);
+}
+
+static void term_feed(const char* buf, uint32_t len) {
+	uint32_t start = 0;
+	uint32_t i = 0;
+	if(g_front.esc7_pending) {
+		g_front.esc7_pending = 0;
+		if(len > 0 && buf[0] == '7') {
+			term_cursor_save();
+			start = 1;
+			i = 1;
+		} else if(len > 0 && buf[0] == '8') {
+			term_cursor_restore();
+			start = 1;
+			i = 1;
+		} else {
+			char esc = 27;
+			gterminal_put(&g_front.term, &esc, 1);
+		}
+	}
+	for(; i < len; i++) {
+		if(buf[i] != 27)
+			continue;
+		if(i + 1 >= len) {
+			if(i > start)
+				gterminal_put(&g_front.term, buf + start, (int)(i - start));
+			g_front.esc7_pending = 1;
+			start = len;
+			break;
+		}
+		if(buf[i + 1] == '7' || buf[i + 1] == '8') {
+			if(i > start)
+				gterminal_put(&g_front.term, buf + start, (int)(i - start));
+			if(buf[i + 1] == '7')
+				term_cursor_save();
+			else
+				term_cursor_restore();
+			i++;
+			start = i + 1;
+		}
+	}
+	if(start < len)
+		gterminal_put(&g_front.term, buf + start, (int)(len - start));
+}
+
+static void gui_serial_sink(void* priv, const char* buf, uint32_t len) {
+	(void)priv;
+	if(!g_front.term_inited)
+		return;
+	if(g_front.term.scroll_offset != 0)
+		gterminal_scroll(&g_front.term, 0);
+	term_feed(buf, len);
+	g_front.term_dirty = 1;
+	gui_note_serial(buf, len);
+}
+
+/* Translate an EwokOS IM value (printable/shifted char or special key code)
+ * into bytes a Linux guest tty expects on its serial line. */
+static int serial_key_bytes(int32_t v, char* out) {
+	if(v >= 32 && v < 127) {
+		out[0] = (char)v;
+		return 1;
+	}
+	switch(v) {
+		case '\r':
+		case '\n':
+			out[0] = '\r';
+			return 1;
+		case '\b':
+		case 127:
+			out[0] = 127; /* DEL: Linux tty erase */
+			return 1;
+		case '\t':
+			out[0] = '\t';
+			return 1;
+		case KEY_ESC:
+			out[0] = 27;
+			return 1;
+		case KEY_UP:
+			out[0] = 27; out[1] = '['; out[2] = 'A';
+			return 3;
+		case KEY_DOWN:
+			out[0] = 27; out[1] = '['; out[2] = 'B';
+			return 3;
+		case KEY_RIGHT:
+			out[0] = 27; out[1] = '['; out[2] = 'C';
+			return 3;
+		case KEY_LEFT:
+			out[0] = 27; out[1] = '['; out[2] = 'D';
+			return 3;
+		case KEY_HOME:
+			out[0] = 27; out[1] = '['; out[2] = 'H';
+			return 3;
+		case KEY_END:
+			out[0] = 27; out[1] = '['; out[2] = 'F';
+			return 3;
+		case 0xF2: /* delete */
+			out[0] = 27; out[1] = '['; out[2] = '3'; out[3] = '~';
+			return 4;
+		default:
+			break;
+	}
+	if(v > 0 && v < 27) { /* ctrl+letter */
+		out[0] = (char)v;
+		return 1;
+	}
+	return 0;
+}
+
+static void fmt_count(uint64_t v, char* out, size_t len) {
+	if(v >= 1000000000ULL)
+		snprintf(out, len, "%llu.%lluG",
+				(unsigned long long)(v / 1000000000ULL),
+				(unsigned long long)((v % 1000000000ULL) / 100000000ULL));
+	else if(v >= 1000000ULL)
+		snprintf(out, len, "%llu.%lluM",
+				(unsigned long long)(v / 1000000ULL),
+				(unsigned long long)((v % 1000000ULL) / 100000ULL));
+	else if(v >= 1000ULL)
+		snprintf(out, len, "%llu.%lluK",
+				(unsigned long long)(v / 1000ULL),
+				(unsigned long long)((v % 1000ULL) / 100ULL));
+	else
+		snprintf(out, len, "%llu", (unsigned long long)v);
+}
+
+static void format_run_status(char* out, size_t len) {
+	static const char* phases[] = {
+		"Starting guest",
+		"Kernel started",
+		"Userspace booting",
+		"Login prompt ready",
+		"Shell ready"
+	};
+	int ph = g_front.boot_phase;
+	if(ph < 0 || ph > 4)
+		ph = 0;
+	uint64_t elapsed = 0;
+	if(g_front.run_start_ns > 0) {
+		uint64_t now = cb_mono_ns(NULL);
+		if(now > g_front.run_start_ns)
+			elapsed = (now - g_front.run_start_ns) / 1000000000ULL;
+	}
+	char ic[32] = "0", sc[32] = "0";
+	uint64_t now_ns = cb_mono_ns(NULL);
+	uint64_t icount = 0;
+	if(g_front.vm != NULL) {
+		icount = g_front.vm->cpu.icount;
+		fmt_count(icount, ic, sizeof(ic));
+		if(g_front.ctx != NULL)
+			fmt_count(g_front.ctx->serial_total, sc, sizeof(sc));
+		if(g_front.stat_last_ns == 0) {
+			g_front.stat_last_ns = now_ns;
+			g_front.stat_last_ic = icount;
+		} else if(now_ns > g_front.stat_last_ns &&
+				now_ns - g_front.stat_last_ns >= 200000000ULL) {
+			uint64_t dt_ms = (now_ns -
+				g_front.stat_last_ns) / 1000000ULL;
+			uint64_t di = icount - g_front.stat_last_ic;
+			g_front.stat_mips = dt_ms > 0 ?
+				(uint32_t)(di / dt_ms) : 0;
+			g_front.stat_last_ns = now_ns;
+			g_front.stat_last_ic = icount;
+		}
+	}
+	/* spinner gives visible liveness while the guest is busy but silent */
+	static const char spin[] = "|/-\\";
+	char sp = spin[(uint32_t)(now_ns / 250000000ULL) & 3u];
+	char det[64];
+	det[0] = '\0';
+	if(ph < 4 && g_front.serial_detail[0] != '\0')
+		snprintf(det, sizeof(det), " | %.48s", g_front.serial_detail);
+	snprintf(out, len, "%s %c | %u:%02u | %s insn %uM/s | console %s%s%s",
+			phases[ph], sp, (unsigned)(elapsed / 60),
+			(unsigned)(elapsed % 60), ic, g_front.stat_mips, sc,
+			(g_front.vm != NULL && g_front.vm->cpu.wfi) ? " | idle" : "",
+			det);
 }
 
 /* ---- manager helpers ------------------------------------------------- */
@@ -465,6 +887,7 @@ static int disk_exists(uint64_t* size_out) {
 typedef struct {
 	grect_t install;
 	grect_t start;
+	grect_t live;
 	grect_t refresh;
 	grect_t list;
 	int row_h;
@@ -473,43 +896,57 @@ typedef struct {
 
 static void menu_layout(int w, int h, menu_layout_t* L) {
 	memset(L, 0, sizeof(*L));
-	L->list.x = 12;
-	L->list.y = 76;
-	L->list.w = w - 24;
-	if(L->list.w < 100)
-		L->list.w = 100;
-	int btn_h = 36;
-	int btn_y = h - 72;
-	if(btn_y < L->list.y + 48)
-		btn_y = L->list.y + 48;
-	L->list.h = btn_y - 30 - L->list.y;
-	if(L->list.h < 48)
-		L->list.h = 48;
-	L->row_h = 28;
+	int pad = ui_s(12);
+	L->list.x = pad;
+	L->list.y = ui_s(76);
+	L->list.w = w - 2 * pad;
+	if(L->list.w < ui_s(100))
+		L->list.w = ui_s(100);
+	int btn_h = ui_s(36);
+	int btn_y = h - ui_s(72);
+	if(btn_y < L->list.y + ui_s(48))
+		btn_y = L->list.y + ui_s(48);
+	L->list.h = btn_y - ui_s(30) - L->list.y;
+	if(L->list.h < ui_s(48))
+		L->list.h = ui_s(48);
+	L->row_h = ui_s(28);
+	if(L->row_h < 1)
+		L->row_h = 1;
 	L->rows = L->list.h / L->row_h;
 	if(L->rows < 1)
 		L->rows = 1;
-	int avail = w - 24;
-	if(avail < 200)
-		avail = 200;
-	int gap = 8;
-	int bw1 = avail * 34 / 100;
-	if(bw1 < 96) bw1 = 96;
-	if(bw1 > 190) bw1 = 190;
-	int bw2 = avail * 30 / 100;
-	if(bw2 < 92) bw2 = 92;
-	if(bw2 > 160) bw2 = 160;
-	int bw3 = avail * 20 / 100;
-	if(bw3 < 68) bw3 = 68;
-	if(bw3 > 110) bw3 = 110;
-	int total = bw1 + bw2 + bw3 + gap * 2;
-	if(total > w - 16) {
-		int over = total - (w - 16);
-		bw3 -= over;
-		if(bw3 < 48)
-			bw3 = 48;
+	int gap = ui_s(6);
+	int avail = w - 2 * pad;
+	if(avail < ui_s(220))
+		avail = ui_s(220);
+	int bw1 = avail * 24 / 100;
+	if(bw1 > ui_s(140)) bw1 = ui_s(140);
+	if(bw1 < ui_s(84)) bw1 = ui_s(84);
+	int bw2 = avail * 25 / 100;
+	if(bw2 > ui_s(146)) bw2 = ui_s(146);
+	if(bw2 < ui_s(86)) bw2 = ui_s(86);
+	int bw3 = avail * 26 / 100;
+	if(bw3 > ui_s(150)) bw3 = ui_s(150);
+	if(bw3 < ui_s(88)) bw3 = ui_s(88);
+	int bw4 = avail * 16 / 100;
+	if(bw4 > ui_s(96)) bw4 = ui_s(96);
+	if(bw4 < ui_s(56)) bw4 = ui_s(56);
+	int total = bw1 + bw2 + bw3 + bw4 + gap * 3;
+	int maxw = w - 2 * pad;
+	while(total > maxw) {
+		int* ws[4] = {&bw1, &bw2, &bw3, &bw4};
+		int* mx = NULL;
+		int minw = ui_s(48);
+		for(int i = 0; i < 4; i++) {
+			if(*ws[i] > minw && (mx == NULL || *ws[i] > *mx))
+				mx = ws[i];
+		}
+		if(mx == NULL)
+			break;
+		(*mx)--;
+		total--;
 	}
-	int bx = 12;
+	int bx = pad;
 	L->install.x = bx;
 	L->install.y = btn_y;
 	L->install.w = bw1;
@@ -520,9 +957,14 @@ static void menu_layout(int w, int h, menu_layout_t* L) {
 	L->start.w = bw2;
 	L->start.h = btn_h;
 	bx += bw2 + gap;
+	L->live.x = bx;
+	L->live.y = btn_y;
+	L->live.w = bw3;
+	L->live.h = btn_h;
+	bx += bw3 + gap;
 	L->refresh.x = bx;
 	L->refresh.y = btn_y;
-	L->refresh.w = bw3;
+	L->refresh.w = bw4;
 	L->refresh.h = btn_h;
 }
 
@@ -538,22 +980,39 @@ static void menu_text(graph_t* g, int x, int y, const char* s,
 
 static void draw_button(graph_t* g, const grect_t* r, const char* label,
 		uint32_t bg, uint32_t fg) {
-	graph_fill_round(g, r->x, r->y, r->w, r->h, 8, bg);
-	graph_round(g, r->x, r->y, r->w, r->h, 8, 1, 0xff30363d);
-	if(g_front.font != NULL)
+	int round = ui_s(8);
+	graph_fill_round(g, r->x, r->y, r->w, r->h, round, bg);
+	graph_round(g, r->x, r->y, r->w, r->h, round, 1, 0xff30363d);
+	if(g_front.font != NULL) {
+		uint32_t sz = (uint32_t)ui_s(13);
+		uint32_t minsz = (uint32_t)ui_s(9);
+		if(minsz < 6)
+			minsz = 6;
+		int avail = r->w - ui_s(8);
+		if(avail < 1)
+			avail = 1;
+		uint32_t tw = 0;
+		font_text_size(label, g_front.font, sz, &tw, NULL);
+		while(tw > (uint32_t)avail && sz > minsz) {
+			sz--;
+			font_text_size(label, g_front.font, sz, &tw, NULL);
+		}
 		graph_draw_text_font_align(g, r->x, r->y, r->w, r->h, label,
-				g_front.font, 13, fg, FONT_ALIGN_CENTER);
+				g_front.font, sz, fg, FONT_ALIGN_CENTER);
+	}
 }
 
 static void menu_paint(graph_t* g) {
 	int w = g->w, h = g->h;
 	graph_clear(g, 0xff0d1117);
-	graph_fill_rect(g, 0, 0, w, 64, 0xff161b22);
-	graph_fill_rect(g, 0, 63, w, 1, 0xff30363d);
-	menu_text(g, 16, 8, "ewvm - AArch64 Virtual Machine", 20, 0xffe6edf3);
+	int hh = ui_s(64);
+	graph_fill_rect(g, 0, 0, w, hh, 0xff161b22);
+	graph_fill_rect(g, 0, hh - 1, w, 1, 0xff30363d);
+	menu_text(g, ui_s(16), ui_s(8), "ewvm - AArch64 Virtual Machine",
+			(uint32_t)ui_s(20), 0xffe6edf3);
 	char line[400];
 	snprintf(line, sizeof(line), "Data: %s", g_front.data_dir);
-	menu_text(g, 16, 36, line, 12, 0xff8b949e);
+	menu_text(g, ui_s(16), ui_s(36), line, (uint32_t)ui_s(12), 0xff8b949e);
 
 	menu_layout_t L;
 	menu_layout(w, h, &L);
@@ -569,31 +1028,40 @@ static void menu_paint(graph_t* g) {
 	if(g_front.scroll > maxscroll)
 		g_front.scroll = maxscroll;
 
-	graph_fill_round(g, L.list.x, L.list.y, L.list.w, L.list.h, 8, 0xff161b22);
-	graph_round(g, L.list.x, L.list.y, L.list.w, L.list.h, 8, 1, 0xff30363d);
+	int rad = ui_s(8);
+	graph_fill_round(g, L.list.x, L.list.y, L.list.w, L.list.h, rad,
+			0xff161b22);
+	graph_round(g, L.list.x, L.list.y, L.list.w, L.list.h, rad, 1,
+			0xff30363d);
 	if(g_front.nisos == 0) {
-		menu_text(g, L.list.x + 14, L.list.y + 14,
-				"No .iso files found in data directory", 13, 0xff8b949e);
-		menu_text(g, L.list.x + 14, L.list.y + 36,
-				"Copy a Linux .iso here or into /data/ewvm, then Refresh", 12, 0xff6e7681);
+		menu_text(g, L.list.x + ui_s(14), L.list.y + ui_s(14),
+				"No .iso files found in data directory",
+				(uint32_t)ui_s(13), 0xff8b949e);
+		menu_text(g, L.list.x + ui_s(14), L.list.y + ui_s(36),
+				"Copy a Linux .iso here or into /data/ewvm, then Refresh",
+				(uint32_t)ui_s(12), 0xff6e7681);
 	} else {
 		for(int i = 0; i < L.rows; i++) {
 			int idx = g_front.scroll + i;
 			if(idx >= g_front.nisos)
 				break;
 			grect_t row;
-			row.x = L.list.x + 4;
-			row.y = L.list.y + 4 + i * L.row_h;
-			row.w = L.list.w - 8;
-			row.h = L.row_h - 2;
+			row.x = L.list.x + ui_s(4);
+			row.y = L.list.y + ui_s(4) + i * L.row_h;
+			row.w = L.list.w - ui_s(8);
+			row.h = L.row_h - ui_s(2);
+			if(row.h < 2)
+				row.h = 2;
 			if(idx == g_front.sel_iso) {
-				graph_fill_round(g, row.x, row.y, row.w, row.h, 6,
-						0xff1f6feb);
-				menu_text(g, row.x + 10, row.y + 5,
-						g_front.isos[idx], 13, 0xffffffff);
+				graph_fill_round(g, row.x, row.y, row.w, row.h,
+						ui_s(6), 0xff1f6feb);
+				menu_text(g, row.x + ui_s(10), row.y + ui_s(5),
+						g_front.isos[idx],
+						(uint32_t)ui_s(13), 0xffffffff);
 			} else {
-				menu_text(g, row.x + 10, row.y + 5,
-						g_front.isos[idx], 13, 0xffc9d1d9);
+				menu_text(g, row.x + ui_s(10), row.y + ui_s(5),
+						g_front.isos[idx],
+						(uint32_t)ui_s(13), 0xffc9d1d9);
 			}
 		}
 		if(g_front.nisos > L.rows) {
@@ -603,8 +1071,9 @@ static void menu_paint(graph_t* g) {
 			char sc[64];
 			snprintf(sc, sizeof(sc), "%d-%d / %d",
 					g_front.scroll + 1, last, g_front.nisos);
-			menu_text(g, L.list.x + L.list.w - 110, L.list.y + 6,
-					sc, 11, 0xff6e7681);
+			menu_text(g, L.list.x + L.list.w - ui_s(110),
+					L.list.y + ui_s(6),
+					sc, (uint32_t)ui_s(11), 0xff6e7681);
 		}
 	}
 
@@ -621,7 +1090,8 @@ static void menu_paint(graph_t* g) {
 				"Disk: %s (not created yet, %s sparse)",
 				g_front.disk_path, szbuf);
 	}
-	menu_text(g, 16, L.install.y - 22, diskline, 12, 0xff8b949e);
+	menu_text(g, ui_s(16), L.install.y - ui_s(22), diskline,
+			(uint32_t)ui_s(12), 0xff8b949e);
 
 	int can_install = g_front.nisos > 0 && g_front.sel_iso >= 0;
 	int can_start = disk_exists(NULL);
@@ -631,43 +1101,128 @@ static void menu_paint(graph_t* g) {
 	draw_button(g, &L.start, "Start System",
 			can_start ? 0xff1f6feb : 0xff21262d,
 			can_start ? 0xffffffff : 0xff6e7681);
+	draw_button(g, &L.live, "Run ISO Live",
+			can_install ? 0xff8957e5 : 0xff21262d,
+			can_install ? 0xffffffff : 0xff6e7681);
 	draw_button(g, &L.refresh, "Refresh", 0xff30363d, 0xffc9d1d9);
 
 	if(g_front.status[0] != '\0') {
-		menu_text(g, 16, h - 26, g_front.status, 12,
+		menu_text(g, ui_s(16), h - ui_s(26), g_front.status,
+				(uint32_t)ui_s(12),
 				g_front.status_err ? 0xffff7b72 : 0xff7ee787);
 	} else {
-		menu_text(g, 16, h - 26,
-				"Select a .iso then Install ISO; Start System boots the installed disk with the selected ISO kernel.",
-				12, 0xff6e7681);
+		menu_text(g, ui_s(16), h - ui_s(26),
+				"Install ISO writes disk.img; Run ISO Live boots the selected .iso directly (no disk); Start System boots disk.img.",
+				(uint32_t)ui_s(12), 0xff6e7681);
 	}
 }
 
+#define RUN_TOPBAR_H 30
+
 static void running_stop_rect(grect_t* r) {
-	int w = g_front.win_w > 0 ? g_front.win_w : 640;
-	r->w = 104;
-	r->h = 28;
-	r->x = w - r->w - 8;
-	r->y = 8;
-	if(r->x < 4)
-		r->x = 4;
+	int w = g_front.win_w > 0 ? g_front.win_w : ui_s(640);
+	r->w = ui_s(96);
+	r->h = ui_s(24);
+	r->x = w - r->w - ui_s(8);
+	r->y = ui_s(3);
+	if(r->x < ui_s(4))
+		r->x = ui_s(4);
+}
+
+static int guest_fb_ready(void) {
+	host_ctx_t* c = g_front.ctx;
+	return c != NULL && c->fb != NULL && c->fb_w > 0 && c->fb_h > 0;
+}
+
+static int running_term_mode(void) {
+	host_ctx_t* c = g_front.ctx;
+	if(c == NULL || c->fb == NULL || c->fb_w == 0 || c->fb_h == 0)
+		return 1;
+	if(g_front.view_pref == 1)
+		return 1;
+	if(g_front.view_pref == 2)
+		return 0;
+	/* auto: switch to the guest display once it actually has content */
+	return c->fb_nonblank ? 0 : 1;
+}
+
+static void running_view_rect(grect_t* r) {
+	int w = g_front.win_w > 0 ? g_front.win_w : ui_s(640);
+	r->w = ui_s(84);
+	r->h = ui_s(24);
+	r->y = ui_s(3);
+	r->x = w - ui_s(104) - ui_s(6) - r->w;
+	if(r->x < ui_s(4))
+		r->x = ui_s(4);
 }
 
 static void running_paint(graph_t* g) {
-	graph_clear(g, 0xff101418);
+	graph_clear(g, 0xff0d1117);
 	host_ctx_t* c = g_front.ctx;
-	if(c != NULL && c->fb != NULL && c->fb_w > 0 && c->fb_h > 0) {
-		x_blit(g, c->fb, (int)c->fb_w, (int)c->fb_h);
-		c->fb_dirty = 0;
+	int top = ui_s(RUN_TOPBAR_H);
+	int ah = g->h - top;
+	if(ah < 1)
+		ah = 1;
+	int term_mode = running_term_mode();
+	if(!term_mode && c != NULL && c->fb != NULL && c->fb_w > 0 && c->fb_h > 0) {
+		x_blit_area(g, c->fb, (int)c->fb_w, (int)c->fb_h,
+				0, top, g->w, ah);
+	} else if(g_front.term_inited) {
+		if(g_front.term_w != g->w || g_front.term_h != ah) {
+			gterminal_resize(&g_front.term, (uint32_t)g->w, (uint32_t)ah);
+			g_front.term_w = g->w;
+			g_front.term_h = ah;
+		}
+		graph_fill_rect(g, 0, top, g->w, ah, g_front.term.bg_color);
+		gterminal_invalidate(&g_front.term);
+		gterminal_paint(&g_front.term, g, 0, top, g->w, ah);
+		if(c != NULL && c->serial_total == 0 && g_front.font != NULL) {
+			grect_t r;
+			r.x = 0; r.y = top; r.w = g->w; r.h = ah;
+			graph_draw_text_font_align(g, r.x, r.y, r.w, r.h,
+					g_front.live_mode ?
+					"Booting live ISO... (no serial output yet)" :
+					"Guest starting...",
+					g_front.font, (uint32_t)ui_s(14),
+					0xff8b949e, FONT_ALIGN_CENTER);
+		}
 	} else if(g_front.font != NULL) {
 		grect_t r;
-		r.x = 0; r.y = 0; r.w = g->w; r.h = g->h;
+		r.x = 0; r.y = top; r.w = g->w; r.h = ah;
 		graph_draw_text_font_align(g, r.x, r.y, r.w, r.h,
-				"Guest starting...", g_front.font, 16, 0xff8b949e,
+				"Guest starting...", g_front.font,
+				(uint32_t)ui_s(16), 0xff8b949e,
 				FONT_ALIGN_CENTER);
 	}
+	/* the guest framebuffer is consumed here (or intentionally hidden while
+	   the console view is active); either way this snapshot is handled */
+	if(c != NULL)
+		c->fb_dirty = 0;
+	/* top status bar: progress details + view toggle + Stop button */
+	graph_fill_rect(g, 0, 0, g->w, top, 0xff161b22);
+	graph_fill_rect(g, 0, top - 1, g->w, 1, 0xff30363d);
 	grect_t sr;
 	running_stop_rect(&sr);
+	int clip_right = sr.x - ui_s(6);
+	grect_t vr;
+	vr.x = 0;
+	if(guest_fb_ready()) {
+		running_view_rect(&vr);
+		clip_right = vr.x - ui_s(6);
+	}
+	char st[256];
+	format_run_status(st, sizeof(st));
+	if(g_front.font != NULL) {
+		int clip_x = ui_s(6);
+		graph_set_clip(g, clip_x, 0, clip_right - clip_x, top);
+		graph_draw_text_font(g, ui_s(10), ui_s(7), st, g_front.font,
+				(uint32_t)ui_s(12), 0xffc9d1d9);
+		graph_unset_clip(g);
+	}
+	if(guest_fb_ready()) {
+		draw_button(g, &vr, term_mode ? "Display" : "Console",
+				0xff30363d, 0xffc9d1d9);
+	}
 	draw_button(g, &sr, "Stop System", 0xffda3633, 0xffffffff);
 }
 
@@ -687,17 +1242,20 @@ static void front_close(void) {
 		x_terminate(g_front.x);
 }
 
-static void start_vm(int install) {
+/* mode: 0 = boot installed disk, 1 = install ISO onto disk, 2 = live-boot ISO only */
+static void start_vm(int mode) {
 	if(g_front.vm != NULL)
 		return;
-	if(install && (g_front.sel_iso < 0 ||
+	int install = mode == 1;
+	int live = mode == 2;
+	if((install || live) && (g_front.sel_iso < 0 ||
 			g_front.sel_iso >= g_front.nisos)) {
 		set_status("Select an .iso file first", 1);
 		if(g_front.xwin != NULL)
 			xwin_repaint(g_front.xwin);
 		return;
 	}
-	if(!install && !disk_exists(NULL)) {
+	if(!install && !live && !disk_exists(NULL)) {
 		set_status("No disk image yet: run Install ISO first", 1);
 		if(g_front.xwin != NULL)
 			xwin_repaint(g_front.xwin);
@@ -710,13 +1268,15 @@ static void start_vm(int install) {
 	c.initrd[0] = '\0';
 	c.cmdline[0] = '\0';
 	c.boot_order = 0;
-	ewvm_disk_cfg_t* d = &c.disks[c.ndisks++];
-	memset(d, 0, sizeof(*d));
-	snprintf(d->path, sizeof(d->path), "%s", g_front.disk_path);
-	d->is_iso = 0;
-	d->read_only = 0;
-	d->create = install ? 1 : 0;
-	d->create_size = EWVM_MGR_DISK_SIZE;
+	if(!live) {
+		ewvm_disk_cfg_t* d = &c.disks[c.ndisks++];
+		memset(d, 0, sizeof(*d));
+		snprintf(d->path, sizeof(d->path), "%s", g_front.disk_path);
+		d->is_iso = 0;
+		d->read_only = 0;
+		d->create = install ? 1 : 0;
+		d->create_size = EWVM_MGR_DISK_SIZE;
+	}
 	if(g_front.sel_iso >= 0 && g_front.sel_iso < g_front.nisos) {
 		ewvm_disk_cfg_t* cd = &c.disks[c.ndisks++];
 		memset(cd, 0, sizeof(*cd));
@@ -737,13 +1297,33 @@ static void start_vm(int install) {
 	g_front.vm = vm;
 	g_front.state = FRONT_STATE_RUNNING;
 	g_front.buttons = 0;
+	g_front.mouse_acc_x = 0;
+	g_front.mouse_acc_y = 0;
 	g_front.stop_arm = 0;
 	host_ctx_t* ctx = g_front.ctx;
 	if(ctx != NULL) {
 		ctx->fb_w = 0;
 		ctx->fb_h = 0;
 		ctx->fb_dirty = 0;
+		ctx->fb_nonblank = 0;
+		ctx->serial_total = 0;
+		ctx->serial_last_ns = 0;
+		ctx->serial_bytes = 0;
 	}
+	term_reset();
+	g_front.live_mode = live;
+	g_front.view_pref = 0;
+	g_front.boot_phase = 0;
+	g_front.serial_tail_len = 0;
+	g_front.serial_tail[0] = '\0';
+	g_front.serial_detail[0] = '\0';
+	g_front.run_start_ns = cb_mono_ns(NULL);
+	g_front.last_repaint_ns = 0;
+	g_front.stat_last_ns = 0;
+	g_front.stat_last_ic = 0;
+	g_front.stat_mips = 0;
+	g_front.term_w = 0;
+	g_front.term_h = 0;
 	set_status("", 0);
 	if(g_front.xwin != NULL)
 		xwin_repaint(g_front.xwin);
@@ -778,7 +1358,7 @@ static void menu_click(int x, int y) {
 	menu_layout_t L;
 	menu_layout(g_front.win_w, g_front.win_h, &L);
 	if(pt_in_rect(x, y, &L.list)) {
-		int row = (y - (L.list.y + 4)) / L.row_h;
+		int row = (y - (L.list.y + ui_s(4))) / L.row_h;
 		int idx = g_front.scroll + row;
 		if(row >= 0 && row < L.rows && idx >= 0 && idx < g_front.nisos) {
 			g_front.sel_iso = idx;
@@ -792,6 +1372,8 @@ static void menu_click(int x, int y) {
 		start_vm(1);
 	} else if(pt_in_rect(x, y, &L.start)) {
 		start_vm(0);
+	} else if(pt_in_rect(x, y, &L.live)) {
+		start_vm(2);
 	} else if(pt_in_rect(x, y, &L.refresh)) {
 		refresh_isos(1);
 		if(g_front.nisos > 0) {
@@ -876,17 +1458,32 @@ static void on_event(xwin_t* xwin, xevent_t* ev) {
 		uint32_t lk = ewvm_linux_key_from_ewokos(code);
 		if(lk != 0)
 			ewvm_input_key(vm, lk, pressed);
+		if(pressed) {
+			char sb[8];
+			int sn = serial_key_bytes(ev->value.im.value, sb);
+			if(sn > 0)
+				ewvm_serial_rx(vm, sb, (uint32_t)sn);
+		}
 		return;
 	}
 	if(ev->type == XEVT_MOUSE) {
-		int32_t dx = ev->value.mouse.rx;
-		int32_t dy = ev->value.mouse.ry;
+		int32_t dx = scale_mouse_delta(&g_front.mouse_acc_x,
+				ev->value.mouse.rx);
+		int32_t dy = scale_mouse_delta(&g_front.mouse_acc_y,
+				ev->value.mouse.ry);
 		int button = ev->value.mouse.button;
 		if(button == MOUSE_BUTTON_SCROLL_UP ||
 				button == MOUSE_BUTTON_SCROLL_DOWN) {
-			if(vm->mouse != NULL)
+			if(running_term_mode() && g_front.term_inited) {
+				gterminal_scroll(&g_front.term,
+						button == MOUSE_BUTTON_SCROLL_UP ? -1 : 1);
+				g_front.term_dirty = 1;
+				if(g_front.xwin != NULL)
+					xwin_repaint(g_front.xwin);
+			} else if(vm->mouse != NULL) {
 				virtio_input_push_wheel((ewvm_virtio_dev_t*)vm->mouse,
 					button == MOUSE_BUTTON_SCROLL_UP ? 1 : -1);
+			}
 			return;
 		}
 		uint32_t bit = 0;
@@ -896,12 +1493,25 @@ static void on_event(xwin_t* xwin, xevent_t* ev) {
 			bit = 2;
 		else if(button == MOUSE_BUTTON_MID)
 			bit = 4;
-		/* Stop System overlay button (left click). */
+		/* Stop System / view toggle overlay buttons (left click). */
 		if(bit == 1) {
-			grect_t sr;
-			running_stop_rect(&sr);
 			gpos_t p = xwin_get_inside_pos(xwin,
 					ev->value.mouse.x, ev->value.mouse.y);
+			if(guest_fb_ready()) {
+				grect_t vr;
+				running_view_rect(&vr);
+				if(pt_in_rect(p.x, p.y, &vr)) {
+					if(ev->state == MOUSE_STATE_CLICK) {
+						int term = running_term_mode();
+						g_front.view_pref = term ? 2 : 1;
+						if(g_front.xwin != NULL)
+							xwin_repaint(g_front.xwin);
+					}
+					return;
+				}
+			}
+			grect_t sr;
+			running_stop_rect(&sr);
 			int in_stop = pt_in_rect(p.x, p.y, &sr);
 			if(ev->state == MOUSE_STATE_DOWN && in_stop) {
 				g_front.stop_arm = 1;
@@ -954,14 +1564,14 @@ static void on_loop(void* p) {
 		return;
 	}
 	uint64_t t0 = cb_mono_ns(NULL);
-	uint64_t slice_ns = 8ULL * 1000000ULL;
+	uint64_t slice_ns = 12ULL * 1000000ULL;
 	int stopped = 0;
 	while(cb_mono_ns(NULL) - t0 < slice_ns) {
 		if(!ewvm_running(g_front.vm)) {
 			stopped = 1;
 			break;
 		}
-		if(ewvm_step(g_front.vm, 4000) != 0) {
+		if(ewvm_step(g_front.vm, 16000) != 0) {
 			stopped = 1;
 			break;
 		}
@@ -981,8 +1591,19 @@ static void on_loop(void* p) {
 		return;
 	}
 	host_ctx_t* c = g_front.ctx;
-	if(g_front.xwin != NULL && c != NULL && c->fb_dirty)
-		xwin_repaint(g_front.xwin);
+	if(g_front.xwin != NULL && c != NULL) {
+		uint64_t now = cb_mono_ns(NULL);
+		int dirty = (c->fb_dirty != 0) || (g_front.term_dirty != 0);
+		uint64_t interval = dirty ? 80ULL * 1000000ULL : 120ULL * 1000000ULL;
+		if(now - g_front.last_repaint_ns >= interval) {
+			g_front.last_repaint_ns = now;
+			if(dirty)
+				g_front.term_dirty = 0;
+			else if(g_front.term_inited)
+				gterminal_flash(&g_front.term);
+			xwin_repaint(g_front.xwin);
+		}
+	}
 }
 
 static int host_run_x(const ewvm_config_t* cfg, host_ctx_t* ctx) {
@@ -1003,9 +1624,22 @@ static int host_run_x(const ewvm_config_t* cfg, host_ctx_t* ctx) {
 	g_front.manager = !cfg_has_boot_args(cfg);
 	g_front.state = FRONT_STATE_RUNNING;
 
+	/* x_init() loads the theme and refreshes the libx HiDPI cache, so it
+	   must run before any ui_s()/term_init() scaling below. */
+	x_t x;
+	memset(&x, 0, sizeof(x));
+	x_init(&x, NULL);
+	g_front.x = &x;
+
+	g_front.font = font_new(DEFAULT_SYSTEM_FONT, true);
+	term_init();
+	ctx->serial_sink = gui_serial_sink;
+	ctx->serial_sink_priv = NULL;
+	ctx->serial_total = 0;
+	g_front.run_start_ns = cb_mono_ns(NULL);
+
 	if(g_front.manager) {
 		g_front.state = FRONT_STATE_MENU;
-		g_front.font = font_new(DEFAULT_SYSTEM_FONT, true);
 	}
 
 	resolve_data_dir(g_front.data_dir, sizeof(g_front.data_dir));
@@ -1042,21 +1676,20 @@ static int host_run_x(const ewvm_config_t* cfg, host_ctx_t* ctx) {
 		g_front.vm = vm;
 	}
 
-	x_t x;
-	memset(&x, 0, sizeof(x));
-	x_init(&x, NULL);
-	g_front.x = &x;
-
 	int w = cfg->gpu_enabled && cfg->gpu_width > 0 ? (int)cfg->gpu_width : 720;
 	int hgt = cfg->gpu_enabled && cfg->gpu_height > 0 ? (int)cfg->gpu_height : 480;
 	if(w < 320) w = 320;
 	if(hgt < 240) hgt = 240;
-	xwin_t* xwin = xwin_open(&x, -1, 48, 48, w, hgt, "ewvm", XWIN_STYLE_NORMAL);
+	int win_w = ui_s(w);
+	int win_h = ui_s(hgt);
+	xwin_t* xwin = xwin_open(&x, -1, ui_s(48), ui_s(48), win_w, win_h,
+			"ewvm", XWIN_STYLE_NORMAL);
 	if(xwin == NULL) {
 		if(g_front.vm != NULL) {
 			ewvm_destroy(g_front.vm);
 			g_front.vm = NULL;
 		}
+		term_close();
 		if(g_front.font != NULL) {
 			font_free(g_front.font);
 			g_front.font = NULL;
@@ -1064,14 +1697,13 @@ static int host_run_x(const ewvm_config_t* cfg, host_ctx_t* ctx) {
 		return 1;
 	}
 	g_front.xwin = xwin;
-	g_front.win_w = w;
-	g_front.win_h = hgt;
+	g_front.win_w = win_w;
+	g_front.win_h = win_h;
 	x.on_loop = on_loop;
 	xwin->on_event = on_event;
 	xwin->on_repaint = on_repaint;
 	xwin_set_visible(xwin, true);
-	if(g_front.manager)
-		xwin_repaint(xwin);
+	xwin_repaint(xwin);
 
 	x_run(&x, NULL);
 	xwin_close(xwin);
@@ -1087,6 +1719,9 @@ static int host_run_x(const ewvm_config_t* cfg, host_ctx_t* ctx) {
 		ewvm_destroy(g_front.vm);
 		g_front.vm = NULL;
 	}
+	ctx->serial_sink = NULL;
+	ctx->serial_sink_priv = NULL;
+	term_close();
 	if(g_front.font != NULL) {
 		font_free(g_front.font);
 		g_front.font = NULL;
@@ -1105,6 +1740,26 @@ int host_run(const ewvm_config_t* cfg) {
 	host_ctx_t ctx;
 	memset(&ctx, 0, sizeof(ctx));
 	ctx.serial_fd = -1;
+#ifdef __ewokos__
+	/* The guest reads the PL031 RTC within the first seconds of boot.
+	 * libgloss' epoch anchor (/dev/time, fed by timed's NTP sync) may
+	 * not be ready yet right after EwokOS boot; until it is,
+	 * gettimeofday() reports raw uptime and the guest would date itself
+	 * to 1970 (or fall back to the ISO build date), failing every TLS
+	 * certificate check.  Wait for a sane epoch before starting the VM,
+	 * anchoring our own clock via NTP if timed stays unsynced. */
+	for(int i = 0; i < 75; i++) {
+		struct timeval tv;
+		if(gettimeofday(&tv, NULL) == 0 && tv.tv_sec > 1700000000)
+			break;
+		if(i == 5 || i == 30 || i == 55) {
+			rtc_try_ntp();
+			if(rtc_wall_ns != 0)
+				break;
+		}
+		usleep(200000);
+	}
+#endif
 	ctx.rng = (uint32_t)(cb_real_ns(NULL) ^ 0x2545f491u);
 	if(cfg->serial_path[0] != '\0') {
 		int fd = open(cfg->serial_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);

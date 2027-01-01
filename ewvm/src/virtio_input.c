@@ -98,19 +98,21 @@ static void in_build_config(struct virtio_input_state* s) {
 
 static uint32_t in_read_config(void* priv, uint64_t off, unsigned size) {
 	struct virtio_input_state* s = (struct virtio_input_state*)priv;
-	uint8_t hdr[4];
+	/* struct virtio_input_config: select, subsel, size, reserved[5], then
+	   the union (string / bitmap / absinfo / devids) at offset 8. */
+	uint8_t hdr[8];
+	memset(hdr, 0, sizeof(hdr));
 	hdr[0] = s->select;
 	hdr[1] = s->subsel;
 	hdr[2] = s->size;
-	hdr[3] = 0;
 	uint32_t v = 0;
 	for(unsigned i = 0; i < size; i++) {
 		uint64_t o = off + i;
 		uint8_t b = 0;
-		if(o < 4)
+		if(o < 8)
 			b = hdr[o];
-		else if(o - 4 < sizeof(s->cfg))
-			b = s->cfg[o - 4];
+		else if(o - 8 < sizeof(s->cfg))
+			b = s->cfg[o - 8];
 		v |= (uint32_t)b << (8 * i);
 	}
 	return v;
@@ -213,8 +215,9 @@ ewvm_virtio_dev_t* virtio_input_create(ewvm_vm_t* vm, uint64_t base,
 	s->select = 0;
 	s->subsel = 0;
 	in_build_config(s);
+	/* eventq (0) + statusq (1): the Linux driver asks for two queues */
 	ewvm_virtio_dev_t* dev = virtio_mmio_add(vm, base, irq,
-			VIRTIO_ID_INPUT, 0, 1, s);
+			VIRTIO_ID_INPUT, 0, 2, s);
 	if(dev == NULL) {
 		free(s);
 		return NULL;

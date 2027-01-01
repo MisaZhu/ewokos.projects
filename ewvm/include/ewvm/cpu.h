@@ -9,14 +9,17 @@
 extern "C" {
 #endif
 
-#define CPU_TLB_SIZE 256
+#define CPU_TLB_SIZE 2048
 
 typedef struct {
 	uint64_t vpage;   /* guest virtual page (va >> 12) */
 	uint64_t ppage;   /* guest physical page (pa >> 12) */
-	uint8_t  perms;   /* 1 read, 2 write, 4 exec */
+	uint8_t  perms;   /* 1 RO, 2 EL0 access, 4 UXN, 8 PXN */
 	uint8_t  asid;
 	uint8_t  valid;
+	uint8_t  jit_fast;   /* non-zero if host_page is valid for JIT fast path */
+	uint8_t  pad[4];
+	uint64_t host_page;  /* host pointer to the mapped guest RAM page */
 } ewvm_tlb_entry_t;
 
 /* PSTATE bit layout kept in ewvm_cpu_t.pstate (matches SPSR_EL1):
@@ -44,8 +47,8 @@ typedef struct ewvm_cpu {
 	uint64_t pc;
 	uint32_t pstate;
 
-	/* FP/SIMD */
-	uint64_t v[32][2];
+	/* FP/SIMD (16-byte aligned for JIT q accesses) */
+	uint64_t v[32][2] __attribute__((aligned(16)));
 	uint32_t fpcr, fpsr;
 
 	/* EL1 exception state */
@@ -71,6 +74,7 @@ typedef struct ewvm_cpu {
 
 	/* TLB */
 	ewvm_tlb_entry_t tlb[CPU_TLB_SIZE];
+	uint32_t tlb_gen;         /* bumped on every flush (guards fetch cache) */
 
 	/* transient MMU fault status */
 	uint32_t abort_dfsr;

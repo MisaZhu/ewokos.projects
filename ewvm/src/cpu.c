@@ -11,6 +11,16 @@
 #include "internal.h"
 #include <ewvm/machine.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#define EWVM_INLINE static inline __attribute__((always_inline))
+#define EWVM_LIKELY(x)   __builtin_expect(!!(x), 1)
+#define EWVM_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#else
+#define EWVM_INLINE static inline
+#define EWVM_LIKELY(x)   (x)
+#define EWVM_UNLIKELY(x) (x)
+#endif
+
 #define TIMER_FREQ 1000000ULL          /* 1 MHz: count = ns / 1000 */
 #define OA_MASK    0x0000FFFFFFFFF000ULL
 #define PAGE_MASK  0x0000000000000fffULL
@@ -55,7 +65,7 @@ static inline int64_t sext(uint64_t v, int bits) {
 		v |= ~m;
 	return (int64_t)v;
 }
-static inline uint64_t ror_bits(uint64_t v, unsigned n, int bits) {
+EWVM_INLINE uint64_t ror_bits(uint64_t v, unsigned n, int bits) {
 	uint64_t m = (bits == 64) ? ~0ULL : ((1ULL << bits) - 1);
 	n &= (unsigned)(bits - 1);
 	if(n == 0)
@@ -63,7 +73,7 @@ static inline uint64_t ror_bits(uint64_t v, unsigned n, int bits) {
 	v &= m;
 	return ((v >> n) | (v << (bits - n))) & m;
 }
-static uint64_t shift_val(uint64_t v, int type, unsigned amount, int sf) {
+EWVM_INLINE uint64_t shift_val(uint64_t v, int type, unsigned amount, int sf) {
 	int bits = sf ? 64 : 32;
 	uint64_t m = dmask(sf);
 	v &= m;
@@ -80,7 +90,7 @@ static uint64_t shift_val(uint64_t v, int type, unsigned amount, int sf) {
 	}
 	return v;
 }
-static uint64_t extend_val(uint64_t v, int option, unsigned shift, int sf) {
+EWVM_INLINE uint64_t extend_val(uint64_t v, int option, unsigned shift, int sf) {
 	uint64_t r;
 	switch(option & 7) {
 		case 0: r = (uint8_t)v; break;
@@ -97,7 +107,7 @@ static uint64_t extend_val(uint64_t v, int option, unsigned shift, int sf) {
 }
 
 /* Decodes a logical-immediate bitmask (A64 DecodeBitMasks, immediate=TRUE). */
-static int decode_bitmask(uint32_t N, uint32_t imms, uint32_t immr, int sf,
+EWVM_INLINE int decode_bitmask(uint32_t N, uint32_t imms, uint32_t immr, int sf,
 		uint64_t* out) {
 	uint32_t x = (N << 6) | (~imms & 0x3f);
 	int len = 0;
@@ -129,7 +139,7 @@ static int decode_bitmask(uint32_t N, uint32_t imms, uint32_t immr, int sf,
 	return 0;
 }
 
-static uint64_t bitfield_move(int opc, uint64_t dst, uint64_t src,
+EWVM_INLINE uint64_t bitfield_move(int opc, uint64_t dst, uint64_t src,
 		uint32_t immr, uint32_t imms, int sf) {
 	int bits = sf ? 64 : 32;
 	uint64_t m = dmask(sf);
@@ -193,7 +203,7 @@ static inline uint32_t get_nzcv(const ewvm_cpu_t* cpu) {
 	return (((p >> 31) & 1u) << 3) | (((p >> 30) & 1u) << 2) |
 		(((p >> 29) & 1u) << 1) | ((p >> 28) & 1u);
 }
-static int cond_holds(const ewvm_cpu_t* cpu, int cond) {
+EWVM_INLINE int cond_holds(const ewvm_cpu_t* cpu, int cond) {
 	uint32_t f = get_nzcv(cpu);
 	int n = (f >> 3) & 1, z = (f >> 2) & 1;
 	int c = (f >> 1) & 1, v = f & 1;
@@ -228,14 +238,6 @@ uint64_t cpu_cntvct(const ewvm_cpu_t* cpu) {
 	return cntpct_now(cpu) - cpu->cntvoff;
 }
 
-uint64_t ewvm_dbg_timer_raise; /* TEMP diag */
-uint64_t ewvm_dbg_irq_take;    /* TEMP diag */
-uint64_t ewvm_dbg_exc;         /* TEMP diag */
-uint64_t ewvm_dbg_abort;       /* TEMP diag */
-uint32_t ewvm_dbg_last_esr;    /* TEMP diag */
-uint64_t ewvm_dbg_last_far;    /* TEMP diag */
-uint64_t ewvm_dbg_wfi;         /* TEMP diag */
-
 void cpu_timer_poll(ewvm_cpu_t* cpu) {
 	uint64_t pc = cntpct_now(cpu);
 	uint64_t vc = pc - cpu->cntvoff;
@@ -244,7 +246,6 @@ void cpu_timer_poll(ewvm_cpu_t* cpu) {
 	cpu->cntv_ctl = (cpu->cntv_ctl & ~4u) | (vst ? 4u : 0u);
 	cpu->cntp_ctl = (cpu->cntp_ctl & ~4u) | (pst ? 4u : 0u);
 	if(vst && (cpu->cntv_ctl & 2) == 0) {
-		ewvm_dbg_timer_raise++; /* TEMP diag */
 		vm_raise_irq(cpu->vm, EWVM_TIMER_VIRQ);
 	} else
 		vm_lower_irq(cpu->vm, EWVM_TIMER_VIRQ);
@@ -417,8 +418,11 @@ static void sysreg_write(ewvm_cpu_t* cpu, uint32_t op0, uint32_t op1,
 		switch(crn) {
 			case 1:
 				if(crm == 0 && op2 == 0) {
-					cpu->sctlr_el1 = val;
-					cpu_flush_tlb(cpu);
+					if(val != cpu->sctlr_el1) {
+						cpu->sctlr_el1 = val;
+						cpu_flush_tlb(cpu);
+						jit_invalidate_all();
+					}
 				} else if(crm == 0 && op2 == 1) {
 					cpu->actlr_el1 = val;
 				} else if(crm == 0 && op2 == 2) {
@@ -430,11 +434,20 @@ static void sysreg_write(ewvm_cpu_t* cpu, uint32_t op0, uint32_t op1,
 					cpu->ttbr0_el1 = val;
 					cpu_flush_tlb(cpu);
 				} else if(crm == 0 && op2 == 1) {
+					/* KPTI flips TTBR1 between the trampoline and
+					 * kernel pgd on every exception return; both map
+					 * the entry text identically, so cached blocks
+					 * stay valid.  Only the TLB needs flushing --
+					 * invalidating the whole JIT cache here would
+					 * force a full recompile ~100x/s. */
 					cpu->ttbr1_el1 = val;
 					cpu_flush_tlb(cpu);
 				} else if(crm == 0 && op2 == 2) {
-					cpu->tcr_el1 = val;
-					cpu_flush_tlb(cpu);
+					if(val != cpu->tcr_el1) {
+						cpu->tcr_el1 = val;
+						cpu_flush_tlb(cpu);
+						jit_invalidate_all();
+					}
 				}
 				return;
 			case 4:
@@ -451,6 +464,8 @@ static void sysreg_write(ewvm_cpu_t* cpu, uint32_t op0, uint32_t op1,
 				return;
 			case 10:
 				if(crm == 2 && op2 == 0) {
+					/* MAIR only changes memory attributes, not
+					 * translations or code semantics. */
 					cpu->mair_el1 = val;
 					cpu_flush_tlb(cpu);
 				}
@@ -476,18 +491,43 @@ static void sysreg_write(ewvm_cpu_t* cpu, uint32_t op0, uint32_t op1,
 
 /* ---- MMU / memory translation -------------------------------------- */
 
+/* Precompute the JIT fast-path flags in the high nibble of tlb[].perms
+ * (the low nibble keeps the architectural perms):
+ *   0x10 fast load at EL0       0x20 fast load at EL1
+ *   0x40 fast store at EL0      0x80 fast store at EL1
+ * "fast" needs a RAM-backed page (jit_fast bit0); stores also need a
+ * writable page that is not a live code page (jit_fast bit1, notdirty). */
+static inline uint8_t tlb_perms_byte(uint8_t perms, uint8_t jf) {
+	uint8_t p = perms;
+	if(jf & 1u) {
+		p |= 0x20u;
+		if(perms & 2u)
+			p |= 0x10u;
+		if(!(jf & 2u) && !(perms & 1u)) {
+			p |= 0x80u;
+			if(perms & 2u)
+				p |= 0x40u;
+		}
+	}
+	return p;
+}
+
 void cpu_flush_tlb(ewvm_cpu_t* cpu) {
 	if(cpu == NULL)
 		return;
-	for(int i = 0; i < CPU_TLB_SIZE; i++)
+	for(int i = 0; i < CPU_TLB_SIZE; i++) {
 		cpu->tlb[i].valid = 0;
+		cpu->tlb[i].jit_fast = 0;
+		cpu->tlb[i].perms = 0;
+	}
+	cpu->tlb_gen++;
 }
 
 static inline int mmu_on(const ewvm_cpu_t* cpu) {
 	return (cpu->sctlr_el1 & 1u) != 0;
 }
 
-static int perm_ok(const ewvm_cpu_t* cpu, uint8_t perms, int write,
+EWVM_INLINE int perm_ok(const ewvm_cpu_t* cpu, uint8_t perms, int write,
 		int exec) {
 	int el = (int)PSTATE_EL(cpu->pstate);
 	if(el == 0) {
@@ -603,8 +643,7 @@ static int cpu_translate(ewvm_cpu_t* cpu, uint64_t va, int write, int exec,
 		return 0;
 	}
 	uint64_t vpage = va >> 12;
-	uint32_t idx = (uint32_t)((vpage ^ (vpage >> 9)) &
-			(CPU_TLB_SIZE - 1));
+	uint32_t idx = (uint32_t)(vpage & (CPU_TLB_SIZE - 1));
 	ewvm_tlb_entry_t* e = &cpu->tlb[idx];
 	if(e->valid && e->vpage == vpage) {
 		if(!perm_ok(cpu, e->perms, write, exec)) {
@@ -620,9 +659,26 @@ static int cpu_translate(ewvm_cpu_t* cpu, uint64_t va, int write, int exec,
 		return -1;
 	e->vpage = vpage;
 	e->ppage = pa >> 12;
-	e->perms = perms;
 	e->asid = 0;
 	e->valid = 1;
+	e->jit_fast = 0;
+	e->host_page = 0;
+	if(cpu->vm != NULL && cpu->vm->ram != NULL) {
+		uint64_t pp = (pa >> 12) << 12;
+		uint64_t rb = cpu->vm->ram_base;
+		uint64_t rs = cpu->vm->ram_size;
+		if(pp >= rb && pp - rb <= rs && rs - (pp - rb) >= 4096) {
+			e->host_page = (uint64_t)(uintptr_t)(cpu->vm->ram +
+					(pp - rb));
+			e->jit_fast = 1;
+			/* notdirty: a page with live JIT translations keeps loads
+			 * fast but forces stores through the slow path so code
+			 * writes invalidate the translation (jit_fast bit1). */
+			if(jit_is_code_page(cpu, pp))
+				e->jit_fast |= 2;
+		}
+	}
+	e->perms = tlb_perms_byte(perms, e->jit_fast);
 	if(!perm_ok(cpu, perms, write, exec)) {
 		cpu->abort_dfsr = 0x0f;
 		return -1;
@@ -631,19 +687,102 @@ static int cpu_translate(ewvm_cpu_t* cpu, uint64_t va, int write, int exec,
 	return 0;
 }
 
+static inline int ram_fast_read(ewvm_cpu_t* cpu, uint64_t pa, unsigned size,
+		uint64_t* out) {
+	ewvm_vm_t* vm = cpu->vm;
+	uint8_t* ram = vm->ram;
+	if(ram == NULL || pa < vm->ram_base)
+		return 0;
+	uint64_t off = pa - vm->ram_base;
+	if(off > vm->ram_size || vm->ram_size - off < (uint64_t)size)
+		return 0;
+	const uint8_t* p = ram + off;
+	switch(size) {
+		case 1: *out = p[0]; return 1;
+		case 2: *out = (uint64_t)p[0] | ((uint64_t)p[1] << 8); return 1;
+		case 4: {
+			uint32_t v;
+			memcpy(&v, p, 4);
+			*out = v;
+			return 1;
+		}
+		case 8: {
+			uint64_t v;
+			memcpy(&v, p, 8);
+			*out = v;
+			return 1;
+		}
+	}
+	return 0;
+}
+
+static inline int ram_fast_write(ewvm_cpu_t* cpu, uint64_t pa, unsigned size,
+		uint64_t val) {
+	ewvm_vm_t* vm = cpu->vm;
+	uint8_t* ram = vm->ram;
+	if(ram == NULL || pa < vm->ram_base)
+		return 0;
+	uint64_t off = pa - vm->ram_base;
+	if(off > vm->ram_size || vm->ram_size - off < (uint64_t)size)
+		return 0;
+	uint8_t* p = ram + off;
+	switch(size) {
+		case 1: p[0] = (uint8_t)val; return 1;
+		case 2:
+			p[0] = (uint8_t)val;
+			p[1] = (uint8_t)(val >> 8);
+			return 1;
+		case 4: {
+			uint32_t v = (uint32_t)val;
+			memcpy(p, &v, 4);
+			return 1;
+		}
+		case 8:
+			memcpy(p, &val, 8);
+			return 1;
+	}
+	return 0;
+}
+
+/* TLB fast path shared by instruction fetch and data accesses; falls back
+ * to the full page-table walk (cpu_translate) on a miss. */
+static inline int tlb_fast_translate(ewvm_cpu_t* cpu, uint64_t va,
+		int write, int exec, uint64_t* pa) {
+	if(!mmu_on(cpu)) {
+		*pa = va;
+		return 0;
+	}
+	uint64_t vpage = va >> 12;
+	uint32_t idx = (uint32_t)(vpage & (CPU_TLB_SIZE - 1));
+	ewvm_tlb_entry_t* e = &cpu->tlb[idx];
+	if(e->valid && e->vpage == vpage) {
+		if(!perm_ok(cpu, e->perms, write, exec)) {
+			cpu->abort_dfsr = 0x0f;
+			return -1;
+		}
+		*pa = (e->ppage << 12) | (va & PAGE_MASK);
+		return 0;
+	}
+	return cpu_translate(cpu, va, write, exec, pa);
+}
+
 static int va_read(ewvm_cpu_t* cpu, uint64_t va, unsigned size,
 		uint64_t* out) {
 	uint64_t pa;
-	if(cpu_translate(cpu, va, 0, 0, &pa) != 0)
+	if(tlb_fast_translate(cpu, va, 0, 0, &pa) != 0)
 		return -1;
+	if(ram_fast_read(cpu, pa, size, out))
+		return 0;
 	*out = mem_read(cpu->vm, pa, size);
 	return 0;
 }
 static int va_write(ewvm_cpu_t* cpu, uint64_t va, unsigned size,
 		uint64_t val) {
 	uint64_t pa;
-	if(cpu_translate(cpu, va, 1, 0, &pa) != 0)
+	if(tlb_fast_translate(cpu, va, 1, 0, &pa) != 0)
 		return -1;
+	/* notdirty: invalidate JIT translations if this store hits code. */
+	jit_note_write(cpu, pa, size);
 	/* A plain store anywhere in the exclusive reservation granule clears
 	 * the local monitor. Hardware tracks a cache-line-sized range, not
 	 * just the exact reserved bytes: a store to an adjacent field in the
@@ -657,15 +796,152 @@ static int va_write(ewvm_cpu_t* cpu, uint64_t va, unsigned size,
 		if(pa < gend && gstart < pa + size)
 			cpu->excl_valid = 0;
 	}
-	mem_write(cpu->vm, pa, val, size);
+	if(!ram_fast_write(cpu, pa, size, val))
+		mem_write(cpu->vm, pa, val, size);
 	return 0;
 }
 static int va_fetch(ewvm_cpu_t* cpu, uint64_t va, uint32_t* insn) {
 	uint64_t pa;
-	if(cpu_translate(cpu, va, 0, 1, &pa) != 0)
+	if(tlb_fast_translate(cpu, va, 0, 1, &pa) != 0)
 		return -1;
-	*insn = (uint32_t)mem_read(cpu->vm, pa, 4);
+	uint64_t v = 0;
+	if(ram_fast_read(cpu, pa, 4, &v))
+		*insn = (uint32_t)v;
+	else
+		*insn = (uint32_t)mem_read(cpu->vm, pa, 4);
 	return 0;
+}
+
+/* Exported for the JIT compiler (instruction fetch without fault side effects) */
+int cpu_va_fetch(ewvm_cpu_t* cpu, uint64_t va, uint32_t* insn) {
+	return va_fetch(cpu, va, insn);
+}
+
+/* Exported for the JIT: translate a guest VA to a physical address (exec). */
+int cpu_va_to_pa(ewvm_cpu_t* cpu, uint64_t va, uint64_t* pa) {
+	return tlb_fast_translate(cpu, va, 0, 1, pa);
+}
+
+/* JIT slow-path helper: translate va (filling the software TLB on a miss)
+ * and return the host pointer for the access, or 0 on any fault/MMIO so
+ * the generated code falls back to the interpreter for that one
+ * instruction.  Keeps TLB misses inside native code instead of forcing a
+ * full block exit + interpret + re-entry round trip.  No fault side
+ * effects: the interpreter re-executes the instruction and delivers the
+ * abort properly. */
+uint64_t cpu_tlb_refill(ewvm_cpu_t* cpu, uint64_t va, unsigned size,
+		int write) {
+	uint64_t pa;
+	if(!mmu_on(cpu)) {
+		pa = va;
+	} else {
+		uint64_t vpage = va >> 12;
+		uint32_t idx = (uint32_t)(vpage & (CPU_TLB_SIZE - 1));
+		ewvm_tlb_entry_t* e = &cpu->tlb[idx];
+		if(e->valid && e->vpage == vpage) {
+			if(!perm_ok(cpu, e->perms, write, 0))
+				return 0;
+			pa = (e->ppage << 12) | (va & PAGE_MASK);
+		} else {
+			uint8_t perms = 0;
+			if(mmu_walk(cpu, va, &pa, &perms) != 0)
+				return 0;
+			if(!perm_ok(cpu, perms, write, 0))
+				return 0;
+			e->vpage = vpage;
+			e->ppage = pa >> 12;
+			e->asid = 0;
+			e->valid = 1;
+			e->jit_fast = 0;
+			e->host_page = 0;
+			ewvm_vm_t* vm = cpu->vm;
+			if(vm != NULL && vm->ram != NULL) {
+				uint64_t pp = (pa >> 12) << 12;
+				uint64_t rb = vm->ram_base;
+				uint64_t rs = vm->ram_size;
+				if(pp >= rb && pp - rb <= rs &&
+						rs - (pp - rb) >= 4096) {
+					e->host_page = (uint64_t)(uintptr_t)
+						(vm->ram + (pp - rb));
+					e->jit_fast = 1;
+					if(jit_is_code_page(cpu, pp))
+						e->jit_fast |= 2;
+				}
+			}
+			e->perms = tlb_perms_byte(perms, e->jit_fast);
+		}
+		if(write)
+			jit_note_write(cpu, pa, size);
+	}
+	ewvm_vm_t* vm = cpu->vm;
+	if(vm->ram == NULL || pa < vm->ram_base)
+		return 0;
+	uint64_t off = pa - vm->ram_base;
+	if(off > vm->ram_size || vm->ram_size - off < (uint64_t)size)
+		return 0;
+	return (uint64_t)(uintptr_t)(vm->ram + off);
+}
+
+/* JIT fast path for single-register load/store exclusive (LDXR/STXR and
+ * their acquire/release forms).  Runs without fault side effects and
+ * returns 0 once the instruction completed, or 1 to let the JIT fall back
+ * to the interpreter for this instruction (fault, MMIO, page crossing,
+ * store to a code page).  On the fallback path no architectural state has
+ * been modified yet. */
+int cpu_jit_excl(ewvm_cpu_t* cpu, uint32_t insn) {
+	int size = (int)((insn >> 30) & 3u);
+	int o2 = (int)((insn >> 23) & 1u);
+	int L = (int)((insn >> 22) & 1u);
+	int o1 = (int)((insn >> 21) & 1u);
+	int rs = (int)((insn >> 16) & 31u);
+	int rn = (int)((insn >> 5) & 31u);
+	int rt = (int)(insn & 31u);
+	unsigned bytes = 1u << size;
+	if(o2 != 0 || o1 != 0)
+		return 1;
+	uint64_t base = get_x(cpu, rn);
+	if((base & PAGE_MASK) + (uint64_t)bytes > 0x1000ULL)
+		return 1;
+	if(L) {
+		uint64_t pa;
+		if(tlb_fast_translate(cpu, base, 0, 0, &pa) != 0)
+			return 1;
+		uint64_t v = 0;
+		if(!ram_fast_read(cpu, pa, bytes, &v))
+			return 1;
+		cpu->excl_valid = 1;
+		cpu->excl_addr = pa;
+		cpu->excl_size = bytes;
+		set_x(cpu, rt, v);
+		return 0;
+	}
+	uint64_t pa = 0;
+	int tr = tlb_fast_translate(cpu, base, 0, 0, &pa) == 0;
+	int ok = tr && cpu->excl_valid && cpu->excl_addr == pa &&
+		cpu->excl_size == bytes;
+	if(ok) {
+		uint64_t wpa = 0;
+		if(tlb_fast_translate(cpu, base, 1, 0, &wpa) != 0)
+			return 1;
+		if(jit_is_code_page(cpu, wpa))
+			return 1;
+	}
+	cpu->excl_valid = 0;
+	if(ok)
+		(void)va_write(cpu, base, bytes, get_x(cpu, rt));
+	set_x(cpu, rs, ok ? 0 : 1);
+	return 0;
+}
+
+/* JIT helper: read a scalar system register for an MRS instruction.
+ * Pure read (no architectural state changes); mirrors the interpreter. */
+uint64_t cpu_jit_mrs(ewvm_cpu_t* cpu, uint32_t insn) {
+        uint32_t op0 = (insn >> 19) & 3u;
+        uint32_t op1 = (insn >> 16) & 7u;
+        uint32_t crn = (insn >> 12) & 0xFu;
+        uint32_t crm = (insn >> 8) & 0xFu;
+        uint32_t op2 = (insn >> 5) & 7u;
+        return sysreg_read(cpu, op0, op1, crn, crm, op2);
 }
 
 /* ---- exceptions ---------------------------------------------------- */
@@ -676,12 +952,6 @@ static void take_exception(ewvm_cpu_t* cpu, uint32_t type, uint32_t esr,
 	 * hardware); otherwise an IRQ between LDXR and STXR could let the
 	 * store "succeed" over a concurrent update and silently lose it. */
 	cpu->excl_valid = 0;
-	ewvm_dbg_exc++; /* TEMP diag */
-	if(type == 0) { /* TEMP diag */
-		ewvm_dbg_abort++;
-		ewvm_dbg_last_esr = esr;
-		ewvm_dbg_last_far = far;
-	}
 	int from_el0 = PSTATE_EL(cpu->pstate) == 0;
 	uint64_t base;
 	if(from_el0)
@@ -722,7 +992,6 @@ int cpu_take_irq(ewvm_cpu_t* cpu) {
 		return 0;
 	if(!gic_pending(cpu->vm->gic))
 		return 0;
-	ewvm_dbg_irq_take++; /* TEMP diag */
 	take_exception(cpu, 1, 0, 0, cpu->pc);
 	return 1;
 }
@@ -760,6 +1029,7 @@ void cpu_reset(ewvm_cpu_t* cpu, uint32_t pstate, uint64_t pc,
 	cpu->excl_addr = 0;
 	cpu->excl_size = 0;
 	cpu_flush_tlb(cpu);
+	jit_flush();
 }
 
 /* ---- instruction execution ----------------------------------------- */
@@ -1251,36 +1521,6 @@ static int exec_branch_sys(ewvm_cpu_t* cpu, uint32_t insn, uint64_t cur_pc) {
 			if(op1 == 3 && crn == 2) { /* hints */
 				if(op2 == 3) {
 					cpu->wfi = 1;
-					if(ewvm_dbg_wfi < 20) { /* TEMP diag */
-						uint32_t prev = 0;
-						va_fetch(cpu, cur_pc - 4, &prev);
-						fprintf(stderr, "[wfi] #%llu pc=%016llx ins=%08x prev=%08x ic=%llu\n",
-								(unsigned long long)ewvm_dbg_wfi,
-								(unsigned long long)cur_pc, insn, prev,
-								(unsigned long long)cpu->icount);
-					}
-					if(ewvm_dbg_wfi == 0) { /* TEMP diag: dump RAM + regs */
-						FILE* rf = fopen("/tmp/ewvm_dbg_ram.bin", "wb");
-						if(rf != NULL) {
-							fwrite(cpu->vm->ram, 1,
-									(size_t)cpu->vm->ram_size, rf);
-							fclose(rf);
-						}
-						fprintf(stderr, "[wfi] x0=%llx x1=%llx x2=%llx x8=%llx sp=%llx elr=%llx vbar=%llx ttbr0=%llx ttbr1=%llx tcr=%llx sctlr=%llx pstate=%x\n",
-								(unsigned long long)get_x(cpu, 0),
-								(unsigned long long)get_x(cpu, 1),
-								(unsigned long long)get_x(cpu, 2),
-								(unsigned long long)get_x(cpu, 8),
-								(unsigned long long)cpu->sp_el[1],
-								(unsigned long long)cpu->elr_el1,
-								(unsigned long long)cpu->vbar_el1,
-								(unsigned long long)cpu->ttbr0_el1,
-								(unsigned long long)cpu->ttbr1_el1,
-								(unsigned long long)cpu->tcr_el1,
-								(unsigned long long)cpu->sctlr_el1,
-								cpu->pstate);
-					}
-					ewvm_dbg_wfi++;
 				}
 				return 0;
 			}
@@ -1307,6 +1547,13 @@ static int exec_branch_sys(ewvm_cpu_t* cpu, uint32_t insn, uint64_t cur_pc) {
 			}
 			if(crn == 8) /* TLBI */
 				cpu_flush_tlb(cpu);
+			else if(crn == 7 && crm == 5) { /* IC IVAU / IALLU */
+			        if(op2 == 1) jit_invalidate_page(cpu, get_x(cpu, rt));
+			        /* IALLU: notdirty tracking already invalidated translations
+			         * when the code was written, so no full flush is needed. */
+			} else if(crn == 7 && crm == 1) { /* IC IALLUIS */
+			        /* notdirty tracking handles code writes; no full flush. */
+			}
 			return 0;
 		}
 		/* register MRS / MSR */
@@ -3204,16 +3451,18 @@ static int exec_fp_simd(ewvm_cpu_t* cpu, uint32_t insn, uint64_t cur_pc) {
 				((1ULL << bits) - 1ULL);
 			unsigned n = Q ? (16u >> (unsigned)size) :
 				(8u >> (unsigned)size);
-			cpu->v[rd][0] = 0;
-			cpu->v[rd][1] = 0;
+			uint64_t out[16];
 			for(unsigned i = 0; i < n; i++) {
 				uint64_t a = v_el_get(cpu, rn,
 					(unsigned)size, i);
 				uint64_t b = v_el_get(cpu, rm,
 					(unsigned)size, i);
-				v_el_set(cpu, rd, (unsigned)size, i,
-					a == b ? m : 0);
+				out[i] = a == b ? m : 0;
 			}
+			cpu->v[rd][0] = 0;
+			cpu->v[rd][1] = 0;
+			for(unsigned i = 0; i < n; i++)
+				v_el_set(cpu, rd, (unsigned)size, i, out[i]);
 			return 0;
 		}
 		if(opcode == 12 || opcode == 13) { /* MAX / MIN */
@@ -3223,8 +3472,7 @@ static int exec_fp_simd(ewvm_cpu_t* cpu, uint32_t insn, uint64_t cur_pc) {
 			unsigned n = Q ? (16u >> (unsigned)size) :
 				(8u >> (unsigned)size);
 			int is_max = (opcode == 12);
-			cpu->v[rd][0] = 0;
-			cpu->v[rd][1] = 0;
+			uint64_t out[16];
 			for(unsigned i = 0; i < n; i++) {
 				uint64_t a = v_el_get(cpu, rn,
 					(unsigned)size, i);
@@ -3240,9 +3488,12 @@ static int exec_fp_simd(ewvm_cpu_t* cpu, uint32_t insn, uint64_t cur_pc) {
 					take_a = is_max ? (sa > sb) :
 						(sa < sb);
 				}
-				v_el_set(cpu, rd, (unsigned)size, i,
-					take_a ? a : b);
+				out[i] = take_a ? a : b;
 			}
+			cpu->v[rd][0] = 0;
+			cpu->v[rd][1] = 0;
+			for(unsigned i = 0; i < n; i++)
+				v_el_set(cpu, rd, (unsigned)size, i, out[i]);
 			return 0;
 		}
 		if(opcode == 20 || opcode == 21 || opcode == 23) {
@@ -3259,8 +3510,7 @@ static int exec_fp_simd(ewvm_cpu_t* cpu, uint32_t insn, uint64_t cur_pc) {
 			if(n < 2u || (n & 1u))
 				return fp_trap(cpu, cur_pc);
 			unsigned half = n >> 1;
-			cpu->v[rd][0] = 0;
-			cpu->v[rd][1] = 0;
+			uint64_t out[16];
 			for(unsigned i = 0; i < half; i++) {
 				uint64_t a0 = v_el_get(cpu, rn,
 					(unsigned)size, i * 2u);
@@ -3298,10 +3548,13 @@ static int exec_fp_simd(ewvm_cpu_t* cpu, uint32_t insn, uint64_t cur_pc) {
 					ra = ta ? a0 : a1;
 					rb = tb ? b0 : b1;
 				}
-				v_el_set(cpu, rd, (unsigned)size, i, ra);
-				v_el_set(cpu, rd, (unsigned)size,
-					half + i, rb);
+				out[i] = ra;
+				out[half + i] = rb;
 			}
+			cpu->v[rd][0] = 0;
+			cpu->v[rd][1] = 0;
+			for(unsigned i = 0; i < n; i++)
+				v_el_set(cpu, rd, (unsigned)size, i, out[i]);
 			return 0;
 		}
 	}
@@ -3325,79 +3578,895 @@ static int exec_insn(ewvm_cpu_t* cpu, uint32_t insn, uint64_t cur_pc) {
 	return undefined_insn(cpu, cur_pc);
 }
 
+/* ---- fast-path execution ------------------------------------------- */
+/*
+ * The generic handlers in exec_insn() stay the reference implementation for
+ * every encoding, including faults and rare forms.  The helpers below cover
+ * the instruction shapes that dominate normal code (immediate arithmetic,
+ * register arithmetic, branches, and single/pair register loads and stores)
+ * directly from cpu_run() to avoid the nested call chain and re-decoding on
+ * every guest instruction.  A helper returns 1 when it fully executed the
+ * instruction and 0 when the caller must fall back to exec_insn().
+ */
+
+/* No-split access that hits both the software TLB and RAM; returns 0 on a
+ * miss, page crossing, permission fault or MMIO so the slow path re-runs the
+ * access (and performs the walk / fault / byte-wise split). */
+EWVM_INLINE int fast_ld(ewvm_cpu_t* cpu, uint64_t va, unsigned size,
+		uint64_t* out) {
+	if(EWVM_UNLIKELY((va & PAGE_MASK) + (uint64_t)size > 0x1000ULL))
+		return 0;
+	uint64_t pa;
+	ewvm_vm_t* vm = cpu->vm;
+	if(mmu_on(cpu)) {
+		uint64_t vpage = va >> 12;
+		uint32_t idx = (uint32_t)(vpage & (CPU_TLB_SIZE - 1));
+		const ewvm_tlb_entry_t* e = &cpu->tlb[idx];
+		if(EWVM_UNLIKELY(!e->valid || e->vpage != vpage))
+			return 0;
+		if(EWVM_UNLIKELY(!perm_ok(cpu, e->perms, 0, 0)))
+			return 0;
+		pa = (e->ppage << 12) | (va & PAGE_MASK);
+	} else {
+		pa = va;
+	}
+	uint64_t off = pa - vm->ram_base;
+	if(EWVM_UNLIKELY(off > vm->ram_size ||
+			vm->ram_size - off < (uint64_t)size))
+		return 0;
+	const uint8_t* p = vm->ram + off;
+	uint64_t v;
+	switch(size) {
+		case 1: v = p[0]; break;
+		case 2: v = (uint64_t)p[0] | ((uint64_t)p[1] << 8); break;
+		case 4: { uint32_t x; memcpy(&x, p, 4); v = x; break; }
+		default: { uint64_t x; memcpy(&x, p, 8); v = x; break; }
+	}
+	*out = v;
+	return 1;
+}
+
+EWVM_INLINE int fast_st(ewvm_cpu_t* cpu, uint64_t va, unsigned size,
+		uint64_t val) {
+	if(EWVM_UNLIKELY((va & PAGE_MASK) + (uint64_t)size > 0x1000ULL))
+		return 0;
+	uint64_t pa;
+	ewvm_vm_t* vm = cpu->vm;
+	if(mmu_on(cpu)) {
+		uint64_t vpage = va >> 12;
+		uint32_t idx = (uint32_t)(vpage & (CPU_TLB_SIZE - 1));
+		const ewvm_tlb_entry_t* e = &cpu->tlb[idx];
+		if(EWVM_UNLIKELY(!e->valid || e->vpage != vpage))
+			return 0;
+		if(EWVM_UNLIKELY(!perm_ok(cpu, e->perms, 1, 0)))
+			return 0;
+		/* notdirty: code page -> slow path so the write invalidates JIT */
+		if(EWVM_UNLIKELY(e->jit_fast & 2))
+			return 0;
+		pa = (e->ppage << 12) | (va & PAGE_MASK);
+	} else {
+		pa = va;
+	}
+	uint64_t off = pa - vm->ram_base;
+	if(EWVM_UNLIKELY(off > vm->ram_size ||
+			vm->ram_size - off < (uint64_t)size))
+		return 0;
+	if(EWVM_UNLIKELY(cpu->excl_valid)) {
+		uint64_t gstart = cpu->excl_addr & ~63ULL;
+		uint64_t gend = (cpu->excl_addr + cpu->excl_size + 63ULL) &
+			~63ULL;
+		if(pa < gend && gstart < pa + (uint64_t)size)
+			cpu->excl_valid = 0;
+	}
+	uint8_t* p = vm->ram + off;
+	switch(size) {
+		case 1: p[0] = (uint8_t)val; break;
+		case 2:
+			p[0] = (uint8_t)val;
+			p[1] = (uint8_t)(val >> 8);
+			break;
+		case 4: { uint32_t x = (uint32_t)val; memcpy(p, &x, 4); break; }
+		default: memcpy(p, &val, 8); break;
+	}
+	return 1;
+}
+
+EWVM_INLINE int fast_dp_imm(ewvm_cpu_t* cpu, uint32_t insn) {
+	uint32_t b = (insn >> 24) & 0x1Fu;
+	int sf = (int)((insn >> 31) & 1u);
+	uint64_t m = dmask(sf);
+	if(b == 0x11u) { /* add/sub immediate */
+		int op = (int)((insn >> 30) & 1u);
+		int S = (int)((insn >> 29) & 1u);
+		int sh = (int)((insn >> 22) & 3u);
+		if(EWVM_UNLIKELY(sh > 1))
+			return 0;
+		uint64_t imm = (insn >> 10) & 0xFFFu;
+		if(sh)
+			imm <<= 12;
+		int rn = (int)((insn >> 5) & 31u);
+		int rd = (int)(insn & 31u);
+		uint64_t a = (rn == 31) ? get_sp(cpu) : cpu->x[rn];
+		uint32_t nzcv = 0;
+		uint64_t res = add_with_carry(a & m, imm, sf, op, op, &nzcv);
+		res &= m;
+		if(S)
+			set_nzcv(cpu, nzcv);
+		if(rd == 31) {
+			if(!S)
+				set_sp(cpu, res);
+		} else {
+			cpu->x[rd] = res;
+		}
+		return 1;
+	}
+	if(b == 0x12u && ((insn >> 23) & 1u) == 0) { /* logical immediate */
+		int opc = (int)((insn >> 29) & 3u);
+		uint32_t N = (insn >> 22) & 1u;
+		uint32_t immr = (insn >> 16) & 0x3Fu;
+		uint32_t imms = (insn >> 10) & 0x3Fu;
+		uint64_t imm = 0;
+		if(EWVM_UNLIKELY(decode_bitmask(N, imms, immr, sf, &imm) != 0))
+			return 0;
+		int rn = (int)((insn >> 5) & 31u);
+		int rd = (int)(insn & 31u);
+		uint64_t a = get_x(cpu, rn) & m;
+		uint64_t res;
+		if(opc == 0)
+			res = a & imm;
+		else if(opc == 1)
+			res = a | imm;
+		else if(opc == 2)
+			res = a ^ imm;
+		else
+			res = a & imm;
+		res &= m;
+		if(opc == 3) {
+			uint32_t n = (uint32_t)((res >> (sf ? 63 : 31)) & 1u);
+			uint32_t z = res == 0 ? 1u : 0u;
+			set_nzcv(cpu, (n << 3) | (z << 2));
+		}
+		set_x(cpu, rd, res);
+		return 1;
+	}
+	if(b == 0x12u && ((insn >> 23) & 1u) != 0) { /* MOVN/MOVZ/MOVK */
+		int opc = (int)((insn >> 29) & 3u);
+		unsigned shift = (unsigned)((insn >> 21) & 3u) * 16u;
+		if(EWVM_UNLIKELY(shift >= (unsigned)(sf ? 64 : 32)))
+			return 0;
+		uint64_t imm = ((uint64_t)((insn >> 5) & 0xFFFFu)) << shift;
+		int rd = (int)(insn & 31u);
+		uint64_t res;
+		if(opc == 0) /* MOVN */
+			res = (~imm) & m;
+		else if(opc == 2) /* MOVZ */
+			res = imm & m;
+		else if(opc == 3) /* MOVK */
+			res = ((get_x(cpu, rd) & ~(0xFFFFULL << shift)) | imm) & m;
+		else
+			return 0;
+		set_x(cpu, rd, res);
+		return 1;
+	}
+	if(b == 0x13u && ((insn >> 23) & 1u) == 0) { /* bitfield */
+		int opc = (int)((insn >> 29) & 3u);
+		uint32_t N = (insn >> 22) & 1u;
+		if(EWVM_UNLIKELY((int)N != sf || opc == 3))
+			return 0;
+		uint32_t immr = (insn >> 16) & 0x3Fu;
+		uint32_t imms = (insn >> 10) & 0x3Fu;
+		int rn = (int)((insn >> 5) & 31u);
+		int rd = (int)(insn & 31u);
+		uint64_t res = bitfield_move(opc, get_x(cpu, rd),
+				get_x(cpu, rn), immr, imms, sf);
+		set_x(cpu, rd, res & m);
+		return 1;
+	}
+	if(b == 0x13u && ((insn >> 23) & 1u) != 0) { /* extract */
+		uint32_t N = (insn >> 22) & 1u;
+		if(EWVM_UNLIKELY((int)N != sf || ((insn >> 21) & 1u) != 0 ||
+				((insn >> 29) & 3u) != 0))
+			return 0;
+		unsigned lsb = (insn >> 10) & 0x3Fu;
+		if(EWVM_UNLIKELY(!sf && lsb >= 32))
+			return 0;
+		int rm = (int)((insn >> 16) & 31u);
+		int rn = (int)((insn >> 5) & 31u);
+		int rd = (int)(insn & 31u);
+		uint64_t rnv = get_x(cpu, rn) & m;
+		uint64_t rmv = get_x(cpu, rm) & m;
+		uint64_t res;
+		if(lsb == 0) {
+			res = rnv;
+		} else {
+			unsigned nb = sf ? 64u : 32u;
+			res = ((rmv >> lsb) | (rnv << (nb - lsb))) & m;
+		}
+		set_x(cpu, rd, res);
+		return 1;
+	}
+	return 0;
+}
+
+EWVM_INLINE int fast_dp_reg(ewvm_cpu_t* cpu, uint32_t insn) {
+	int sf = (int)((insn >> 31) & 1u);
+	uint64_t m = dmask(sf);
+	uint32_t b = (insn >> 24) & 0x1Fu;
+	if(b == 0x0Au) { /* logical shifted register */
+		int opc = (int)((insn >> 29) & 3u);
+		int shift = (int)((insn >> 22) & 3u);
+		int N = (int)((insn >> 21) & 1u);
+		int rm = (int)((insn >> 16) & 31u);
+		unsigned imm6 = (insn >> 10) & 0x3Fu;
+		if(EWVM_UNLIKELY(!sf && (imm6 & 32u) != 0))
+			return 0;
+		int rn = (int)((insn >> 5) & 31u);
+		int rd = (int)(insn & 31u);
+		uint64_t op2 = shift_val(get_x(cpu, rm), shift, imm6, sf) & m;
+		if(N)
+			op2 = (~op2) & m;
+		uint64_t lhs = get_x(cpu, rn) & m;
+		uint64_t res;
+		if(opc == 0)
+			res = lhs & op2;
+		else if(opc == 1)
+			res = lhs | op2;
+		else if(opc == 2)
+			res = lhs ^ op2;
+		else
+			res = lhs & op2;
+		res &= m;
+		if(opc == 3) {
+			uint32_t n = (uint32_t)((res >> (sf ? 63 : 31)) & 1u);
+			uint32_t z = res == 0 ? 1u : 0u;
+			set_nzcv(cpu, (n << 3) | (z << 2));
+		}
+		set_x(cpu, rd, res);
+		return 1;
+	}
+	if(b == 0x0Bu) { /* add/sub shifted or extended register */
+		int op = (int)((insn >> 30) & 1u);
+		int S = (int)((insn >> 29) & 1u);
+		int bit21 = (int)((insn >> 21) & 1u);
+		int rm = (int)((insn >> 16) & 31u);
+		int rn = (int)((insn >> 5) & 31u);
+		int rd = (int)(insn & 31u);
+		uint64_t op2;
+		if(bit21 == 0) {
+			int shift = (int)((insn >> 22) & 3u);
+			unsigned imm6 = (insn >> 10) & 0x3Fu;
+			if(EWVM_UNLIKELY(!sf && (imm6 & 32u) != 0))
+				return 0;
+			op2 = shift_val(get_x(cpu, rm), shift, imm6, sf) & m;
+		} else {
+			int option = (int)((insn >> 13) & 7u);
+			unsigned imm3 = (insn >> 10) & 7u;
+			if(EWVM_UNLIKELY(imm3 > 4))
+				return 0;
+			op2 = extend_val(get_x(cpu, rm), option, imm3, sf) & m;
+		}
+		uint64_t a = (bit21 == 1 && rn == 31) ? get_sp(cpu) :
+			get_x(cpu, rn);
+		a &= m;
+		uint32_t nzcv = 0;
+		uint64_t res = add_with_carry(a, op2, sf, op, op, &nzcv);
+		res &= m;
+		if(S)
+			set_nzcv(cpu, nzcv);
+		if(bit21 == 1) {
+			if(rd == 31) {
+				if(!S)
+					set_sp(cpu, res);
+			} else {
+				cpu->x[rd] = res;
+			}
+		} else {
+			set_x(cpu, rd, res);
+		}
+		return 1;
+	}
+	if(b == 0x1Au) {
+		/* add/sub with carry */
+		if((insn & 0x1FE0FC00u) == 0x1A000000u) {
+			int op = (int)((insn >> 30) & 1u);
+			int S = (int)((insn >> 29) & 1u);
+			int rm = (int)((insn >> 16) & 31u);
+			int rn = (int)((insn >> 5) & 31u);
+			int rd = (int)(insn & 31u);
+			uint32_t carry_in = (get_nzcv(cpu) >> 1) & 1u;
+			uint32_t nzcv = 0;
+			uint64_t res = add_with_carry(get_x(cpu, rn) & m,
+				get_x(cpu, rm) & m, sf, carry_in, op, &nzcv);
+			res &= m;
+			if(S)
+				set_nzcv(cpu, nzcv);
+			set_x(cpu, rd, res);
+			return 1;
+		}
+		/* conditional select */
+		if((insn & 0x1FE00000u) == 0x1A800000u) {
+			int op = (int)((insn >> 30) & 1u);
+			int S = (int)((insn >> 29) & 1u);
+			int rm = (int)((insn >> 16) & 31u);
+			int cond = (int)((insn >> 12) & 0xFu);
+			int o2 = (int)((insn >> 10) & 3u);
+			if(EWVM_UNLIKELY(S != 0 || (o2 & 2) != 0))
+				return 0;
+			int rn = (int)((insn >> 5) & 31u);
+			int rd = (int)(insn & 31u);
+			uint64_t res;
+			if(cond_holds(cpu, cond)) {
+				res = get_x(cpu, rn);
+			} else {
+				res = get_x(cpu, rm);
+				if(op)
+					res = (~res) & m;
+				if(o2 & 1)
+					res = (res + 1) & m;
+			}
+			set_x(cpu, rd, res & m);
+			return 1;
+		}
+		/* conditional compare */
+		if((insn & 0x1FE00400u) == 0x1A400000u) {
+			int op = (int)((insn >> 30) & 1u);
+			int S = (int)((insn >> 29) & 1u);
+			int is_imm = (int)((insn >> 11) & 1u);
+			int cond = (int)((insn >> 12) & 0xFu);
+			int rn = (int)((insn >> 5) & 31u);
+			uint32_t nzcv_imm = insn & 0xFu;
+			if(EWVM_UNLIKELY(S != 1 || ((insn >> 4) & 1u) != 0))
+				return 0;
+			uint64_t op2;
+			if(is_imm) {
+				op2 = (uint64_t)((insn >> 16) & 31u);
+			} else {
+				op2 = get_x(cpu,
+					(int)((insn >> 16) & 31u)) & m;
+			}
+			if(cond_holds(cpu, cond)) {
+				uint32_t nzcv = 0;
+				uint64_t a = get_x(cpu, rn) & m;
+				(void)add_with_carry(a, op2 & m, sf, op,
+						op ? 1 : 0, &nzcv);
+				set_nzcv(cpu, nzcv);
+			} else {
+				set_nzcv(cpu, nzcv_imm);
+			}
+			return 1;
+		}
+		/* data processing (2 source): UDIV/SDIV/LSLV/LSRV/ASRV/RORV */
+		if((insn & 0x5FE00000u) == 0x1AC00000u) {
+			int rm = (int)((insn >> 16) & 31u);
+			int opcode = (int)((insn >> 10) & 0x3Fu);
+			int rn = (int)((insn >> 5) & 31u);
+			int rd = (int)(insn & 31u);
+			uint64_t a = get_x(cpu, rn) & m;
+			uint64_t bv = get_x(cpu, rm) & m;
+			uint64_t res;
+			if(opcode == 8) /* LSLV */
+				res = sf ? (a << (bv & 63u)) :
+					(uint64_t)((uint32_t)a <<
+						(bv & 31u));
+			else if(opcode == 9) /* LSRV */
+				res = sf ? (a >> (bv & 63u)) :
+					(uint64_t)((uint32_t)a >>
+						(bv & 31u));
+			else if(opcode == 10) /* ASRV */
+				res = sf ? (uint64_t)((int64_t)a >>
+						(bv & 63u)) :
+					(uint64_t)(uint32_t)((int32_t)
+						(uint32_t)a >> (bv & 31u));
+			else if(opcode == 11) /* RORV */
+				res = sf ? ror_bits(a,
+						(unsigned)(bv & 63u), 64) :
+					ror_bits((uint32_t)a,
+						(unsigned)(bv & 31u), 32);
+			else if(opcode == 2) { /* UDIV */
+				if(bv == 0)
+					res = 0;
+				else if(sf)
+					res = a / bv;
+				else
+					res = (uint32_t)a / (uint32_t)bv;
+			} else if(opcode == 3) { /* SDIV */
+				if(bv == 0) {
+					res = 0;
+				} else if(sf) {
+					if((int64_t)bv == -1)
+						res = 0 - a;
+					else
+						res = (uint64_t)
+							((int64_t)a /
+							 (int64_t)bv);
+				} else {
+					uint32_t ua = (uint32_t)a;
+					uint32_t ub = (uint32_t)bv;
+					if((int32_t)ub == -1)
+						res = 0u - ua;
+					else
+						res = (uint32_t)
+							((int32_t)ua /
+							 (int32_t)ub);
+				}
+			} else {
+				return 0;
+			}
+			set_x(cpu, rd, res & m);
+			return 1;
+		}
+		/* data processing (1 source): RBIT/REV/CLZ/CLS */
+		if((insn & 0x5FE00000u) == 0x5AC00000u) {
+			int opcode = (int)((insn >> 10) & 0x3Fu);
+			int rn = (int)((insn >> 5) & 31u);
+			int rd = (int)(insn & 31u);
+			uint64_t a = get_x(cpu, rn) & m;
+			uint64_t res;
+			if(opcode == 4) { /* CLZ */
+				res = 0;
+				for(unsigned i = 0; i < (sf ? 64u : 32u);
+						i++) {
+					if((a >> ((sf ? 64u : 32u)
+							- 1u - i)) & 1u)
+						break;
+					res++;
+				}
+			} else if(opcode == 1) { /* REV16 */
+				res = 0;
+				for(unsigned i = 0; i < (sf ? 64u : 32u);
+						i += 16u) {
+					uint64_t h = (a >> i) & 0xFFFFu;
+					uint64_t r = ((h & 0xFFu) << 8) |
+						((h >> 8) & 0xFFu);
+					res |= r << i;
+				}
+			} else if(opcode == 2) { /* REV32 */
+				res = 0;
+				for(unsigned i = 0; i < (sf ? 64u : 32u);
+						i += 32u) {
+					uint32_t w = (uint32_t)
+						((a >> i) & 0xFFFFFFFFULL);
+					uint32_t r = ((w & 0xFFu) << 24) |
+						((w & 0xFF00u) << 8) |
+						((w >> 8) & 0xFF00u) |
+						((w >> 24) & 0xFFu);
+					res |= (uint64_t)r << i;
+				}
+			} else if(opcode == 3) { /* REV */
+				unsigned nb = sf ? 64u : 32u;
+				res = 0;
+				for(unsigned i = 0; i < nb; i += 8u) {
+					uint64_t bv2 = (a >> i) & 0xFFu;
+					res |= bv2 << (nb - 8u - i);
+				}
+			} else {
+				return 0;
+			}
+			set_x(cpu, rd, res & m);
+			return 1;
+		}
+		return 0;
+	}
+	if(b == 0x1Bu) {
+		if((insn & 0x1F000000u) == 0x1B000000u) { /* dp3 */
+			int op31 = (int)((insn >> 21) & 7u);
+			int rm = (int)((insn >> 16) & 31u);
+			int o0 = (int)((insn >> 15) & 1u);
+			int ra = (int)((insn >> 10) & 31u);
+			int rn = (int)((insn >> 5) & 31u);
+			int rd = (int)(insn & 31u);
+			uint64_t a = get_x(cpu, rn) & m;
+			uint64_t bv = get_x(cpu, rm) & m;
+			if(op31 == 0) {
+				uint64_t prod = sf ? (a * bv) :
+					(uint64_t)((uint32_t)(a * bv));
+				uint64_t acc = get_x(cpu, ra) & m;
+				uint64_t res = o0 ? (acc - prod) :
+					(acc + prod);
+				set_x(cpu, rd, res & m);
+				return 1;
+			}
+			if(EWVM_UNLIKELY(!sf))
+				return 0;
+			if(op31 == 1 || op31 == 5) {
+				uint64_t prod;
+				if(op31 == 1) {
+					int64_t sa =
+						(int64_t)(int32_t)(uint32_t)a;
+					int64_t sb =
+						(int64_t)(int32_t)(uint32_t)bv;
+					prod = (uint64_t)(sa * sb);
+				} else {
+					prod = (uint64_t)(uint32_t)a *
+						(uint64_t)(uint32_t)bv;
+				}
+				uint64_t acc = get_x(cpu, ra);
+				uint64_t res = o0 ? (acc - prod) :
+					(acc + prod);
+				set_x(cpu, rd, res);
+				return 1;
+			}
+			if(op31 == 2 || op31 == 6) {
+				if(EWVM_UNLIKELY(o0 != 0 || ra != 31))
+					return 0;
+				uint64_t high;
+				if(op31 == 2) {
+					__int128 p = (__int128)(int64_t)a *
+							(int64_t)bv;
+					high = (uint64_t)
+						((unsigned __int128)p >> 64);
+				} else {
+					unsigned __int128 p =
+						(unsigned __int128)a *
+						(unsigned __int128)bv;
+					high = (uint64_t)(p >> 64);
+				}
+				set_x(cpu, rd, high);
+				return 1;
+			}
+		}
+		return 0;
+	}
+	return 0;
+}
+
+EWVM_INLINE int fast_branch(ewvm_cpu_t* cpu, uint32_t insn,
+		uint64_t cur_pc) {
+	/* unconditional branch immediate B/BL */
+	if((insn & 0x7C000000u) == 0x14000000u) {
+		int link = (int)((insn >> 31) & 1u);
+		int64_t imm = sext(insn & 0x3FFFFFFu, 26) << 2;
+		if(link)
+			set_x(cpu, 30, cur_pc + 4);
+		cpu->pc = cur_pc + (uint64_t)imm;
+		return 1;
+	}
+	/* conditional branch */
+	if(((insn >> 24) & 0xFFu) == 0x54u) {
+		if(EWVM_UNLIKELY(((insn >> 4) & 1u) != 0))
+			return 0;
+		int cond = (int)(insn & 0xFu);
+		int64_t imm = sext((insn >> 5) & 0x7FFFFu, 19) << 2;
+		if(cond_holds(cpu, cond))
+			cpu->pc = cur_pc + (uint64_t)imm;
+		return 1;
+	}
+	/* compare and branch (CBZ/CBNZ) */
+	if((insn & 0x7E000000u) == 0x34000000u) {
+		int op = (int)((insn >> 24) & 1u);
+		int cb_sf = (int)((insn >> 31) & 1u);
+		uint64_t imm = (uint64_t)sext((insn >> 5) & 0x7FFFFu, 19) << 2;
+		uint64_t v = get_x(cpu, (int)(insn & 31u)) & dmask(cb_sf);
+		if((op == 0 && v == 0) || (op == 1 && v != 0))
+			cpu->pc = cur_pc + imm;
+		return 1;
+	}
+	/* test and branch (TBZ/TBNZ) */
+	if((insn & 0x7E000000u) == 0x36000000u) {
+		int op = (int)((insn >> 24) & 1u);
+		int bitpos = (int)((((insn >> 31) & 1u) << 5) |
+				((insn >> 19) & 0x1Fu));
+		uint64_t imm = (uint64_t)sext((insn >> 5) & 0x3FFFu, 14) << 2;
+		uint64_t v = get_x(cpu, (int)(insn & 31u));
+		int bit = (int)((v >> bitpos) & 1u);
+		if((op == 0 && bit == 0) || (op == 1 && bit != 0))
+			cpu->pc = cur_pc + imm;
+		return 1;
+	}
+	/* BR/BLR/RET */
+	if((insn & 0xFE000000u) == 0xD6000000u) {
+		uint32_t opc = (insn >> 21) & 7u;
+		if(((insn >> 16) & 0x1Fu) == 0x1Fu &&
+				((insn >> 10) & 0x3Fu) == 0 &&
+				(insn & 0x1Fu) == 0) {
+			uint64_t target = get_x(cpu,
+					(int)((insn >> 5) & 31u));
+			if(opc == 0) { /* BR */
+				cpu->pc = target;
+				return 1;
+			}
+			if(opc == 1) { /* BLR */
+				set_x(cpu, 30, cur_pc + 4);
+				cpu->pc = target;
+				return 1;
+			}
+			if(opc == 2) { /* RET */
+				cpu->pc = target;
+				return 1;
+			}
+		}
+		return 0;
+	}
+	/* hints, barriers, DAIF and generic timer reads */
+	if((insn & 0xFFC00000u) == 0xD5000000u) {
+		int L = (int)((insn >> 21) & 1u);
+		uint32_t sop0 = (insn >> 19) & 3u;
+		uint32_t op1 = (insn >> 16) & 7u;
+		uint32_t crn = (insn >> 12) & 0xFu;
+		uint32_t crm = (insn >> 8) & 0xFu;
+		uint32_t op2 = (insn >> 5) & 7u;
+		int rt = (int)(insn & 31u);
+		if(sop0 == 0 && op1 == 3 && crn == 2) { /* hints */
+			if(op2 == 3)
+				cpu->wfi = 1;
+			return 1;
+		}
+		if(sop0 == 0 && op1 == 3 && crn == 3) { /* barriers + CLREX */
+			if(crm == 2 && op2 == 7)
+				cpu->excl_valid = 0;
+			return 1;
+		}
+		if(sop0 == 0 && op1 == 3 && crn == 4 && L == 0 &&
+				rt == 31) { /* MSR daifset / daifclr */
+			uint32_t bits = 0;
+			if(crm & 1u) bits |= PSTATE_F;
+			if(crm & 2u) bits |= PSTATE_I;
+			if(crm & 4u) bits |= PSTATE_A;
+			if(crm & 8u) bits |= PSTATE_D;
+			if(op2 == 6)
+				cpu->pstate |= bits;
+			else if(op2 == 7)
+				cpu->pstate &= ~bits;
+			else
+				return 0;
+			return 1;
+		}
+		if(L && sop0 == 3 && op1 == 3 && crn == 14 && crm == 0 &&
+				op2 <= 2) { /* CNTFRQ/CNTPCT/CNTVCT */
+			uint64_t v;
+			if(op2 == 0)
+				v = cpu->cntfrq_el0;
+			else if(op2 == 1)
+				v = cntpct_now(cpu);
+			else
+				v = cpu_cntvct(cpu);
+			if(rt != 31)
+				set_x(cpu, rt, v);
+			return 1;
+		}
+	}
+	return 0;
+}
+
+EWVM_INLINE int fast_ldst(ewvm_cpu_t* cpu, uint32_t insn,
+		uint64_t cur_pc) {
+	(void)cur_pc;
+	uint32_t b29_27 = (insn >> 27) & 7u;
+	if(b29_27 == 7u) {
+		if(((insn >> 26) & 1u) != 0)
+			return 0; /* vector load/store single */
+		int size = (int)((insn >> 30) & 3u);
+		int opc = (int)((insn >> 22) & 3u);
+		if(size == 3 && opc == 2)
+			return 1; /* PRFM */
+		if(EWVM_UNLIKELY((size == 3 && opc == 3) ||
+				(size == 2 && opc == 3)))
+			return 0;
+		if(((insn >> 24) & 3u) != 1u)
+			return 0; /* unsigned immediate offset only */
+		int rt = (int)(insn & 31u);
+		int rn = (int)((insn >> 5) & 31u);
+		unsigned bytes = 1u << size;
+		uint64_t base = (rn == 31) ? get_sp(cpu) : cpu->x[rn];
+		uint64_t addr = base +
+			((uint64_t)((insn >> 10) & 0xFFFu)) * bytes;
+		if(opc == 0) {
+			if(EWVM_UNLIKELY(!fast_st(cpu, addr, bytes,
+					get_x(cpu, rt))))
+				return 0;
+			return 1;
+		}
+		uint64_t raw = 0;
+		if(EWVM_UNLIKELY(!fast_ld(cpu, addr, bytes, &raw)))
+			return 0;
+		uint64_t val;
+		if(opc == 1) {
+			val = raw;
+		} else if(opc == 2) {
+			if(size == 0)
+				val = (uint64_t)(uint32_t)(int32_t)(int8_t)raw;
+			else if(size == 1)
+				val = (uint64_t)(uint32_t)(int32_t)(int16_t)raw;
+			else
+				val = (uint64_t)(int64_t)(int32_t)(uint32_t)raw;
+		} else {
+			if(size == 0)
+				val = (uint64_t)(int64_t)(int8_t)raw;
+			else
+				val = (uint64_t)(int64_t)(int16_t)raw;
+		}
+		set_x(cpu, rt, val);
+		return 1;
+	}
+	if(b29_27 == 5u) { /* load/store pair (integer registers) */
+		int opc = (int)((insn >> 30) & 3u);
+		if(opc == 3 || ((insn >> 25) & 1u) != 0 ||
+				((insn >> 26) & 1u) != 0)
+			return 0;
+		int mode = (int)((insn >> 23) & 3u);
+		int L = (int)((insn >> 22) & 1u);
+		if(!L && (opc == 1 || opc == 3))
+			return 0;
+		int64_t imm7 = sext((insn >> 15) & 0x7Fu, 7);
+		int rt2 = (int)((insn >> 10) & 31u);
+		int rn = (int)((insn >> 5) & 31u);
+		int rt = (int)(insn & 31u);
+		unsigned esize = (opc == 2) ? 8u : 4u;
+		int64_t off = imm7 * (int64_t)esize;
+		uint64_t base = (rn == 31) ? get_sp(cpu) : cpu->x[rn];
+		uint64_t addr = (mode == 1) ? base :
+			(uint64_t)((int64_t)base + off);
+		if(L) {
+			uint64_t v1 = 0, v2 = 0;
+			if(EWVM_UNLIKELY(!fast_ld(cpu, addr, esize, &v1) ||
+					!fast_ld(cpu, addr + esize, esize,
+						&v2)))
+				return 0;
+			if(opc == 1) { /* LDPSW */
+				v1 = (uint64_t)(int64_t)(int32_t)(uint32_t)v1;
+				v2 = (uint64_t)(int64_t)(int32_t)(uint32_t)v2;
+			} else if(opc == 0) {
+				v1 &= 0xffffffffULL;
+				v2 &= 0xffffffffULL;
+			}
+			set_x(cpu, rt, v1);
+			set_x(cpu, rt2, v2);
+			if(mode == 1 || mode == 3)
+				set_rsp(cpu, rn,
+					(uint64_t)((int64_t)base + off));
+		} else {
+			if(EWVM_UNLIKELY(!fast_st(cpu, addr, esize,
+					get_x(cpu, rt))))
+				return 0;
+			if(EWVM_UNLIKELY(!fast_st(cpu, addr + esize, esize,
+					get_x(cpu, rt2))))
+				return 0;
+			if(mode == 1 || mode == 3)
+				set_rsp(cpu, rn,
+					(uint64_t)((int64_t)base + off));
+		}
+		return 1;
+	}
+	return 0;
+}
+
 int cpu_run(ewvm_cpu_t* cpu, uint32_t max_insns) {
 	ewvm_vm_t* vm = cpu->vm;
+#if defined(__aarch64__)
+	{
+		int jr = jit_run(cpu, max_insns);
+		if(jr != -2)
+			return jr;
+	}
+#endif
+	/* Cached host pointer to the 4 KiB page currently being fetched from;
+	 * dropped whenever the guest flushes its TLB (tlb_gen changes). */
+	const uint8_t* fpage = NULL;
+	uint64_t fvpage = ~0ULL;
+	uint32_t fgen = 0;
 	uint32_t n = 0;
-	/* TEMP diag: sample guest PC / WFI / device activity when EWVM_DBG set. */
-	static uint64_t dbg_acc;
-	static int dbg_on = -1;
-	if(dbg_on < 0)
-		dbg_on = getenv("EWVM_DBG") != NULL ? 1 : 0;
+	uint64_t icount = cpu->icount;
 	while(n < max_insns) {
-		if(cpu->halted || cpu->poweroff || cpu->fault ||
-				cpu->reset || vm->stop_requested)
-			return 1;
-		if(cpu->wfi) {
+		if(EWVM_UNLIKELY(cpu->wfi)) {
 			cpu_timer_poll(cpu);
 			if(vm->gic != NULL && gic_pending(vm->gic)) {
 				cpu->wfi = 0;
 				if((cpu->pstate & PSTATE_I) == 0)
 					cpu_take_irq(cpu);
 			} else {
+				cpu->icount = icount;
 				return 0;
 			}
 		}
-		if((n & 31u) == 0) {
+		/* Timer / IRQ poll every 1024 instructions keeps ~1 ms timer
+		 * resolution at interpreter speed without paying for the host
+		 * clock query on every step. */
+		if((n & 8191u) == 0) {
+			if(EWVM_UNLIKELY(cpu->halted || cpu->poweroff ||
+					cpu->fault || cpu->reset ||
+					vm->stop_requested)) {
+				cpu->icount = icount;
+				return 1;
+			}
 			cpu_timer_poll(cpu);
 			if((cpu->pstate & PSTATE_I) == 0) {
 				if(cpu_take_irq(cpu)) {
-					cpu->icount++;
+					icount++;
 					n++;
 					continue;
 				}
 			}
 		}
 		uint64_t cur_pc = cpu->pc;
-		uint32_t insn = 0;
-		if(va_fetch(cpu, cur_pc, &insn) != 0) {
-			data_abort(cpu, cur_pc, cur_pc, 0, 1);
-			cpu->icount++;
-			n++;
-			continue;
+		uint32_t insn;
+		if(EWVM_LIKELY(fpage != NULL && (cur_pc >> 12) == fvpage &&
+				fgen == cpu->tlb_gen)) {
+			memcpy(&insn, fpage + (cur_pc & 0xFFFu), 4);
+		} else {
+			fpage = NULL;
+			uint64_t pa = 0;
+			if(tlb_fast_translate(cpu, cur_pc, 0, 1, &pa) == 0) {
+				uint64_t page = pa & ~PAGE_MASK;
+				uint64_t off = page - vm->ram_base;
+				if(off <= vm->ram_size &&
+						vm->ram_size - off >= 4096ULL) {
+					fpage = vm->ram + off;
+					fvpage = cur_pc >> 12;
+					fgen = cpu->tlb_gen;
+					memcpy(&insn,
+						fpage + (cur_pc & 0xFFFu), 4);
+				}
+			}
+			if(fpage == NULL) {
+				if(va_fetch(cpu, cur_pc, &insn) != 0) {
+					data_abort(cpu, cur_pc, cur_pc, 0, 1);
+					icount++;
+					n++;
+					continue;
+				}
+			}
 		}
 		cpu->pc = cur_pc + 4;
-		(void)exec_insn(cpu, insn, cur_pc);
-		cpu->icount++;
+		int r = 0;
+		unsigned op0 = (insn >> 25) & 0xFu;
+		int handled;
+		if(EWVM_LIKELY((op0 & 0xEu) == 0x8u))
+			handled = fast_dp_imm(cpu, insn);
+		else if((op0 & 0xEu) == 0xAu)
+			handled = fast_branch(cpu, insn, cur_pc);
+		else if((op0 & 0x5u) == 0x4u)
+			handled = fast_ldst(cpu, insn, cur_pc);
+		else if((op0 & 0x7u) == 0x5u)
+			handled = fast_dp_reg(cpu, insn);
+		else
+			handled = 0;
+		if(EWVM_UNLIKELY(!handled))
+			r = exec_insn(cpu, insn, cur_pc);
+		icount++;
 		n++;
-		if(cpu->halted || cpu->poweroff || cpu->fault || cpu->reset ||
-				vm->stop_requested)
-			return 1;
-	}
-	if(dbg_on) {
-		static uint64_t dbg_calls;
-		dbg_calls++;
-		dbg_acc += n;
-		if(dbg_calls < 6 || (dbg_calls & 4095) == 0) {
-			uint32_t dbg_ins = 0;
-			va_fetch(cpu, cpu->pc, &dbg_ins);
-			fprintf(stderr, "[dbg] pc=%016llx ins=%08x wfi=%d uart=%llu blk=%llu ic=%llu mono=%llu vct=%llu vctl=%llx vcval=%llu tr=%llu it=%llu I=%d exc=%llu ab=%llu esr=%08x far=%llx nwfi=%llu\n",
-					(unsigned long long)cpu->pc, dbg_ins, cpu->wfi,
-					(unsigned long long)ewvm_dbg_uart_tx,
-					(unsigned long long)ewvm_dbg_blk_req,
-					(unsigned long long)cpu->icount,
-					(unsigned long long)host_mono(vm),
-					(unsigned long long)cpu_cntvct(cpu),
-					(unsigned long long)cpu->cntv_ctl,
-					(unsigned long long)cpu->cntv_cval,
-					(unsigned long long)ewvm_dbg_timer_raise,
-					(unsigned long long)ewvm_dbg_irq_take,
-					(cpu->pstate & PSTATE_I) ? 1 : 0,
-					(unsigned long long)ewvm_dbg_exc,
-					(unsigned long long)ewvm_dbg_abort,
-					ewvm_dbg_last_esr,
-					(unsigned long long)ewvm_dbg_last_far,
-					(unsigned long long)ewvm_dbg_wfi);
+		if(EWVM_UNLIKELY(cpu->wfi))
+			continue;
+		if(EWVM_UNLIKELY(r != 0)) {
+			/* exceptions and halt/stop paths: return to the top
+			 * where exit conditions are checked */
+			if(EWVM_UNLIKELY(cpu->halted || cpu->poweroff ||
+					cpu->fault || cpu->reset ||
+					vm->stop_requested)) {
+				cpu->icount = icount;
+				return 1;
+			}
 		}
 	}
+	cpu->icount = icount;
 	return 0;
+}
+
+/* Execute exactly one guest instruction (used by the JIT dispatcher for
+ * fallback instructions such as system registers, exclusive ops, FP/SIMD). */
+int cpu_interp_one(ewvm_cpu_t* cpu) {
+	uint64_t cur_pc = cpu->pc;
+	uint32_t insn;
+	if(va_fetch(cpu, cur_pc, &insn) != 0) {
+		data_abort(cpu, cur_pc, cur_pc, 0, 1);
+		cpu->icount++;
+		return -1;
+	}
+	cpu->pc = cur_pc + 4;
+	int r = 0;
+	unsigned op0 = (insn >> 25) & 0xFu;
+	int handled;
+	if((op0 & 0xEu) == 0x8u)
+		handled = fast_dp_imm(cpu, insn);
+	else if((op0 & 0xEu) == 0xAu)
+		handled = fast_branch(cpu, insn, cur_pc);
+	else if((op0 & 0x5u) == 0x4u)
+		handled = fast_ldst(cpu, insn, cur_pc);
+	else if((op0 & 0x7u) == 0x5u)
+		handled = fast_dp_reg(cpu, insn);
+	else
+		handled = 0;
+	if(!handled)
+		r = exec_insn(cpu, insn, cur_pc);
+	cpu->icount++;
+	return r;
 }

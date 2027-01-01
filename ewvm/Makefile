@@ -10,6 +10,7 @@ PROJS_ROOT_DIR=..
 include $(PROJS_ROOT_DIR)/make.inc
 
 SRCS = src/cpu.c \
+        src/jit.c \
 	src/mem.c \
 	src/gic.c \
 	src/uart.c \
@@ -44,10 +45,12 @@ $(TASK): $(TASK_OBJS) \
 		$(SDK_DIR)/lib/libx.a \
 		$(SDK_DIR)/lib/libgraph.a \
 		$(SDK_DIR)/lib/libfont.a \
+		$(SDK_DIR)/lib/libgterminal.a \
+		$(SDK_DIR)/lib/libtextgrid.a \
 		$(SDK_DIR)/lib/libewokstl.a \
 		$(SDK_DIR)/lib/libopenlibm.a
 	mkdir -p $(BUILD_DIR)
-	$(LD) -Ttext=100 $(TASK_OBJS) -o $(BUILD_DIR)/$(TASK) $(LDFLAGS) $(EWOK_LIB_X) $(EWOK_LIB_GRAPH) -lsocket -lopenlibm $(EWOK_LIBC)
+	$(LD) -Ttext=100 $(TASK_OBJS) -o $(BUILD_DIR)/$(TASK) $(LDFLAGS) $(EWOK_LIB_X) -lgterminal -ltextgrid $(EWOK_LIB_GRAPH) -lntpc -lsocket -lopenlibm $(EWOK_LIBC)
 	cp -r res $(BUILD_DIR)
 
 # Host-side unit tests: build the emulator core with the host compiler in

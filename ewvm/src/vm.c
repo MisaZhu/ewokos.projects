@@ -235,6 +235,13 @@ void ewvm_input_key(ewvm_vm_t* vm, uint32_t linux_key, int pressed) {
 	virtio_input_push_key((ewvm_virtio_dev_t*)vm->kbd, linux_key, pressed);
 }
 
+void ewvm_serial_rx(ewvm_vm_t* vm, const char* data, uint32_t len) {
+	if(vm == NULL || vm->uart == NULL || data == NULL)
+		return;
+	for(uint32_t i = 0; i < len; i++)
+		uart_receive(vm->uart, (uint8_t)data[i]);
+}
+
 void ewvm_input_rel(ewvm_vm_t* vm, int32_t dx, int32_t dy, uint32_t buttons) {
 	if(vm == NULL)
 		return;

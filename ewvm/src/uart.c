@@ -6,8 +6,6 @@
 
 #define RX_FIFO_SIZE 64
 
-uint64_t ewvm_dbg_uart_tx; /* TEMP diag */
-
 struct uart_state {
 	ewvm_vm_t* vm;
 	uint32_t cr;
@@ -82,7 +80,6 @@ static void uart_write(struct uart_state* u, uint64_t off, uint64_t val,
 	uint32_t v = (uint32_t)val;
 	switch(off) {
 		case 0x000: { /* DR */
-			ewvm_dbg_uart_tx++; /* TEMP diag */
 			if((u->cr & (1u << 8)) == 0) /* TXE */
 				break;
 			char ch = (char)(v & 0xff);

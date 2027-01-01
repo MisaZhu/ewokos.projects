@@ -11,6 +11,7 @@
 #include <string.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <unistd.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
@@ -38,6 +39,7 @@ static const uint8_t guest_mac_cfg[6] = { 0x52, 0x54, 0x00, 0x12, 0x34, 0x56 };
 
 #define FLOW_UDP 0
 #define FLOW_TCP 1
+#define FLOW_ICMP 2
 
 #define TCP_ST_CONNECTING 0
 #define TCP_ST_EST        1
@@ -52,6 +54,7 @@ typedef struct {
 	uint16_t rport;
 	uint32_t hw_ip;        /* host destination (dns rewrite) */
 	uint16_t hw_port;
+	uint16_t icmp_hid;     /* echo id as seen back from the host socket */
 	int      fd;
 	uint64_t last_active;
 
@@ -172,7 +175,10 @@ static int make_sockaddr(struct sockaddr_in* sa, uint32_t ip, uint16_t port) {
 	memset(sa, 0, sizeof(*sa));
 	sa->sin_family = AF_INET;
 	sa->sin_port = htons(port);
-	memcpy(&sa->sin_addr, &ip, 4);
+	/* sin_addr layout differs between host libc and EwokOS libsocket;
+	   copy the network-order bytes instead of naming a member. */
+	uint32_t n_ip = htonl(ip);
+	memcpy(&sa->sin_addr, &n_ip, 4);
 	return 0;
 }
 
@@ -221,6 +227,7 @@ static int net_emit_eth(struct virtio_net_state* s, const uint8_t* dst_mac,
 	else
 		mem_write_buf(dev->vm, d.addr, f, hdrlen + total);
 	vq_push_used(dev, NET_RX_QUEUE, head, hdrlen + total);
+	vq_notify_used(dev);
 	return 0;
 }
 
@@ -254,10 +261,8 @@ static void nat_arp(struct virtio_net_state* s, const uint8_t* frame,
 	if(len < 42)
 		return;
 	const uint8_t* arp = frame + 14;
-	if(rd16(arp) != 1 || rd16(arp + 2) != 0x0800 || rd16(arp + 4) != 6 ||
-			rd16(arp + 6) != 4)
-		return;
-	if(rd16(arp + 6) != 4)
+	if(rd16(arp) != 1 || rd16(arp + 2) != 0x0800 ||
+			arp[4] != 6 || arp[5] != 4)
 		return;
 	uint16_t op = rd16(arp + 6);
 	if(op != 1) /* only requests */
@@ -305,6 +310,7 @@ static void nat_arp(struct virtio_net_state* s, const uint8_t* frame,
 	else
 		mem_write_buf(dev->vm, d.addr, buf, hdrlen + 42);
 	vq_push_used(dev, NET_RX_QUEUE, head, hdrlen + 42);
+	vq_notify_used(dev);
 }
 
 /* ---- DHCP ---------------------------------------------------------- */
@@ -419,14 +425,102 @@ static void udp_flow_input(struct virtio_net_state* s, net_flow_t* f,
 		const uint8_t* data, uint32_t len) {
 	struct sockaddr_in sa;
 	make_sockaddr(&sa, f->hw_ip, f->hw_port);
-	sendto(f->fd, data, len, 0, (struct sockaddr*)&sa, sizeof(sa));
+	ssize_t n = sendto(f->fd, data, len, 0,
+			(struct sockaddr*)&sa, sizeof(sa));
+	(void)n;
 	f->last_active = host_mono_ns(s);
+}
+
+/* ---- ICMP NAT ------------------------------------------------------ */
+
+static void flow_close(struct virtio_net_state* s, net_flow_t* f);
+
+/* Forward guest echo requests to the real destination through a host
+   ICMP socket (one per guest echo id).  EwokOS netd only offers raw ICMP
+   sockets whose recv carries the IP header; BSD hosts offer unprivileged
+   ping sockets whose recv is ICMP-only.  Replies are matched by source
+   and echo id (the host stack may rewrite the id) and translated back. */
+static void nat_icmp(struct virtio_net_state* s, uint32_t src_ip,
+		uint32_t dst_ip, const uint8_t* icmp, uint32_t len) {
+	if(len < 8 || len > 1400)
+		return;
+	uint16_t id = rd16(icmp + 4);
+	net_flow_t* f = flow_find(s, dst_ip, 0, id);
+	if(f == NULL) {
+		f = flow_alloc(s, FLOW_ICMP);
+		if(f == NULL)
+			return;
+#ifdef __ewokos__
+		int fd = socket(AF_INET, SOCK_RAW, IPPROTO_ICMP);
+#else
+		int fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_ICMP);
+#endif
+		if(fd < 0) {
+			f->used = 0;
+			return;
+		}
+		set_nonblock(fd);
+		f->fd = fd;
+		f->gip = src_ip;
+		f->gport = id;
+		f->rip = dst_ip;
+		f->rport = 0;
+		f->icmp_hid = 0;
+	}
+	struct sockaddr_in sa;
+	make_sockaddr(&sa, dst_ip, 0);
+	sendto(f->fd, icmp, len, 0, (struct sockaddr*)&sa, sizeof(sa));
+	f->last_active = host_mono_ns(s);
+}
+
+static void icmp_poll(struct virtio_net_state* s, net_flow_t* f,
+		uint64_t now) {
+	if(net_rx_ready(s->dev)) {
+		uint8_t buf[1500];
+		for(int k = 0; k < 8; k++) {
+			struct sockaddr_in from;
+			socklen_t fromlen = sizeof(from);
+			ssize_t n = recvfrom(f->fd, buf, sizeof(buf), 0,
+					(struct sockaddr*)&from, &fromlen);
+			if(n <= 0)
+				break;
+			f->last_active = now;
+			const uint8_t* ic = buf;
+			uint32_t iclen = (uint32_t)n;
+			/* EwokOS netd RAW ICMP recv delivers ICMP-only (no IP
+			 * header); macOS DGRAM ICMP sockets likewise return the
+			 * ICMP payload starting at buf[0]. */
+			if(iclen < 8 || ic[0] != 0) /* echo reply only */
+				continue;
+			uint32_t nip;
+			memcpy(&nip, &from.sin_addr, 4);
+			if(ntohl(nip) != f->rip)
+				continue;
+			uint16_t rid = rd16(ic + 4);
+			if(f->icmp_hid == 0)
+				f->icmp_hid = rid;
+			if(rid != f->gport && rid != f->icmp_hid)
+				continue;
+			uint8_t out[1500];
+			memcpy(out, ic, iclen);
+			wr16(out + 4, f->gport);
+			wr16(out + 2, 0);
+			wr16(out + 2, ip_checksum(out, iclen));
+			net_send_ip(s, s->guest_mac, f->rip, f->gip, 1, out, iclen);
+			if(!net_rx_ready(s->dev))
+				break;
+		}
+	}
+	if(now > f->last_active && now - f->last_active > 30ULL * 1000000000ULL)
+		flow_close(s, f);
 }
 
 static void nat_udp(struct virtio_net_state* s, uint32_t src_ip,
 		uint16_t sport, uint16_t dport, const uint8_t* payload,
 		uint32_t len) {
-	if(dport == 67 && sport == 68 && src_ip == GUEST_IP) {
+	/* DISCOVER/REQUEST carry src 0.0.0.0: the guest has no lease yet. */
+	if(dport == 67 && sport == 68 &&
+			(src_ip == 0 || src_ip == GUEST_IP)) {
 		nat_dhcp(s, payload, len, s->guest_mac);
 		return;
 	}
@@ -521,13 +615,10 @@ static void tcp_flush_rx(struct virtio_net_state* s, net_flow_t* f) {
 		if(!net_rx_ready(s->dev))
 			break;
 		uint32_t n = f->rxlen > 1400 ? 1400 : f->rxlen;
-		uint32_t len_before = f->rxlen;
 		tcp_emit_seg(s, f, 0x18, f->rx, n);
 		f->snd_nxt += n;
 		memmove(f->rx, f->rx + n, f->rxlen - n);
 		f->rxlen -= n;
-		if(f->rxlen == len_before)
-			break;
 	}
 	if(f->rxlen == 0 && f->host_fin && !f->fin_sent &&
 			f->state == TCP_ST_EST) {
@@ -563,9 +654,35 @@ static void tcp_flush_tx(struct virtio_net_state* s, net_flow_t* f) {
 static void tcp_poll(struct virtio_net_state* s, net_flow_t* f) {
 	if(f->fd < 0)
 		return;
+	if(f->state == TCP_ST_CONNECTING) {
+		/* The SYN|ACK was emitted before the host connect finished;
+		   only go EST once the socket is really connected, otherwise
+		   send() fails with ENOTCONN and the flow dies.  SO_ERROR alone
+		   is not a completion signal (macOS reports 0 while still
+		   connecting); POLLOUT readiness is. */
+		struct pollfd pfd;
+		pfd.fd = f->fd;
+		pfd.events = POLLOUT;
+		pfd.revents = 0;
+		int pr = poll(&pfd, 1, 0);
+		if(pr <= 0 || (pfd.revents & POLLOUT) == 0)
+			return;
+		int soerr = 0;
+		socklen_t sl = sizeof(soerr);
+		if(getsockopt(f->fd, SOL_SOCKET, SO_ERROR, &soerr, &sl) != 0)
+			soerr = errno;
+		if(soerr == EINPROGRESS || soerr == EALREADY || soerr == EAGAIN)
+			return;
+		if(soerr != 0) {
+			flow_close(s, f);
+			return;
+		}
+		f->state = TCP_ST_EST;
+		tcp_flush_tx(s, f);
+	}
 	if(f->state == TCP_ST_EST || f->state == TCP_ST_CLOSING) {
 		tcp_flush_tx(s, f);
-		while(f->rxlen < FLOW_RX_MAX) {
+		while(!f->host_fin && f->rxlen < FLOW_RX_MAX) {
 			uint32_t space = FLOW_RX_MAX - f->rxlen;
 			if(space > 1400)
 				space = 1400;
@@ -649,20 +766,26 @@ static void nat_tcp(struct virtio_net_state* s, uint32_t src_ip,
 		/* send RST for stray packets */
 		return;
 	}
+	if((flags & 0x02) != 0) { /* retransmitted SYN: repeat SYN|ACK at ISN */
+		f->snd_nxt -= 1;
+		tcp_emit_seg(s, f, 0x12, NULL, 0);
+		f->snd_nxt += 1;
+		return;
+	}
 	f->last_active = host_mono_ns(s);
 	if((flags & 0x10) != 0) { /* ACK */
 		if((int32_t)(ack - f->snd_una) > 0)
 			f->snd_una = ack;
-		if(f->state == TCP_ST_CONNECTING)
-			f->state = TCP_ST_EST;
 	}
-	if(f->state == TCP_ST_EST && dlen > 0) {
+	if((f->state == TCP_ST_EST || f->state == TCP_ST_CONNECTING) &&
+			dlen > 0) {
 		if(seq == f->rcv_nxt) {
 			if(f->txlen + dlen <= FLOW_TX_MAX) {
 				memcpy(f->tx + f->txlen, data, dlen);
 				f->txlen += dlen;
 				f->rcv_nxt += dlen;
-				tcp_flush_tx(s, f);
+				if(f->state == TCP_ST_EST)
+					tcp_flush_tx(s, f);
 			} else {
 				/* backpressure: drop and let peer retransmit */
 				f->rcv_nxt += 1;
@@ -723,8 +846,10 @@ static void nat_input(struct virtio_net_state* s, const uint8_t* frame,
 	if(proto == 1) { /* ICMP */
 		if(l4len < 8 || l4[0] != 8) /* echo request */
 			return;
-		if(dst_ip != GW_IP && dst_ip != DNS_IP)
+		if(dst_ip != GW_IP && dst_ip != DNS_IP) {
+			nat_icmp(s, src_ip, dst_ip, l4, l4len);
 			return;
+		}
 		uint8_t icmp[1500];
 		if(l4len > sizeof(icmp))
 			return;
@@ -804,12 +929,20 @@ void virtio_net_poll(ewvm_virtio_dev_t* dev) {
 	struct virtio_net_state* s = (struct virtio_net_state*)dev->priv;
 	if(!s->nat_enabled)
 		return;
+	int any = 0;
+	for(int i = 0; i < MAX_FLOWS; i++)
+		if(s->flows[i].used && s->flows[i].fd >= 0)
+			any = 1;
+	if(!any)
+		return;
 	uint64_t now = host_mono_ns(s);
 	for(int i = 0; i < MAX_FLOWS; i++) {
 		net_flow_t* f = &s->flows[i];
 		if(!f->used || f->fd < 0)
 			continue;
-		if(f->kind == FLOW_UDP) {
+		if(f->kind == FLOW_ICMP) {
+			icmp_poll(s, f, now);
+		} else if(f->kind == FLOW_UDP) {
 			if(net_rx_ready(s->dev)) {
 				uint8_t buf[1500];
 				for(int k = 0; k < 8; k++) {
@@ -827,8 +960,12 @@ void virtio_net_poll(ewvm_virtio_dev_t* dev) {
 				flow_close(s, f);
 		} else {
 			tcp_poll(s, f);
-			if(f->used && now - f->last_active >
-					300ULL * 1000000000ULL)
+			/* tcp_poll may refresh last_active past the loop's `now`;
+			   re-sample so the unsigned delta cannot underflow and
+			   instantly expire a live flow. */
+			uint64_t t = host_mono_ns(s);
+			if(f->used && t > f->last_active &&
+					t - f->last_active > 300ULL * 1000000000ULL)
 				flow_close(s, f);
 		}
 	}

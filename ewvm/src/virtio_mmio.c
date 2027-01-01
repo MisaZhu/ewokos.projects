@@ -25,6 +25,11 @@
 #define VREG_QUEUE_AVAIL_HI 0x094
 #define VREG_QUEUE_USED_LO  0x0a0
 #define VREG_QUEUE_USED_HI  0x0a4
+#define VREG_SHM_SEL        0x0ac
+#define VREG_SHM_LEN_LOW    0x0b0
+#define VREG_SHM_LEN_HIGH   0x0b4
+#define VREG_SHM_BASE_LOW   0x0b8
+#define VREG_SHM_BASE_HIGH  0x0bc
 #define VREG_CONFIG_GEN     0x0fc
 #define VREG_CONFIG         0x100
 
@@ -62,6 +67,17 @@ static uint32_t virtio_mmio_read(void* ctx, uint64_t off, unsigned size) {
 			return 0;
 		case VREG_INT_STATUS: return d->interrupt_status;
 		case VREG_STATUS: return d->status;
+		case VREG_SHM_SEL: return 0;
+		/* No shared memory regions: report length -1 so the
+		   virtio-mmio transport's get_shm_region returns false
+		   (otherwise recent virtio-gpu drivers treat [0,0) as a
+		   host-visible window, fail to reserve it and abort probe). */
+		case VREG_SHM_LEN_LOW:
+		case VREG_SHM_LEN_HIGH:
+			return 0xffffffffu;
+		case VREG_SHM_BASE_LOW:
+		case VREG_SHM_BASE_HIGH:
+			return 0;
 		case VREG_CONFIG_GEN: return d->config_generation;
 	}
 	if(off >= VREG_CONFIG) {
@@ -109,6 +125,7 @@ static void virtio_mmio_write(void* ctx, uint64_t off, uint64_t val,
 			return;
 		}
 		case VREG_QUEUE_SEL: d->queue_sel = v; return;
+		case VREG_SHM_SEL: return;
 		case VREG_QUEUE_NUM:
 			if(d->queue_sel < d->num_queues) {
 				ewvm_vq_t* q = &d->queues[d->queue_sel];

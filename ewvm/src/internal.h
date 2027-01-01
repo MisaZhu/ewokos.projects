@@ -76,12 +76,6 @@ struct ewvm_vm {
 void vm_log(ewvm_vm_t* vm, const char* fmt, ...);
 void vm_error(ewvm_vm_t* vm, const char* fmt, ...);
 
-/* TEMP diag counters (EWVM_DBG) */
-extern uint64_t ewvm_dbg_uart_tx;
-extern uint64_t ewvm_dbg_blk_req;
-extern uint64_t ewvm_dbg_timer_raise;
-extern uint64_t ewvm_dbg_irq_take;
-
 /* interrupt plumbing */
 void vm_raise_irq(ewvm_vm_t* vm, uint32_t intid);
 void vm_lower_irq(ewvm_vm_t* vm, uint32_t intid);
@@ -89,5 +83,20 @@ void vm_request_stop(ewvm_vm_t* vm, int code);
 
 /* virtio transport teardown (frees transports and device priv state) */
 void virtio_mmio_destroy_all(ewvm_vm_t* vm);
+
+/* JIT (jit.c) and interpreter helpers (cpu.c) */
+int  jit_run(ewvm_cpu_t* cpu, uint32_t max_insns);
+void jit_flush(void);
+void jit_invalidate_page(ewvm_cpu_t* cpu, uint64_t va);
+void jit_invalidate_all(void);
+int  cpu_va_fetch(ewvm_cpu_t* cpu, uint64_t va, uint32_t* insn);
+int  cpu_va_to_pa(ewvm_cpu_t* cpu, uint64_t va, uint64_t* pa);
+uint64_t cpu_tlb_refill(ewvm_cpu_t* cpu, uint64_t va, unsigned size,
+	int write);
+int  cpu_jit_excl(ewvm_cpu_t* cpu, uint32_t insn);
+uint64_t cpu_jit_mrs(ewvm_cpu_t* cpu, uint32_t insn);
+int  cpu_interp_one(ewvm_cpu_t* cpu);
+int  jit_is_code_page(ewvm_cpu_t* cpu, uint64_t pa);
+void jit_note_write(ewvm_cpu_t* cpu, uint64_t pa, unsigned size);
 
 #endif /* EWVM_INTERNAL_H */
