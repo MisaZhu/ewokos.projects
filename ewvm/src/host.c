@@ -1157,23 +1157,22 @@ static int running_term_mode(void) {
 		return 1;
 	if(g_front.view_pref == 2)
 		return 0;
-	/* auto: default to the serial console. Switch to the guest display
-	   only once it shows real content (not a lone cursor on black) and
-	   keeps it for a moment. After that, hold the display through
-	   transient all-black frames (boot modesets/screen clears) so the
-	   view does not ping-pong; fall back to the console only if the
-	   guest stays blank for a while. */
-	uint64_t now = cb_mono_ns(NULL);
-	if(c->fb_nonblank && c->fb_content_ns != 0 &&
-			now - c->fb_content_ns >= 1000000000ULL) {
-		c->fb_shown = 1;
-		return 0;
+	/* auto: stay on the serial console for the whole boot. The guest
+	   display goes through content/blank cycles while booting (logo,
+	   screen clears, modesets), so any time-based fallback ping-pongs
+	   the view. Switch to the display one-way only: once the serial
+	   login prompt is up AND the guest fb shows real, sustained content
+	   (not a lone cursor on black), latch to the display for the rest
+	   of the run. Blank frames after that never switch back; the user
+	   can always toggle manually. */
+	if(!c->fb_shown) {
+		uint64_t now = cb_mono_ns(NULL);
+		if(g_front.boot_phase >= 3 && c->fb_nonblank &&
+				c->fb_content_ns != 0 &&
+				now - c->fb_content_ns >= 1000000000ULL)
+			c->fb_shown = 1;
 	}
-	if(c->fb_shown && c->fb_nonblank_ns != 0 &&
-			now - c->fb_nonblank_ns < 2000000000ULL)
-		return 0;
-	c->fb_shown = 0;
-	return 1;
+	return c->fb_shown ? 0 : 1;
 }
 
 static void running_view_rect(grect_t* r) {
