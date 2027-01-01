@@ -8,7 +8,7 @@ OpenSSL anywhere.  Compression uses the SDK zlib; DNS/sockets use libsocket.
 | Directory | Content |
 |---|---|
 | `upstream` | Upstream wget source tree (tag `v1.24.5`, zero local diff; GitHub mirror — savannah was unreachable) |
-| `port/ewokos` | Curated one-off cross-configure output: `config.h`, `lib/` (gnulib module snapshot incl. the generated wrapper headers and the `fpurge`/`freading`/`fseeko` EwokOS `FILE` branches), `build_info.c` / `css_.c` (generated sources), `preinclude.h` (C-locale multibyte/`wctomb`/`wcscat`/`tcgetpgrp`/`setresuid` shims), `wctype.c` (`wctype`/`iswctype` absent from libc), `peek.c` (`MSG_PEEK` emulation, see below), `wolfssl-file.[ch]` (file-loading APIs missing from the `NO_FILESYSTEM` wolfSSL), `include/` (`utime.h`, `netinet/in.h` `s_addr` shadows), `data/` (system `wgetrc` + CA bundle), `env.sh` / `config.site` / `pkgconfig/` (regeneration environment) |
+| `port/ewokos` | Curated one-off cross-configure output: `config.h`, `lib/` (gnulib module snapshot incl. the generated wrapper headers and the `fpurge`/`freading`/`fseeko` EwokOS `FILE` branches), `build_info.c` / `css_.c` (generated sources), `preinclude.h` (C-locale multibyte/`wctomb`/`wcscat`/`tcgetpgrp`/`setresuid` shims), `wctype.c` (`wctype`/`iswctype` absent from libc), `peek.c` (`MSG_PEEK` emulation, see below), `tls-groups.c` (classical TLS key-share groups, see below), `wolfssl-file.[ch]` (file-loading APIs missing from the `NO_FILESYSTEM` wolfSSL), `include/` (`utime.h`, `netinet/in.h` `s_addr` shadows), `data/` (system `wgetrc` + CA bundle), `env.sh` / `config.site` / `pkgconfig/` (regeneration environment) |
 
 ## Build
 
@@ -35,6 +35,14 @@ consumes), while wget's `fd_read_hunk` peeks before draining each header
 line.  The shim parks peeked bytes in a per-fd pushback buffer that
 subsequent `read`/`recv` drain first; without it the HTTP status line is
 swallowed ("Malformed status line") and TLS handshakes desync.
+
+`--wrap=wolfSSL_CTX_new` routes through `port/ewokos/tls-groups.c`: the SDK
+wolfSSL enables `WOLFSSL_HAVE_MLKEM`, so a default TLS 1.3 ClientHello offers
+the X25519MLKEM768 hybrid share and grows to ~1.8KB (two TCP segments).
+Middleboxes on the tested WAN silently drop such oversized hellos — the
+handshake stalls until timeout while classical hellos to the same servers
+succeed.  The shim restricts the context to classical groups (X25519,
+P-256, P-384); upstream and the SDK wolfSSL config stay untouched.
 
 Products:
 
