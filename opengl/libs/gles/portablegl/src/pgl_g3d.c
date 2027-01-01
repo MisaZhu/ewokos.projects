@@ -471,23 +471,33 @@ static g2d_canvas_t z_canvas(void)
    would decline the ENTIRE first geometry draw (NOT_SUPPORTED) and
    sticky-latch the program to its CPU rasterizer. The raster kernels
    themselves only need a 4-byte pitch, so at an unaligned width clear
-   colour+depth here (packed CPU stores, same as the very-first-frame path)
-   and consume the flag so the draw goes out with first_frame=0. */
+   colour+depth through the GPU raw-clean service (packed compute fill,
+   no pitch gate) and consume the flag so the draw goes out with
+   first_frame=0. CPU stores only as a fallback: the surfaces live in
+   NOCACHE shm and a per-frame CPU clear there costs tens of ms. */
 static void clear_frame_unaligned(void)
 {
 	uint32_t n, i, c, px;
+	g2d_rect_t r = { 0, 0, _w, _h };
+	g2d_clean_req_t req;
 	if (!_first_frame || ((uint32_t)_w * 4u & 63u) == 0)
 		return;
 	c = _clear_rgba;
 	px = (c & 0xFF000000u) | ((c & 0x000000FFu) << 16) |
 	     (c & 0x0000FF00u) | ((c & 0x00FF0000u) >> 16);
 	n = (uint32_t)_w * (uint32_t)_h;
-	if (_fb != NULL)
-		for (i = 0; i < n; i++)
-			_fb[i] = px;
-	if (_z != NULL)
-		for (i = 0; i < n; i++)
-			_z[i] = 0xFFFFFFFFu;   /* 24-bit unorm far */
+	if (_fb != NULL) {
+		g2d_clean_req_init(&req, fb_canvas(), r, px);
+		if (g2d_clean_rect(&req) != G2D_OK)
+			for (i = 0; i < n; i++)
+				_fb[i] = px;
+	}
+	if (_z != NULL) {
+		g2d_clean_req_init(&req, z_canvas(), r, 0xFFFFFFFFu);
+		if (g2d_clean_rect(&req) != G2D_OK)
+			for (i = 0; i < n; i++)
+				_z[i] = 0xFFFFFFFFu;   /* 24-bit unorm far */
+	}
 	_first_frame = 0;
 }
 
