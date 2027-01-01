@@ -30,6 +30,7 @@ DIRS = sdl2 \
 	kllm \
 	lighttpd \
 	bash \
+	wget \
 	nx11 \
 	re3 \
 	Python \

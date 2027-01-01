@@ -1,0 +1,13 @@
+# One-off cross-configure shim: lets wget's PKG_CHECK_MODULES([OPENSSL])
+# resolve to the EwokOS SDK wolfSSL (built with OPENSSL_EXTRA/OPENSSL_ALL,
+# so the OpenSSL compatibility API wget's src/openssl.c uses is available).
+# Only used by the curated configure run that produced port/ewokos/config.h;
+# the standalone Makefile passes the same flags directly.
+# ${pcfiledir} = projects/wget/port/ewokos/pkgconfig -> repo root is 5 up.
+sdk=${pcfiledir}/../../../../../system/build_aarch64/virt
+
+Name: openssl
+Description: wolfSSL OpenSSL compatibility layer (EwokOS SDK)
+Version: 3.0.0
+Cflags: -I${sdk}/include/wolfssl -I${sdk}/include -DWOLFSSL_USER_SETTINGS
+Libs: -L${sdk}/lib -lwolfssl

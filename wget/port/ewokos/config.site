@@ -1,0 +1,24 @@
+# Cross-compile cache presets for the one-off wget configure run.
+# Loads the devtools presets (aarch64 EwokOS is little-endian) first.
+# CONFIG_SITE holds this file's path while configure sources it.
+. "${CONFIG_SITE%/*}/../../../../devtools/port/ewokos/config.site"
+
+# gnulib's cross guesses are pessimistic where a run test is impossible;
+# newlib's malloc/realloc(0) return non-NULL, keep the libc versions.
+ac_cv_func_malloc_0_nonnull=yes
+ac_cv_func_realloc_0_nonnull=yes
+
+# EwokOS libc (newlib + SDK) has working strtod/strtoll; avoid gnulib pulls
+# that drag in locale-dependent replacements.
+ac_cv_func_strtod=yes
+ac_cv_func_strtoll=yes
+ac_cv_func_strtoull=yes
+
+# Skip gl_CC_GNULIB_WARNINGS: its "$CC -E conftest.c" probe would capture the
+# force-included devtools ewokos-compat.h text into GL_CFLAG_GNULIB_WARNINGS.
+# The standalone Makefile passes the gnulib -Wno-* flags directly instead.
+gl_cv_cc_wallow=none
+
+# The SDK ctype.h implements isblank & friends as static inline, so
+# AC_CHECK_FUNCS' link probe finds no symbol; the functions do exist.
+ac_cv_func_isblank=yes
