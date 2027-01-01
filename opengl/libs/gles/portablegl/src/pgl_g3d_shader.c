@@ -491,6 +491,19 @@ pgl_g3d_prog pgl_g3d_program_compile(const char* vert_glsl, const char* frag_gls
 			v_tpw = 0;
 			raster_src = geom_raster_texcol_pixord_cs_glsl;
 		}
+		/* qcom 8gen3 imgui texcol: PIXEL-OWNED raster.  ImGui submits a window's
+		 * background, widgets and glyphs in ONE draw, so the per-triangle
+		 * cooperative kernel above runs workgroups unordered and races on
+		 * shared fb words (lost updates -> dark / torn text); the
+		 * `pglc_raster:pixel_owned` marker makes the Adreno compiler emit a
+		 * PIXEL_VERSION_NOBIN blob, and the daemon launches the 16x16 pixel
+		 * grid full-frame.  Each lane owns one pixel: it walks its tile's
+		 * candidate triangles in submission order, blends into a local
+		 * accumulator and writes fb exactly once. */
+		if (gpu_ver == 690u && v_texcol) {
+			v_tpw = 0;
+			raster_src = geom_raster_texcol_pixown_cs_glsl;
+		}
 		xform_src  = v_inst_lit ? geom_xform_instlit_cs_glsl
 		               : (v_inst ? geom_xform_inst_cs_glsl
 		               : (v_texcol ? geom_xform_texcol_cs_glsl
