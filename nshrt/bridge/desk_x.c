@@ -29,6 +29,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
+#ifdef __aarch64__
+#include <arm_neon.h>
+#endif
 
 #define DX_MAX_WINS    32
 #define DX_MAX_SURFS   64
@@ -61,6 +64,10 @@ typedef struct {
 typedef struct dx_sub_reg {
     uint32_t magic;
     uint32_t seq;
+    uint32_t parent_pid; /* parent process pid, filled on first parent attach;
+                          * engines poll it to exit when the parent dies (an
+                          * offscreen present never round-trips the server, so
+                          * without this a killed parent orphans the engine). */
     dx_sub_slot_t slot[DX_SUB_SLOTS];
 } dx_sub_reg_t;
 
@@ -496,6 +503,7 @@ static bool sub_sync(dx_win_t* w) {
             return false;
         }
         w->sub_reg = r;
+        r->parent_pid = (uint32_t)getpid();
     }
     bool any = false;
     for(int i = 0; i < DX_SUB_SLOTS; i++) {
@@ -522,6 +530,17 @@ static bool sub_sync(dx_win_t* w) {
         }
     }
     return any;
+}
+
+/* Engine-side liveness probe: an offscreen subsurface present only bumps the
+ * registration shm, so the engine never learns from the server that its parent
+ * window (or process) is gone. Poll the parent pid the parent stamped on attach
+ * and quit once it no longer exists, instead of orphaning and holding the GPU. */
+bool desk_sub_parent_gone(void) {
+    if(_sub_reg == NULL || _sub_reg->parent_pid == 0)
+        return false;
+    procinfo_t info;
+    return proc_info((int)_sub_reg->parent_pid, &info) != 0;
 }
 
 /* Blit one engine surface into the workspace at its parent-relative rect,
@@ -569,35 +588,99 @@ static inline uint32_t blend_ch(uint32_t sc, uint32_t dc, uint32_t a, uint32_t i
 
 /* src-over blend of the app surface onto the workspace (which already holds
  * the underlay). Fully transparent pixels keep the underlay, fully opaque ones
- * replace it; only the mixed case pays for per-channel math. */
+ * replace it; only the mixed case pays for per-channel math. The composite
+ * destination is only ever opaque (underlay) or zero (cleared canvas), so the
+ * NEON path handles da==0 / da==255 exactly and leaves the both-semi case to
+ * the scalar tail. The u32 widening keeps blend_ch rounding exact. */
 static void blend_argb(uint8_t* dst, int32_t dst_stride, const uint8_t* src,
         int32_t src_stride, int32_t w, int32_t h) {
     for(int32_t row = 0; row < h; row++) {
-        const uint32_t* s = (const uint32_t*)(src + (size_t)row * src_stride);
-        uint32_t* d = (uint32_t*)(dst + (size_t)row * dst_stride);
-        for(int32_t x = 0; x < w; x++) {
-            uint32_t sp = s[x];
+        const uint8_t* s = src + (size_t)row * src_stride;
+        uint8_t* d = dst + (size_t)row * dst_stride;
+        int32_t x = 0;
+#ifdef __aarch64__
+        for(; x + 16 <= w; x += 16) {
+            uint8x16x4_t S = vld4q_u8(s + (size_t)x * 4);
+            uint8x16_t a8 = S.val[3];
+            if(vmaxvq_u8(a8) == 0)
+                continue; /* fully transparent: keep the underlay */
+            uint8x16x4_t D = vld4q_u8(d + (size_t)x * 4);
+            if(vmaxvq_u8(D.val[3]) == 0 || vminvq_u8(a8) == 255) {
+                vst4q_u8(d + (size_t)x * 4, S);
+                continue;
+            }
+            /* Per-pixel selection inside a mixed block: a transparent dst
+             * pixel takes the src verbatim (straight alpha, no premultiply),
+             * an opaque src pixel copies exactly, only src-semi over dst-opaque
+             * pays for the blend math. */
+            uint8x16_t take_src = vorrq_u8(vceqzq_u8(D.val[3]),
+                    vceqq_u8(a8, vdupq_n_u8(255)));
+            uint8x16_t inv8 = vsubq_u8(vdupq_n_u8(255), a8);
+            uint16x8_t a0 = vmovl_u8(vget_low_u8(a8));
+            uint16x8_t a1 = vmovl_u8(vget_high_u8(a8));
+            uint16x8_t i0 = vmovl_u8(vget_low_u8(inv8));
+            uint16x8_t i1 = vmovl_u8(vget_high_u8(inv8));
+            uint8x16x4_t O;
+            for(int c = 0; c < 3; c++) {
+                /* widening u16*u16 -> u32: (s-d)*a does not fit int16, so keep
+                 * the exact blend_ch form t = s*a + d*inv + 128 in u32. */
+                uint16x8_t s0 = vmovl_u8(vget_low_u8(S.val[c]));
+                uint16x8_t s1 = vmovl_u8(vget_high_u8(S.val[c]));
+                uint16x8_t d0 = vmovl_u8(vget_low_u8(D.val[c]));
+                uint16x8_t d1 = vmovl_u8(vget_high_u8(D.val[c]));
+                uint32x4_t t00 = vaddq_u32(vaddq_u32(
+                        vmull_u16(vget_low_u16(s0), vget_low_u16(a0)),
+                        vmull_u16(vget_low_u16(d0), vget_low_u16(i0))),
+                        vdupq_n_u32(128));
+                uint32x4_t t01 = vaddq_u32(vaddq_u32(
+                        vmull_high_u16(s0, a0), vmull_high_u16(d0, i0)),
+                        vdupq_n_u32(128));
+                uint32x4_t t10 = vaddq_u32(vaddq_u32(
+                        vmull_u16(vget_low_u16(s1), vget_low_u16(a1)),
+                        vmull_u16(vget_low_u16(d1), vget_low_u16(i1))),
+                        vdupq_n_u32(128));
+                uint32x4_t t11 = vaddq_u32(vaddq_u32(
+                        vmull_high_u16(s1, a1), vmull_high_u16(d1, i1)),
+                        vdupq_n_u32(128));
+                t00 = vshrq_n_u32(vaddq_u32(t00, vshrq_n_u32(t00, 8)), 8);
+                t01 = vshrq_n_u32(vaddq_u32(t01, vshrq_n_u32(t01, 8)), 8);
+                t10 = vshrq_n_u32(vaddq_u32(t10, vshrq_n_u32(t10, 8)), 8);
+                t11 = vshrq_n_u32(vaddq_u32(t11, vshrq_n_u32(t11, 8)), 8);
+                uint16x8_t n0 = vcombine_u16(vqmovn_u32(t00), vqmovn_u32(t01));
+                uint16x8_t n1 = vcombine_u16(vqmovn_u32(t10), vqmovn_u32(t11));
+                O.val[c] = vbslq_u8(take_src, S.val[c],
+                        vcombine_u8(vqmovn_u16(n0), vqmovn_u16(n1)));
+            }
+            /* alpha: src alpha over a transparent dst, opaque elsewhere */
+            O.val[3] = vbslq_u8(vceqzq_u8(D.val[3]), a8, vdupq_n_u8(255));
+            vst4q_u8(d + (size_t)x * 4, O);
+        }
+#endif
+        const uint32_t* s32 = (const uint32_t*)s;
+        uint32_t* d32 = (uint32_t*)d;
+        for(; x < w; x++) {
+            uint32_t sp = s32[x];
             uint32_t a = sp >> 24;
             if(a == 255) {
-                d[x] = sp;
+                d32[x] = sp;
             }
             else if(a != 0) {
-                uint32_t dp = d[x];
+                uint32_t dp = d32[x];
                 uint32_t da = dp >> 24;
                 uint32_t inv = 255 - a;
                 if(da == 0) {
-                    d[x] = sp;
+                    d32[x] = sp;
                 }
                 else if(da == 255) {
                     uint32_t r = blend_ch((sp >> 16) & 255, (dp >> 16) & 255, a, inv);
                     uint32_t g = blend_ch((sp >> 8) & 255, (dp >> 8) & 255, a, inv);
                     uint32_t b = blend_ch(sp & 255, dp & 255, a, inv);
-                    d[x] = 0xff000000u | (r << 16) | (g << 8) | b;
+                    d32[x] = 0xff000000u | (r << 16) | (g << 8) | b;
                 }
                 else {
                     /* both semi-transparent: exact straight-alpha src-over */
                     uint32_t oa = a + ((da * inv + 127u) / 255u);
-                    if(oa == 0) { d[x] = 0; continue; }
+                    if(oa == 0) { d32[x] = 0; continue; }
                     uint32_t sc[3] = { (sp >> 16) & 255, (sp >> 8) & 255, sp & 255 };
                     uint32_t dc[3] = { (dp >> 16) & 255, (dp >> 8) & 255, dp & 255 };
                     uint32_t out[3];
@@ -606,7 +689,7 @@ static void blend_argb(uint8_t* dst, int32_t dst_stride, const uint8_t* src,
                         out[k] = (premul * 255u + oa / 2) / oa;
                         if(out[k] > 255) out[k] = 255;
                     }
-                    d[x] = (oa << 24) | (out[0] << 16) | (out[1] << 8) | out[2];
+                    d32[x] = (oa << 24) | (out[0] << 16) | (out[1] << 8) | out[2];
                 }
             }
         }
@@ -620,8 +703,19 @@ static void cb_repaint(xwin_t* xw, graph_t* g) {
     bool has_sub = sub_sync(w);
     if(has_sub) {
         /* the blend keeps destination pixels where the app is transparent, so
-           the canvas must start clean or stale underlay rects would ghost */
-        memset(g->buffer, 0, (size_t)g->w * g->h * 4);
+           the canvas must start clean or stale underlay rects would ghost.
+           A underlay covering the whole canvas overwrites every pixel anyway. */
+        bool cover = false;
+        for(int i = 0; i < DX_SUB_SLOTS; i++) {
+            const dx_sub_slot_t* sl = &w->sub_reg->slot[i];
+            if(sl->active && sl->z_order < 0 && (sl->flags & DESK_SUBSURF_FLAG_VISIBLE)
+                    && sl->x <= 0 && sl->y <= 0
+                    && (int32_t)(sl->x + sl->rw) >= g->w
+                    && (int32_t)(sl->y + sl->rh) >= g->h)
+                cover = true;
+        }
+        if(!cover)
+            memset(g->buffer, 0, (size_t)g->w * g->h * 4);
         for(int i = 0; i < DX_SUB_SLOTS; i++) {
             const dx_sub_slot_t* sl = &w->sub_reg->slot[i];
             if(sl->active && sl->z_order < 0 && (sl->flags & DESK_SUBSURF_FLAG_VISIBLE))

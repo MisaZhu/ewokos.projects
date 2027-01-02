@@ -190,7 +190,14 @@ nshdesk: sokol
 # as a prerequisite of the runtime ELF and desk-sokol3d engine), so order it
 # after sokol too; without this edge the parallel machine build starts nshrt
 # before libsokol.a is staged and dies with "No rule to make target".
-nshrt: sokol
+# nshrt also compiles nshdesk SOURCES: build-nshrt.sh cargo-builds the
+# nsh-ewokos-runtime staticlib inside the nshdesk tree and compiles its
+# ewok_abi / libdui / platform C files, so the nshdesk submodule (with nested
+# third_party/nsh) must exist before nshrt builds.  Declare that source-level
+# dependency here as well: the menu then shows nshdesk as a [+] row under
+# nshrt instead of nshdesk code appearing to compile out of nowhere, and the
+# parallel build initializes the submodule before nshrt's cargo step.
+nshrt: sokol nshdesk
 
 # Paths of all git submodules registered in projects/.gitmodules (both the
 # DIRS entries that are submodules themselves, e.g. nshdesk, and nested ones
