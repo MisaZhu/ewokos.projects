@@ -1,0 +1,53 @@
+{
+  "name": "@ewok/canyon-guard-viewport-widget",
+  "version": "1.0.0",
+  "description": "3D Canyon Guard MOBA tower-defense viewport & tactical command HUD widget",
+  "license": "MIT",
+  "entities": [
+    {
+      "id": "os.widget.CanyonGuardViewport",
+      "type": "widget",
+      "name": "Canyon Guard Viewport",
+      "entry": "CanyonGuardViewportWidget.tsx",
+      "dependsOn": [
+        "os.service.CanyonGuard"
+      ],
+      "stateParams": [
+        { "key": "gold", "type": "number" },
+        { "key": "hp", "type": "number" },
+        { "key": "wave", "type": "number" },
+        { "key": "kills", "type": "number" },
+        { "key": "selectedPad", "type": "number" },
+        { "key": "fps", "type": "number" },
+        { "key": "drawMs", "type": "number" },
+        { "key": "antialias", "type": "string" },
+        { "key": "triangles", "type": "number" },
+        { "key": "trianglesReused", "type": "number" },
+        { "key": "nodes", "type": "number" },
+        { "key": "nodesDropped", "type": "number" },
+        { "key": "nativeFrame", "type": "boolean" },
+        { "key": "meshes", "type": "number" },
+        { "key": "selectedTower", "type": "string" },
+        { "key": "camPreset", "type": "number" },
+        { "key": "paused", "type": "boolean" },
+        { "key": "armedSkill", "type": "string" },
+        { "key": "meteor", "type": "number" },
+        { "key": "frost", "type": "number" }
+      ],
+      "controlParams": [
+        { "key": "selectPad", "description": "Select rune build pad (0..11)" },
+        { "key": "buildTower", "description": "Build tower (ballista | prism | ember) on selected pad" },
+        { "key": "upgradeTower", "description": "Upgrade tower on selected pad" },
+        { "key": "sellTower", "description": "Sell tower on selected pad" },
+        { "key": "nextWave", "description": "Start next wave" },
+        { "key": "orbit", "description": "Orbit 3D camera" },
+        { "key": "setCamPreset", "description": "Camera preset index (0..3)" },
+        { "key": "antialias", "description": "Set antialiasing (value=edge | ssaa4x)" },
+        { "key": "zoom", "description": "Zoom by delta" },
+        { "key": "togglePause", "description": "Pause or resume" },
+        { "key": "toggleSpeed", "description": "Switch simulation speed" },
+        { "key": "reset", "description": "Reset match" }
+      ]
+    }
+  ]
+}

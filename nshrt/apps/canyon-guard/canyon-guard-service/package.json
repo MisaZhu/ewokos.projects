@@ -1,0 +1,41 @@
+{
+  "name": "@ewok/canyon-guard-service",
+  "version": "1.0.0",
+  "description": "Headless Three.js Core + Sokol 3D Canyon Guard tower-defense engine & camera controller",
+  "license": "MIT",
+  "entities": [
+    {
+      "id": "os.service.CanyonGuard",
+      "type": "service",
+      "name": "Canyon Guard Service",
+      "entry": "CanyonGuardService.ts",
+      "runtime": "hosted",
+      "singleton": true,
+      "description": "Runs real three.core.js scene graph & 10-wave MOBA tower-defense simulation streamed over 2 MiB binary SHM to desk-sokol3d",
+      "capabilities": {
+        "host": [
+          "ewok.gpu.info",
+          "ewok.subsurface.attach",
+          "ewok.subsurface.cmd",
+          "ewok.subsurface.uploadMesh",
+          "ewok.subsurface.renderFrame",
+          "ewok.subsurface.status",
+          "ewok.subsurface.detach"
+        ]
+      },
+      "actions": [
+        { "key": "selectPad", "description": "Select rune tower pad index (0..11)" },
+        { "key": "buildTower", "description": "Build ballista / prism / ember tower on selected pad" },
+        { "key": "upgradeTower", "description": "Upgrade tower on selected pad (Lv.1 -> Lv.3)" },
+        { "key": "sellTower", "description": "Sell tower on selected pad for 70% gold refund" },
+        { "key": "nextWave", "description": "Trigger next enemy wave immediately" },
+        { "key": "toggleSpeed", "description": "Toggle 1x / 2x game speed" },
+        { "key": "togglePause", "description": "Pause or resume simulation" },
+        { "key": "orbit", "description": "Orbit 3D diorama camera by (dyaw, dpitch)" },
+        { "key": "zoom", "description": "Zoom 3D diorama camera by delta" },
+        { "key": "setCamPreset", "description": "Switch camera preset (0=Overview, 1=Close, 2=Nexus, 3=AutoSpin)" },
+        { "key": "reset", "description": "Restart match (with optional clean=true for empty pads)" }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,15 @@
+{
+  "name": "@ewok/canyon-guard-skill",
+  "version": "1.0.0",
+  "description": "Play and control the 3D Canyon Guard MOBA tower-defense diorama (build/upgrade/sell towers, launch waves, steer 3D camera).",
+  "license": "MIT",
+  "entities": [
+    {
+      "id": "os.skill.CanyonGuard",
+      "type": "skill",
+      "name": "canyon-guard",
+      "entry": "SKILL.md",
+      "description": "Play and control the 3D Canyon Guard MOBA tower-defense diorama (build/upgrade/sell towers, launch waves, steer 3D camera)."
+    }
+  ]
+}

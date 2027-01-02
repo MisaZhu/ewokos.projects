@@ -40,6 +40,7 @@ DIRS = sdl2 \
 	ewuikit \
 	clitools \
 	sokol \
+	nshrt \
 	nshdesk \
 	towerbuilder \
 	ewvm
@@ -184,6 +185,12 @@ sokol: opengl
 # uninitialized, on non-aarch64 targets, or on hosts without Rust >= 1.97 +
 # aarch64-unknown-linux-musl.
 nshdesk: sokol
+
+# nshrt links the same staged $(SDK_DIR)/lib/libsokol.a (its Makefile lists it
+# as a prerequisite of the runtime ELF and desk-sokol3d engine), so order it
+# after sokol too; without this edge the parallel machine build starts nshrt
+# before libsokol.a is staged and dies with "No rule to make target".
+nshrt: sokol
 
 # Paths of all git submodules registered in projects/.gitmodules (both the
 # DIRS entries that are submodules themselves, e.g. nshdesk, and nested ones

@@ -1,0 +1,53 @@
+{
+  "name": "@ewok/canyon-guard",
+  "version": "1.0.0",
+  "description": "Canyon Guard (峡谷守卫) — Procedural 3D MOBA floating-island tower defense powered by real three.core.js + Sokol 3D SHM bridge",
+  "license": "MIT",
+  "entities": [
+    {
+      "id": "os.app.CanyonGuard",
+      "type": "app",
+      "shortId": "canyon-guard",
+      "name": "Canyon Guard",
+      "role": "app",
+      "entry": "CanyonGuard.tsx",
+      "icon": "studio3d",
+      "category": "games",
+      "formFactors": [
+        "desktop",
+        "tablet",
+        "mobile"
+      ],
+      "orientation": "any",
+      "launchMode": "singleInstance",
+      "dockOrder": 53,
+      "pinned": true,
+      "accent": "#f5c45a",
+      "dependsOn": [
+        "os.service.CanyonGuard",
+        "os.widget.CanyonGuardViewport"
+      ],
+      "window": {
+        "title": "峡谷守卫 · Canyon Guard 3D (Three.js Core)",
+        "width": 1120,
+        "height": 700,
+        "minWidth": 420,
+        "minHeight": 300
+      },
+      "capabilities": {
+        "windows": true,
+        "host": [
+          "ewok.fs.read",
+          "ewok.gpu.info",
+          "ewok.window.setBackdrop",
+          "ewok.subsurface.attach",
+          "ewok.subsurface.cmd",
+          "ewok.subsurface.uploadMesh",
+          "ewok.subsurface.renderFrame",
+          "ewok.subsurface.status",
+          "ewok.subsurface.detach"
+        ]
+      }
+    }
+  ]
+}
