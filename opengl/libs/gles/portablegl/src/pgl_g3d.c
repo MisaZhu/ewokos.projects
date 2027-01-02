@@ -751,6 +751,20 @@ void pgl_g3d_flush(void)
 			    _ctex_mip_filter[u] == PGL_G3D_TEX_FILTER_LINEAR);
 #endif
 		}
+		/* pixfast kind-7: the raster kernel's pass 0 stores per-pixel
+		   winner keys in the CLIENT z canvas at SSBO binding 4, which
+		   the daemon binds from ctex unit 0.  Colour draws bind no
+		   samplers, so unit 0 is free; advertise the packed key span
+		   (w*h words, 4-byte pitch) - the kernel indexes it compactly
+		   and never reads the z surface's depth layout. */
+		if (pgl_g3d_shader_geom_pixfast(_batch_prog) &&
+		    req.ctex[0].size == 0 && _z != NULL) {
+			req.ctex[0] = z_canvas();
+			req.ctex_w[0]      = (uint32_t)_w;
+			req.ctex_h[0]      = (uint32_t)_h;
+			req.ctex_stride[0] = (uint32_t)_w * 4u;
+			req.ctex_tiling[0] = 0;
+		}
 	}
 
 	pgl_stage_writeback(_pos, _nverts * 12u);
@@ -1503,6 +1517,9 @@ static int draw_mesh_compiled_slot(pgl_g3d_prog prog, pgl_g3d_mesh_slot_t* m,
 	int geom_texcol;
 	int geom_inst;
 	int geom_color;
+	/* INTERLEAVED COLOUR draw (Apple9 kind-7): pos+rgba staged stride-8 in
+	   the pos buffer, zero col canvas, pixel-ordered colour raster. */
+	int geom_color_il;
 	/* Per-vertex-alpha COLOUR draw: the borrowed packed stream carries rgba
 	   colours and the xform kernel's uColAlpha is patched to 1. */
 	int cola;
@@ -1585,6 +1602,8 @@ static int draw_mesh_compiled_slot(pgl_g3d_prog prog, pgl_g3d_mesh_slot_t* m,
 	geom_inst = geom && pgl_g3d_shader_geom_inst(prog);
 	geom_color = geom && !geom_texcol && !geom_tex && !geom_inst &&
 	             pgl_g3d_shader_geom_color(prog);
+	geom_color_il = geom && !geom_texcol && !geom_tex && !geom_inst &&
+	                pgl_g3d_shader_geom_color_il(prog);
 	/* Per-vertex-alpha colour draw: only the colour route's xform kernel
 	   declares uColAlpha, and only a borrowed packed stream (the
 	   pgl_g3d_draw_interleaved_compiled_color layout) carries the alpha. */
@@ -1667,6 +1686,37 @@ static int draw_mesh_compiled_slot(pgl_g3d_prog prog, pgl_g3d_mesh_slot_t* m,
 				_pos[v*6u + 5u] = 0.0f;
 			}
 		}
+	} else if (geom_color_il) {
+		/* Interleaved colour (Apple9 kind-7): ONE pos+rgba stride-8 stream
+		   in the pos staging (the xform kernel's binding 1); the col buffer
+		   is unused.  A stride-8 packed view is already the gles_col_vert_t
+		   layout (pos.xyz + pad + rgba) and copies verbatim; the borrowed
+		   colora stream (pos.xyz at 0, rgba at 3) and the de-interleaved
+		   pos/nrm mesh are repacked into it. */
+		if (m->packed != NULL && m->packed_stride == 8u) {
+			memcpy(_pos, m->packed + (size_t)first * 8u,
+			       (size_t)count * 32u);
+		} else if (m->packed != NULL) {
+			for (v = 0; v < count; v++) {
+				const float* src = m->packed +
+				                   (size_t)(first + v) * m->packed_stride;
+				float* dst = _pos + (size_t)v * 8u;
+				dst[0] = src[0]; dst[1] = src[1]; dst[2] = src[2];
+				dst[3] = 0.0f;
+				dst[4] = src[3]; dst[5] = src[4]; dst[6] = src[5];
+				dst[7] = cola ? src[6] : 1.0f;
+			}
+		} else {
+			for (v = 0; v < count; v++) {
+				const float* sp = m->pos + (size_t)(first + v) * 3u;
+				const float* sn = m->nrm + (size_t)(first + v) * 3u;
+				float* dst = _pos + (size_t)v * 8u;
+				dst[0] = sp[0]; dst[1] = sp[1]; dst[2] = sp[2];
+				dst[3] = 0.0f;
+				dst[4] = sn[0]; dst[5] = sn[1]; dst[6] = sn[2];
+				dst[7] = 1.0f;
+			}
+		}
 	} else {
 		if (m->packed != NULL && m->packed_stride == 6u && !cola) {
 			const float* __restrict sp = m->packed +
@@ -1727,6 +1777,13 @@ static int draw_mesh_compiled_slot(pgl_g3d_prog prog, pgl_g3d_mesh_slot_t* m,
 		pos = g2d_canvas(_pos_shm, PGL_G3D_POS_BYTES, count, 4);
 		col = g2d_canvas(_nrm_shm, PGL_G3D_NRM_BYTES, count, 3);
 		col.phy = _nrm_phy;
+		pos.phy = _pos_phy;
+	} else if (geom_color_il) {
+		/* pos+rgba interleaved stride-8: model the canvas w=count h=8
+		 * (count*32 bytes) so the daemon's pos.w==nverts and size>=w*h*4
+		 * checks pass; col is unused (zero canvas), mirroring texcol. */
+		pos = g2d_canvas(_pos_shm, PGL_G3D_POS_BYTES, count, 8);
+		col = g2d_canvas(0, 0, 0, 0);
 		pos.phy = _pos_phy;
 	} else {
 		pos = g2d_canvas(_pos_shm, PGL_G3D_POS_BYTES, count, 3);
@@ -1882,6 +1939,15 @@ static int draw_mesh_compiled_slot(pgl_g3d_prog prog, pgl_g3d_mesh_slot_t* m,
 				win_h = _scissor_h;
 			}
 		}
+		if (geom_color_il) {
+			/* The pixel-ordered colour kernel declares uScissor like the
+			   texcol pixord kernel, but the _scissor_* state is texcol-only
+			   (imgui) and may be stale here: 3D colour draws never scissor,
+			   so pin the window disabled instead of inheriting it. */
+			uint32_t sc[4] = {0u, 0u, 0u, 0u};
+			pgl_g3d_shader_patch_uniform(prog, _unif, PGL_G3D_MAX_UNIF,
+			                             "uScissor", sc, 4u);
+		}
 		/* QCOM8GEN3 pixel-owned raster kernels launch one workgroup per 16x16
 		   screen tile: a small fireworks burst covering a few hundred pixels
 		   would still touch every pixel of the framebuffer.  When the raster
@@ -1899,7 +1965,7 @@ static int draw_mesh_compiled_slot(pgl_g3d_prog prog, pgl_g3d_mesh_slot_t* m,
 		if (!geom_texcol && !geom_inst) {
 			uint32_t nc = 0, nwin = 0;
 			int koff = pgl_g3d_shader_uniform_dword(prog, "uMVP", &nc);
-			int stride = geom_tex ? 6 : 3;
+			int stride = geom_tex ? 6 : (geom_color_il ? 8 : 3);
 			/* The scan below reads every staged vertex back out of NOCACHE
 			   shm; only pay for it when the kernel has a window to patch. */
 			if (pgl_g3d_shader_uniform_dword(prog, "uDispatchOffset",
@@ -2095,6 +2161,19 @@ static int draw_mesh_compiled_slot(pgl_g3d_prog prog, pgl_g3d_mesh_slot_t* m,
 #endif
 		}
 	}
+	/* pixfast kind-7: pass 0 stores per-pixel winner keys in the CLIENT z
+	   canvas at SSBO binding 4 (daemon binds it from ctex unit 0).  Colour
+	   draws bind no samplers and take the else branch above, so unit 0 is
+	   free; advertise the packed key span (w*h words, 4-byte pitch) - the
+	   kernel indexes it compactly, never the z surface's depth layout. */
+	if (pgl_g3d_shader_geom_pixfast(prog) &&
+	    req.ctex[0].size == 0 && _z != NULL) {
+		req.ctex[0] = z_canvas();
+		req.ctex_w[0]      = (uint32_t)_w;
+		req.ctex_h[0]      = (uint32_t)_h;
+		req.ctex_stride[0] = (uint32_t)_w * 4u;
+		req.ctex_tiling[0] = 0;
+	}
 
 	if (geom_inst) {
 		pgl_stage_writeback(_pos, count * 16u);
@@ -2103,6 +2182,8 @@ static int draw_mesh_compiled_slot(pgl_g3d_prog prog, pgl_g3d_mesh_slot_t* m,
 		pgl_stage_writeback(_pos, count * 40u);
 	} else if (geom_tex) {
 		pgl_stage_writeback(_pos, count * 24u);
+	} else if (geom_color_il) {
+		pgl_stage_writeback(_pos, count * 32u);
 	} else {
 		pgl_stage_writeback(_pos, count * 12u);
 		pgl_stage_writeback(_nrm, count * (cola ? 16u : 12u));
@@ -2587,7 +2668,12 @@ static uint32_t fb_grow_capacity(uint32_t need_pixels)
    renders into (fb_canvas marshals them as the canvas dims and _w*4 as the row
    stride); cap_pixels is the physical capacity to reserve, which may exceed
    w*h so a later in-capacity resize needs no shm operation.  The daemon writes
-   only w*h tightly-packed pixels, so the spare capacity is never touched. */
+   only w*h tightly-packed pixels, so the spare capacity is never touched.
+   NOCACHE on every platform: a CPU-cacheable (WRBACK) variant was A/B'd on
+   Apple9 to give the client canvases the daemon bin's coherence domain, but
+   the cooperative raster's atomicMin/atomicCompSwap STILL tore (and ran 1.6x
+   slower through coherent RMW) - the unreliable piece is the Apple9
+   cross-workgroup min/CAS atomic itself, not the CPU mapping. */
 static int alloc_target(int w, int h, uint32_t cap_pixels)
 {
 	uint32_t* px = NULL;

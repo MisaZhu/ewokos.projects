@@ -104,6 +104,19 @@ uint32_t pgl_g3d_shader_geom_tpw(pgl_g3d_prog p);
  * honoured for it exactly as for the instanced-lit variant. */
 int pgl_g3d_shader_geom_color(pgl_g3d_prog p);
 
+/* Non-zero when p's colour variant uses the INTERLEAVED single-binding xform
+ * (geom_xform_color_il_cs_glsl) + cooperative tile raster, serialized as the
+ * real-compiled kind-5 pair (Apple9 / gpu_ver 8132 only): the client stages
+ * pos+rgba stride-8 into the pos canvas and sends a zero col canvas. */
+int pgl_g3d_shader_geom_color_il(pgl_g3d_prog p);
+
+/* Non-zero when p's kind-7 raster is the two-pass packed-key pixfast kernel
+ * (Apple9 / gpu_ver 8132 only): pass 0 atomicMin's per-pixel winner keys into
+ * the client z canvas, which the draw flush marshals as ctex unit 0 (binding
+ * 4); pass 1 resolves each pixel's winner in O(1).  The flush MUST attach the
+ * z canvas as ctex[0] for these programs or binding 4 stays unbound. */
+int pgl_g3d_shader_geom_pixfast(pgl_g3d_prog p);
+
 /* Non-zero when p's geom kernel is the INSTANCED variant
  * (geom_xform_inst_cs_glsl, attached when the app VS carries the
  * PGL_G3D_INSTANCED marker): pass 1 reads a per-vertex instance index from

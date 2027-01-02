@@ -65,7 +65,23 @@
  * ------------------------------------------------------------------------- */
 #define PGL_DISK_CACHE_DIR   "/tmp/pgl_shader_cache"
 #define PGL_DISK_CACHE_MAGIC 0x434C4750u  /* 'P','G','L','C' */
-#define PGL_DISK_CACHE_VER   6u   /* VERSION 8 binned rasters: bin SSBO + uBinCells */
+#define PGL_DISK_CACHE_VER   11u  /* VERSION 11: V3D texcol rides kind 4 (SSBO) */
+
+/* geom_kind contract for the colour-modulated textured (texcol) mesh kernel is
+   BACKEND-SPECIFIC: the fixed cooperative kernel reads its texture as a linear
+   SSBO (binding 3).  Adreno spells that kind 5 (and m4 the pixel-ordered kind
+   7), but on V3D kind 5 is the Vulkan user-shader route that samples through the
+   TMU (tiled ctex) -- handing it the SSBO texcol kernel + a raster texture makes
+   the daemon decline ("geom: vk tex state") and the draw falls back to the CPU
+   interpreter.  V3D's SSBO texcol contract is kind 4 (the imgui-style colour-
+   modulated kernel, texture wired to ssbo[3]), so emit kind 4 there. */
+static uint32_t texcol_geom_kind(void)
+{
+	uint32_t v = pgl_g3d_ensure_version();
+	if (v == 8132u) return 7u;          /* Apple9: pixel-ordered raster */
+	if (v == 42u || v == 71u) return 4u; /* V3D 4.2 / 7.1: SSBO texcol */
+	return 5u;                          /* Adreno / GA10B / gfx1151 */
+}
 
 typedef struct {
 	int      used;
@@ -107,6 +123,17 @@ typedef struct {
 	   the draw's blend/depth-mask/cull state for this variant (and
 	   inst_lit) so additive particle draws composite on the GPU. */
 	int      geom_color;
+	/* INTERLEAVED COLOUR flavour (Apple9 / gpu_ver 8132 only): the colour
+	   variant above, but the xform kernel is geom_xform_color_il_cs_glsl
+	   (ONE interleaved pos+rgba stride-8 attr stream at binding 1) and the
+	   raster is the pixel-ordered colour kernel (geom_tpw = 0), serialized
+	   as the real-compiled kind-7 pair the v2 daemon scatter-bins without
+	   change (no atomics on the NOCACHE client fb/z canvases). */
+	int      geom_color_il;
+	/* Non-zero when the kind-7 raster is the two-pass packed-key pixfast
+	   kernel: its pass 0 stores per-pixel winner keys in the CLIENT z
+	   canvas, marshalled as ctex unit 0 (SSBO binding 4) by the draw flush. */
+	int      geom_pixfast;
 	int      geom_tpw;
 	struct pglc_program prog;
 	/* Two-pass geometry rasterizer: the VERTEX-TRANSFORM kernel (pass 1) is
@@ -206,7 +233,7 @@ static int cache_load(prog_entry_t* e, uint32_t gpu_ver, uint64_t h64)
 	uint32_t cs_ubd, xs_ubd;
 	uint32_t cs_ls[3], xs_ls[3];
 	uint32_t cs_nb, xs_nb;
-	uint32_t flags[8];
+	uint32_t flags[9];
 
 	cache_path(path, sizeof(path), gpu_ver, h64);
 	fp = fopen(path, "rb");
@@ -248,7 +275,7 @@ static int cache_load(prog_entry_t* e, uint32_t gpu_ver, uint64_t h64)
 	if (fread(xs_ls, 4, 3, fp) != 3) goto fail;
 
 	/* flags */
-	if (fread(flags, 4, 8, fp) != 8) goto fail;
+	if (fread(flags, 4, 9, fp) != 9) goto fail;
 	fclose(fp);
 
 	/* Populate the entry.  The pglc_program stages get their uniform
@@ -285,6 +312,7 @@ static int cache_load(prog_entry_t* e, uint32_t gpu_ver, uint64_t h64)
 	e->geom_inst_lit = flags[5];
 	e->geom_color    = flags[6];
 	e->geom_tpw      = flags[7];
+	e->geom_color_il = flags[8];
 	return 1;
 
 fail:
@@ -304,7 +332,7 @@ static void cache_store(const prog_entry_t* e, uint32_t gpu_ver, uint64_t h64,
 	FILE* fp;
 	uint32_t magic = PGL_DISK_CACHE_MAGIC, ver = PGL_DISK_CACHE_VER;
 	uint32_t cs_nb, xs_nb, cs_ubd, xs_ubd;
-	uint32_t flags[8];
+	uint32_t flags[9];
 	const struct pglc_stage* cs = &e->prog.stage[PGLC_STAGE_COMPUTE];
 	const struct pglc_stage* xs = &e->xform_prog.stage[PGLC_STAGE_COMPUTE];
 
@@ -344,7 +372,8 @@ static void cache_store(const prog_entry_t* e, uint32_t gpu_ver, uint64_t h64,
 	flags[5] = (uint32_t)e->geom_inst_lit;
 	flags[6] = (uint32_t)e->geom_color;
 	flags[7] = (uint32_t)e->geom_tpw;
-	fwrite(flags, 4, 8, fp);
+	flags[8] = (uint32_t)e->geom_color_il;
+	fwrite(flags, 4, 9, fp);
 	fclose(fp);
 }
 
@@ -369,6 +398,7 @@ static void entry_clear(prog_entry_t* e)
 	e->geom_inst = 0;
 	e->geom_inst_lit = 0;
 	e->geom_color = 0;
+	e->geom_color_il = 0;
 	e->geom_tpw = 0;
 	e->used = 0;
 }
@@ -382,7 +412,8 @@ pgl_g3d_prog pgl_g3d_program_compile(const char* vert_glsl, const char* frag_gls
 	   the lookup's key depends on it (a mesh program is keyed by variant). */
 	int mesh = 0, fullscreen = 0, fs_done = 0, pair_ok = 0;
 	int v_tex = 0, v_texcol = 0, v_inst = 0, v_inst_lit = 0;
-	int v_color = 0, v_model = 0, v_tpw = 0;
+	int v_color = 0, v_model = 0, v_tpw = 0, v_color_il = 0;
+	int pixfast_sel = 0;
 	const char* raster_src = NULL;
 	const char* xform_src = NULL;
 	uint32_t gpu_ver;
@@ -474,6 +505,17 @@ pgl_g3d_prog pgl_g3d_program_compile(const char* vert_glsl, const char* frag_gls
 			v_tpw = 0;
 			raster_src = geom_raster_tile_cs_glsl;
 		}
+		/* V3D (Pi4 4.2 / Pi5 7.1): the default one-lane-per-triangle gouraud
+		 * kernel (tpw 256) serialises each triangle's whole pixel bbox in a
+		 * single lane and covers a big opaque batch with only ceil(ntris/256)
+		 * workgroups (~19 for 4800 tris) -- measured ~3.7ms on the sokol3d
+		 * opaque batch.  The cooperative 8x8 tile-per-triangle kernel spreads
+		 * each triangle's pixels over 64 lanes and dispatches one workgroup
+		 * per triangle, keeping all QPUs busy (same win as the 690 route). */
+		if ((gpu_ver == 71u || gpu_ver == 42u) && !v_tex) {
+			v_tpw = 0;
+			raster_src = geom_raster_tile_cs_glsl;
+		}
 		/* gfx1151 imgui texcol: a 32x32-pixel tile rasteriser (8x8 threads)
 		 * replaces the one-workgroup-per-triangle kernel, so large UI quads
 		 * parallelise across tiles instead of stalling two workgroups on one
@@ -490,6 +532,40 @@ pgl_g3d_prog pgl_g3d_program_compile(const char* vert_glsl, const char* frag_gls
 		if (gpu_ver == 8132u && v_texcol) {
 			v_tpw = 0;
 			raster_src = geom_raster_texcol_pixord_cs_glsl;
+		}
+		/* m4 / Apple9 precomputed colour: the cooperative one-lane-per-
+		 * triangle kernel's tear is an ALGORITHMIC plain-store-after-
+		 * atomicMin race (device microtest kuda_atomic_probe: returning
+		 * atomics are correct; ap_race loses the fb store 40/40), NOT a
+		 * broken atomic.  Default stays the pixord kernel (one lane per
+		 * pixel, local resolve, single fb write, ~47 FPS).
+		 * PGL_M4_PIXFAST=1 selects the two-pass packed-key kernel: pass 0
+		 * atomicMax's a (depth,tri) key per covered pixel (atomics only,
+		 * race-free), pass 1 resolves each pixel's winner in O(1).
+		 * PGL_M4_COOP=1 re-selects the racy cooperative kernel for A/B. */
+		if (gpu_ver == 8132u && v_color) {
+			static int m4_coop = -1;
+			static int m4_pixfast = -1;
+			if (m4_coop < 0) {
+				const char* e = getenv("PGL_M4_COOP");
+				m4_coop = (e != NULL && e[0] == '1') ? 1 : 0;
+			}
+			if (m4_pixfast < 0) {
+				const char* e = getenv("PGL_M4_PIXFAST");
+				/* env does not propagate through bgrun on this image:
+				   the /apps/pglpixfast flag file enables it too. */
+				m4_pixfast = ((e != NULL && e[0] == '1') ||
+				              access("/apps/pglpixfast", 0) == 0) ? 1 : 0;
+			}
+			if (!m4_coop) {
+				v_tpw = 0;
+				raster_src = m4_pixfast ? geom_raster_color_pixfast_cs_glsl
+				                        : geom_raster_color_pixord_cs_glsl;
+				v_color_il = 1;
+				pixfast_sel = m4_pixfast;
+				fprintf(stderr, "PGL_M4_COLOR raster=%s\n",
+				        m4_pixfast ? "pixfast" : "pixord");
+			}
 		}
 		/* qcom 8gen3 imgui texcol: PIXEL-OWNED raster.  ImGui submits a window's
 		 * background, widgets and glyphs in ONE draw, so the per-triangle
@@ -510,6 +586,8 @@ pgl_g3d_prog pgl_g3d_program_compile(const char* vert_glsl, const char* frag_gls
 		                  : (v_tex ? geom_xform_tex_cs_glsl
 		                     : (v_color ? geom_xform_color_cs_glsl
 		                                : geom_xform_cs_glsl))));
+		if (v_color_il)
+			xform_src = geom_xform_color_il_cs_glsl;
 	}
 
 	/* --- DISK CACHE LOOKUP: skip the entire mesa compile when a previous
@@ -534,6 +612,10 @@ pgl_g3d_prog pgl_g3d_program_compile(const char* vert_glsl, const char* frag_gls
 		_progs[slot].uploaded = 0;
 		_progs[slot].upload_declined = 0;
 		_progs[slot].used = 1;
+		/* the cache key hashes the kernel TEXT, so the selected variant is
+		   recoverable by pointer identity (no cache-format change needed) */
+		_progs[slot].geom_pixfast =
+			(raster_src == geom_raster_color_pixfast_cs_glsl);
 		return (pgl_g3d_prog)slot;
 	}
 
@@ -621,7 +703,7 @@ pgl_g3d_prog pgl_g3d_program_compile(const char* vert_glsl, const char* frag_gls
 			   them cannot run.  On any failure neither stage is attached
 			   (prog.stage[COMPUTE] stays empty -> has_compute == 0) and the
 			   mesh draws on the CPU rasterizer. */
-			if (v_texcol ?
+			if ((v_texcol || v_color_il) ?
 			    (pglc_compile_compute_real(raster_src, &gres) &&
 			     pglc_compile_compute_real(xform_src, &xres)) :
 			    (pglc_compile_compute_raw(raster_src, &gres) &&
@@ -642,6 +724,8 @@ pgl_g3d_prog pgl_g3d_program_compile(const char* vert_glsl, const char* frag_gls
 				_progs[slot].geom_inst = v_inst || v_inst_lit;
 				_progs[slot].geom_inst_lit = v_inst_lit;
 				_progs[slot].geom_color = v_color;
+				_progs[slot].geom_color_il = v_color_il;
+				_progs[slot].geom_pixfast = pixfast_sel;
 				_progs[slot].geom_tpw = v_tpw;
 				_progs[slot].geom_model = v_model;
 			} else if (errlog && errsz > 0) {
@@ -708,9 +792,10 @@ pgl_g3d_prog pgl_g3d_program_compile(const char* vert_glsl, const char* frag_gls
 			memset(&copts, 0, sizeof(copts));
 			copts.geom_kind = _progs[slot].is_geom
 				? (_progs[slot].geom_texcol
-				   ? (pgl_g3d_ensure_version() == 8132u ? 7 : 5)
-				   : (_progs[slot].geom_tex ? 2
-				      : (_progs[slot].geom_inst ? 3 : 1)))
+				   ? texcol_geom_kind()
+				   : (_progs[slot].geom_color_il ? 7
+				      : (_progs[slot].geom_tex ? 2
+				         : (_progs[slot].geom_inst ? 3 : 1))))
 				: 0;
 			copts.geom_tpw = (uint32_t)_progs[slot].geom_tpw;
 			if (_progs[slot].geom_texcol) {
@@ -719,6 +804,12 @@ pgl_g3d_prog pgl_g3d_program_compile(const char* vert_glsl, const char* frag_gls
 				   raster (kind 7), others the cooperative (kind 5). */
 				copts.vout_stride = 12u;
 				copts.attr_stride = 10u;
+			} else if (_progs[slot].geom_color_il) {
+				/* dynamic v2 interleaved colour: vout record 8 floats
+				   (gouraud stride the pixord kernel reads), attr stream
+				   8 floats (pos.xyz + pad + rgba, gles_col_vert_t). */
+				copts.vout_stride = 8u;
+				copts.attr_stride = 8u;
 			}
 			total = pglc_program_serialize(&_progs[slot].prog,
 			                               &_progs[slot].xform_prog,
@@ -821,6 +912,22 @@ int pgl_g3d_shader_geom_color(pgl_g3d_prog p)
 	if (!pgl_g3d_program_valid(p))
 		return 0;
 	return _progs[p].geom_color &&
+	       _progs[p].prog.stage[PGLC_STAGE_COMPUTE].code_words != 0;
+}
+
+int pgl_g3d_shader_geom_color_il(pgl_g3d_prog p)
+{
+	if (!pgl_g3d_program_valid(p))
+		return 0;
+	return _progs[p].geom_color_il &&
+	       _progs[p].prog.stage[PGLC_STAGE_COMPUTE].code_words != 0;
+}
+
+int pgl_g3d_shader_geom_pixfast(pgl_g3d_prog p)
+{
+	if (!pgl_g3d_program_valid(p))
+		return 0;
+	return _progs[p].geom_pixfast &&
 	       _progs[p].prog.stage[PGLC_STAGE_COMPUTE].code_words != 0;
 }
 
@@ -1013,11 +1120,14 @@ static int program_upload(const prog_entry_t* e)
 	{
 		struct pglc_blob_opts opts;
 		memset(&opts, 0, sizeof(opts));
-		opts.geom_kind = e->is_geom ? (e->geom_texcol ? (pgl_g3d_ensure_version() == 8132u ? 7 : 5) : (e->geom_tex ? 2 : (e->geom_inst ? 3 : 1))) : 0;
+		opts.geom_kind = e->is_geom ? (e->geom_texcol ? texcol_geom_kind() : (e->geom_color_il ? 7 : (e->geom_tex ? 2 : (e->geom_inst ? 3 : 1)))) : 0;
 		opts.geom_tpw  = (uint32_t)e->geom_tpw;
 		if (e->geom_texcol) {
 			opts.vout_stride = 12u;
 			opts.attr_stride = 10u;
+		} else if (e->geom_color_il) {
+			opts.vout_stride = 8u;
+			opts.attr_stride = 8u;
 		}
 
 		total = pglc_program_serialize(&e->prog, &e->xform_prog, &opts, NULL, 0);
